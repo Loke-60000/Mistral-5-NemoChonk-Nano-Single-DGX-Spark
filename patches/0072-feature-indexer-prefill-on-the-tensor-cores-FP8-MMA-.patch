@@ -1,0 +1,768 @@
+From 4b321f2124ee2d1bd8c31aaa3a58729f63e78f55 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 19:37:21 +0100
+Subject: [PATCH 72/77] feature: indexer prefill on the tensor cores: FP8 MMA
+ scores and a flash-MQA over each row's selected positions
+
+Long prefill rows were redone by the two-pass decode kernels and scored on CUDA cores. Scores now run as
+mma m16n8k32 e4m3 over 32-row slices (within 1.7e-7 of the CUDA-core scores, same top-k sets in a kernel test),
+top-k runs 128 rows per launch, and the selected positions go through a tensor-core flash-MQA 512 rows per
+launch. 24k-word prompt 10.9 s -> 4.5 s (window engine 3.9 s); prompts under 2048 tokens keep their bytes.
+---
+ zig/kernels/cuda/mistral5_indexer.cuh      | 212 +++++++++++++--------
+ zig/kernels/cuda/mistral5_mqa_tc.cuh       | 173 +++++++++++++++++
+ zig/kernels/cuda/mistral5_prefill.cuh      |   6 +-
+ zig/src/families/mistral5/cuda_indexer.zig |  94 ++++++---
+ zig/src/families/mistral5/cuda_types.zig   |  40 +++-
+ 5 files changed, 406 insertions(+), 119 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_indexer.cuh b/zig/kernels/cuda/mistral5_indexer.cuh
+index 06c6d1b151..439944b1c8 100644
+--- a/zig/kernels/cuda/mistral5_indexer.cuh
++++ b/zig/kernels/cuda/mistral5_indexer.cuh
+@@ -11,7 +11,7 @@ constexpr float FP8_MAX = 448.0f;
+ constexpr float AMAX_FLOOR = 1e-10f;
+ // Keys one block of tf_ml5_idx_scores scores per pass (one per thread).
+ constexpr int SCORE_KEYS = 256;
+-// Rows of tf_ml5_idx_scores_rows32: one prefill slice, all rows of one slot.
++// Rows of tf_ml5_idx_scores_tc: one prefill slice, all rows of one slot.
+ constexpr int SLICE_ROWS = 32;
+ constexpr int TOPK_THREADS = 1024;
+ 
+@@ -54,74 +54,33 @@ __device__ __forceinline__ uint32_t order_key(float f) {
+   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+ }
+ 
+-// One key (128 FP8 values) against `rows` query rows: out[r] = sum_h w[r][h] * max(ks * (q[r][h] . k), 0).
+-template <int R>
+-__device__ __forceinline__ void score_key(const uint4* __restrict__ kp, float ks, const float* sq, const float* sw, int rows, float* out) {
++// Score of one key (128 FP8 values, row scale ks) for one query row: sum_h w[h] * max(ks * (q[h] . k), 0).
++__device__ __forceinline__ float score_key(const uint4* __restrict__ kp, float ks, const float* q, const float* w) {
++  float acc[HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
++  // Not unrolled: unrolled, the compiler hoists all 512 query floats into registers and spills.
+ #pragma unroll 1
+-  for (int r = 0; r < R && r < rows; ++r) {
+-    const float* q = sq + r * HEADS * HD;
+-    float acc[HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
+-    // Not unrolled: unrolled, the compiler hoists all 512 query floats into registers and spills.
+-#pragma unroll 1
+-    for (int c = 0; c < 8; ++c) {
+-      const uint4 kc = __ldg(kp + c);
+-      const uint32_t words[4] = {kc.x, kc.y, kc.z, kc.w};
++  for (int c = 0; c < 8; ++c) {
++    const uint4 kc = __ldg(kp + c);
++    const uint32_t words[4] = {kc.x, kc.y, kc.z, kc.w};
+ #pragma unroll
+-      for (int wi = 0; wi < 4; ++wi) {
+-        const __nv_fp8x4_e4m3 k4 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[wi]);
+-        const float4 kf = static_cast<float4>(k4);
+-        const int d = c * 16 + wi * 4;
++    for (int wi = 0; wi < 4; ++wi) {
++      const __nv_fp8x4_e4m3 k4 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[wi]);
++      const float4 kf = static_cast<float4>(k4);
++      const int d = c * 16 + wi * 4;
+ #pragma unroll
+-        for (int h = 0; h < HEADS; ++h) {
+-          const float4 q4 = *reinterpret_cast<const float4*>(q + h * HD + d);
+-          acc[h] = fmaf(q4.x, kf.x, acc[h]);
+-          acc[h] = fmaf(q4.y, kf.y, acc[h]);
+-          acc[h] = fmaf(q4.z, kf.z, acc[h]);
+-          acc[h] = fmaf(q4.w, kf.w, acc[h]);
+-        }
++      for (int h = 0; h < HEADS; ++h) {
++        const float4 q4 = *reinterpret_cast<const float4*>(q + h * HD + d);
++        acc[h] = fmaf(q4.x, kf.x, acc[h]);
++        acc[h] = fmaf(q4.y, kf.y, acc[h]);
++        acc[h] = fmaf(q4.z, kf.z, acc[h]);
++        acc[h] = fmaf(q4.w, kf.w, acc[h]);
+       }
+     }
+-    float s = 0.0f;
+-#pragma unroll
+-    for (int h = 0; h < HEADS; ++h) s = fmaf(fmaxf(acc[h] * ks, 0.0f), sw[r * HEADS + h], s);
+-    out[r] = s;
+-  }
+-}
+-
+-// Rows [r0, r0 + R) of one slot score keys [0, n_r) each, n_r = positions + 1, skipping rows with n_r <= topk.
+-template <int R>
+-__device__ __forceinline__ void scores_rows(const float* __restrict__ qf, const float* __restrict__ weff,
+-                                            const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
+-                                            float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
+-                                            const int32_t* __restrict__ positions, int B, int max_seq, int topk) {
+-  extern __shared__ __align__(16) float sm_idx[];
+-  float* sq = sm_idx;                 // [R][HEADS][HD]
+-  float* sw = sq + R * HEADS * HD;    // [R][HEADS]
+-  __shared__ int s_n[R];
+-  const int r0 = blockIdx.y * R;
+-  if (r0 >= B) return;
+-  const int rows = min(R, B - r0);
+-  for (int i = threadIdx.x; i < rows * HEADS * HD; i += blockDim.x) sq[i] = qf[(int64_t)r0 * HEADS * HD + i];
+-  for (int i = threadIdx.x; i < rows * HEADS; i += blockDim.x) sw[i] = weff[(int64_t)r0 * HEADS + i];
+-  if (threadIdx.x < R) {
+-    const int n = (threadIdx.x < rows) ? positions[r0 + threadIdx.x] + 1 : 0;
+-    s_n[threadIdx.x] = (n > topk) ? n : 0;
+-  }
+-  __syncthreads();
+-  int n_max = 0;
+-#pragma unroll 1
+-  for (int r = 0; r < rows; ++r) n_max = max(n_max, s_n[r]);
+-  if (n_max == 0) return;
+-  const int64_t base = (int64_t)slot_ids[r0] * max_seq;
+-  for (int t = blockIdx.x * SCORE_KEYS + threadIdx.x; t < n_max; t += gridDim.x * SCORE_KEYS) {
+-    const uint4* kp = reinterpret_cast<const uint4*>(ik_pool + (base + t) * HD);
+-    const float ks = __ldg(iks_pool + base + t);
+-    float out[R];
+-    score_key<R>(kp, ks, sq, sw, rows, out);
+-#pragma unroll 1
+-    for (int r = 0; r < rows; ++r)
+-      if (t < s_n[r]) scores[(int64_t)(r0 + r) * max_seq + t] = out[r];
+   }
++  float s = 0.0f;
++#pragma unroll
++  for (int h = 0; h < HEADS; ++h) s = fmaf(fmaxf(acc[h] * ks, 0.0f), w[h], s);
++  return s;
+ }
+ }  // namespace ml5_idx
+ 
+@@ -173,7 +132,8 @@ __global__ void __launch_bounds__(128) tf_ml5_idx_k_write(const __nv_bfloat16* _
+ // Query side of each row: per head UE8M0 FP8 q (kept as its exact float values) and the head weight with the q scale,
+ // 1/sqrt(head_dim) and 1/sqrt(heads) folded in. grid B, 128 threads (a warp per head).
+ __global__ void __launch_bounds__(128) tf_ml5_idx_q_prep(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ w,
+-                                                         float* __restrict__ qf, float* __restrict__ weff, int B, float weights_scale) {
++                                                         float* __restrict__ qf, uint8_t* __restrict__ q8, float* __restrict__ weff,
++                                                         int B, float weights_scale) {
+   ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+@@ -189,32 +149,134 @@ __global__ void __launch_bounds__(128) tf_ml5_idx_q_prep(const __nv_bfloat16* __
+ #pragma unroll
+   for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+   const float scale = ml5_idx::ue8m0_scale(amax);
+-  float* out = qf + ((int64_t)b * ml5_idx::HEADS + h) * ml5_idx::HD + lane * 4;
++  const int64_t o = ((int64_t)b * ml5_idx::HEADS + h) * ml5_idx::HD + lane * 4;
+ #pragma unroll
+   for (int j = 0; j < 4; ++j) {
+     const __nv_fp8_e4m3 e(fminf(fmaxf(v[j] * (1.0f / scale), -ml5_idx::FP8_MAX), ml5_idx::FP8_MAX));
+-    out[j] = static_cast<float>(e);
++    qf[o + j] = static_cast<float>(e);
++    q8[o + j] = e.__x;
+   }
+   if (lane == 0) weff[b * ml5_idx::HEADS + h] = __bfloat162float(w[b * ml5_idx::HEADS + h]) * scale * weights_scale;
+ }
+ 
+-// Indexer scores, one row per block row: grid (blocks, B), 256 threads, dynamic smem (HEADS * HD + HEADS) floats.
+-// Decode and MTP verify rows, each with its own slot.
++// Indexer scores of decode and MTP verify rows, each with its own slot: grid (blocks, B), 256 threads, dynamic smem
++// (HEADS * HD + HEADS) floats. Rows with at most topk positions are skipped.
+ __global__ void __launch_bounds__(ml5_idx::SCORE_KEYS) tf_ml5_idx_scores(const float* __restrict__ qf, const float* __restrict__ weff,
+                                                                         const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
+                                                                         float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
+                                                                         const int32_t* __restrict__ positions, int B, int max_seq, int topk) {
+   ML5_PDL_ENTRY();
+-  ml5_idx::scores_rows<1>(qf, weff, ik_pool, iks_pool, scores, slot_ids, positions, B, max_seq, topk);
++  constexpr int QW = ml5_idx::HEADS * ml5_idx::HD;
++  extern __shared__ __align__(16) float sm_idx[];
++  float* sq = sm_idx;
++  float* sw = sq + QW;
++  const int b = blockIdx.y;
++  if (b >= B) return;
++  const int n = positions[b] + 1;
++  if (n <= topk) return;
++  for (int i = threadIdx.x; i < QW; i += blockDim.x) sq[i] = qf[(int64_t)b * QW + i];
++  if (threadIdx.x < ml5_idx::HEADS) sw[threadIdx.x] = weff[b * ml5_idx::HEADS + threadIdx.x];
++  __syncthreads();
++  const int64_t base = (int64_t)slot_ids[b] * max_seq;
++  for (int t = blockIdx.x * ml5_idx::SCORE_KEYS + threadIdx.x; t < n; t += gridDim.x * ml5_idx::SCORE_KEYS) {
++    const uint4* kp = reinterpret_cast<const uint4*>(ik_pool + (base + t) * ml5_idx::HD);
++    scores[(int64_t)b * max_seq + t] = ml5_idx::score_key(kp, __ldg(iks_pool + base + t), sq, sw);
++  }
+ }
+ 
+-// The same for a prefill slice of up to 32 rows of one slot, each key read once: grid (blocks, 1).
+-__global__ void __launch_bounds__(ml5_idx::SCORE_KEYS) tf_ml5_idx_scores_rows32(const float* __restrict__ qf, const float* __restrict__ weff,
+-                                                                               const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
+-                                                                               float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
+-                                                                               const int32_t* __restrict__ positions, int B, int max_seq, int topk) {
++// Indexer scores of a prefill slice of up to 32 rows of one slot on the FP8 tensor cores (mma m16n8k32 e4m3):
++// warp w takes rows 4w..4w+3 (16 query-head rows) against 64-key tiles staged in shared memory; the 4 heads of a
++// row sit in lanes 4 apart and are summed with shuffles. grid (blocks, 1), 256 threads.
++__global__ void __launch_bounds__(256) tf_ml5_idx_scores_tc(const uint8_t* __restrict__ q8, const float* __restrict__ weff,
++                                                            const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
++                                                            float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
++                                                            const int32_t* __restrict__ positions, int B, int max_seq, int topk) {
+   ML5_PDL_ENTRY();
+-  ml5_idx::scores_rows<ml5_idx::SLICE_ROWS>(qf, weff, ik_pool, iks_pool, scores, slot_ids, positions, B, max_seq, topk);
++  constexpr int R = ml5_idx::SLICE_ROWS;
++  constexpr int HD = ml5_idx::HD;
++  constexpr int KT = 64;        // keys per tile
++  constexpr int RS = HD + 16;   // padded row bytes: the 8 rows of a fragment fall on distinct banks
++  __shared__ __align__(16) uint8_t smQ[R * ml5_idx::HEADS][RS];
++  __shared__ __align__(16) uint8_t smK[KT][RS];
++  __shared__ float smKs[KT];
++  __shared__ int s_n[R];
++  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tg = lane & 3;
++  const int rows = min(R, B);
++  if (tid < R) {
++    const int n = (tid < rows) ? positions[tid] + 1 : 0;
++    s_n[tid] = (n > topk) ? n : 0;
++  }
++  for (int i = tid; i < rows * ml5_idx::HEADS * (HD / 16); i += 256) {
++    const int m = i / (HD / 16), c = (i % (HD / 16)) * 16;
++    *reinterpret_cast<uint4*>(&smQ[m][c]) = __ldg(reinterpret_cast<const uint4*>(q8 + (int64_t)m * HD + c));
++  }
++  for (int i = rows * ml5_idx::HEADS * (HD / 16) + tid; i < R * ml5_idx::HEADS * (HD / 16); i += 256) {
++    const int m = i / (HD / 16), c = (i % (HD / 16)) * 16;
++    *reinterpret_cast<uint4*>(&smQ[m][c]) = make_uint4(0u, 0u, 0u, 0u);
++  }
++  __syncthreads();
++  int n_max = 0;
++#pragma unroll 1
++  for (int r = 0; r < rows; ++r) n_max = max(n_max, s_n[r]);
++  if (n_max == 0) return;
++
++  // This warp's A fragments for all 4 k-steps, and the weights of its 4 rows.
++  uint32_t a[4][4];
++#pragma unroll
++  for (int ks = 0; ks < 4; ++ks) {
++    const int k0 = ks * 32 + tg * 4;
++    a[ks][0] = *reinterpret_cast<const uint32_t*>(&smQ[warp * 16 + gid][k0]);
++    a[ks][1] = *reinterpret_cast<const uint32_t*>(&smQ[warp * 16 + gid + 8][k0]);
++    a[ks][2] = *reinterpret_cast<const uint32_t*>(&smQ[warp * 16 + gid][k0 + 16]);
++    a[ks][3] = *reinterpret_cast<const uint32_t*>(&smQ[warp * 16 + gid + 8][k0 + 16]);
++  }
++  const int h = gid & 3;
++  const int r_lo = warp * 4 + (gid >> 2), r_hi = r_lo + 2;
++  const float w_lo = (r_lo < rows) ? weff[r_lo * ml5_idx::HEADS + h] : 0.0f;
++  const float w_hi = (r_hi < rows) ? weff[r_hi * ml5_idx::HEADS + h] : 0.0f;
++  const int n_lo = (r_lo < rows) ? s_n[r_lo] : 0;
++  const int n_hi = (r_hi < rows) ? s_n[r_hi] : 0;
++  const int64_t base = (int64_t)slot_ids[0] * max_seq;
++
++  for (int t0 = blockIdx.x * KT; t0 < n_max; t0 += gridDim.x * KT) {
++    __syncthreads();
++    for (int i = tid; i < KT * (HD / 16); i += 256) {
++      const int r = i / (HD / 16), c = (i % (HD / 16)) * 16;
++      const int t = min(t0 + r, n_max - 1);
++      *reinterpret_cast<uint4*>(&smK[r][c]) = __ldg(reinterpret_cast<const uint4*>(ik_pool + (base + t) * HD + c));
++    }
++    if (tid < KT) smKs[tid] = __ldg(iks_pool + base + min(t0 + tid, n_max - 1));
++    __syncthreads();
++#pragma unroll
++    for (int nt = 0; nt < KT / 8; ++nt) {
++      float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++      for (int ks = 0; ks < 4; ++ks) {
++        const int k0 = ks * 32 + tg * 4;
++        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0]);
++        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0 + 16]);
++        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                     : "r"(a[ks][0]), "r"(a[ks][1]), "r"(a[ks][2]), "r"(a[ks][3]), "r"(b0), "r"(b1));
++      }
++      const int col = nt * 8 + tg * 2;
++      const float ks0 = smKs[col], ks1 = smKs[col + 1];
++      float v[4] = {fmaxf(c[0] * ks0, 0.0f) * w_lo, fmaxf(c[1] * ks1, 0.0f) * w_lo,
++                    fmaxf(c[2] * ks0, 0.0f) * w_hi, fmaxf(c[3] * ks1, 0.0f) * w_hi};
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        v[j] += __shfl_xor_sync(0xffffffffu, v[j], 4);
++        v[j] += __shfl_xor_sync(0xffffffffu, v[j], 8);
++      }
++      if (h == 0) {
++        const int t = t0 + col;
++        if (t < n_lo) scores[(int64_t)r_lo * max_seq + t] = v[0];
++        if (t + 1 < n_lo) scores[(int64_t)r_lo * max_seq + t + 1] = v[1];
++        if (t < n_hi) scores[(int64_t)r_hi * max_seq + t] = v[2];
++        if (t + 1 < n_hi) scores[(int64_t)r_hi * max_seq + t + 1] = v[3];
++      }
++    }
++  }
+ }
+ 
+ // Top `topk` of each row's scores over [0, n), n = positions + 1 > topk, as positions in increasing order; equal
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+index 3abea97dcd..72bbc06057 100644
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -270,3 +270,176 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+ }
+ 
+ }  // extern "C"
++
++extern "C" {
++
++// Flash-MQA over each row's selected positions (topk_idx [B][topk], from the DSA indexer), for prefill rows with
++// more than topk positions; other rows are left as they are. One query per block (grid B, block 64): warp d_half
++// computes one 8-key half of each 16-key score tile over all 256 dims, swaps it with the other warp, and owns
++// 128 output dims. The next tile's FP8 rows are fetched into registers while the current one is used.
++__global__ void __launch_bounds__(64) tf_ml5_sparse_mqa_sel_tc(
++    const __nv_bfloat16* __restrict__ Q,
++    const uint8_t* __restrict__ k_pool,
++    const float* __restrict__ ks_pool,
++    const uint8_t* __restrict__ v_pool,
++    const float* __restrict__ vs_pool,
++    __nv_bfloat16* __restrict__ out,
++    const int32_t* __restrict__ slot_ids,
++    const int32_t* __restrict__ positions,
++    const int32_t* __restrict__ topk_idx,
++    int B, int max_seq, int n_heads, int topk, float scale) {
++  ML5_PDL_ENTRY();
++  constexpr int BKV = 16;
++  constexpr int HD = 256;
++  constexpr int NH = 16;
++  constexpr int NT = 64;
++  constexpr int RS = HD + 8;
++  constexpr int PER = BKV * (HD / 4) / NT;
++  __shared__ __align__(16) __nv_bfloat16 smQ[NH][RS];
++  __shared__ __align__(16) __nv_bfloat16 smK[BKV][RS];
++  __shared__ __align__(16) __nv_bfloat16 smV[BKV][RS];
++  __shared__ float4 smX[2][32];
++  const int b = blockIdx.x;
++  if (b >= B || positions[b] + 1 <= topk) return;
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int gid = lane >> 2;
++  const int tg = lane & 3;
++  const int d_half = warp;
++  const int64_t sl_base = (int64_t)slot_ids[b] * max_seq;
++  const int32_t* sel = topk_idx + (int64_t)b * topk;
++  const int n_tiles = topk / BKV;
++
++  for (int idx = tid; idx < NH * (HD / 8); idx += NT) {
++    const int row = idx >> 5;
++    const int c8 = (idx & 31) * 8;
++    *reinterpret_cast<uint4*>(&smQ[row][c8]) = __ldg(reinterpret_cast<const uint4*>(Q + ((int64_t)b * n_heads + row) * HD + c8));
++  }
++
++  uint32_t rk[PER], rv[PER];
++  float rks[PER], rvs[PER];
++  auto fetch = [&](int k) {
++#pragma unroll
++    for (int i = 0; i < PER; ++i) {
++      const int idx = tid + i * NT;
++      const int64_t row = sl_base + __ldg(sel + k * BKV + idx / (HD / 4));
++      const int d = (idx % (HD / 4)) * 4;
++      rk[i] = __ldg(reinterpret_cast<const uint32_t*>(k_pool + row * HD + d));
++      rv[i] = __ldg(reinterpret_cast<const uint32_t*>(v_pool + row * HD + d));
++      rks[i] = __ldg(ks_pool + row);
++      rvs[i] = __ldg(vs_pool + row);
++    }
++  };
++  auto store = [&]() {
++#pragma unroll
++    for (int i = 0; i < PER; ++i) {
++      const int idx = tid + i * NT;
++      const int r = idx / (HD / 4);
++      const int d = (idx % (HD / 4)) * 4;
++      float fk[4], fv[4];
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        __nv_fp8_e4m3 qk; qk.__x = (uint8_t)(rk[i] >> (8 * j));
++        __nv_fp8_e4m3 qv; qv.__x = (uint8_t)(rv[i] >> (8 * j));
++        fk[j] = (float)qk * rks[i];
++        fv[j] = (float)qv * rvs[i];
++      }
++      *reinterpret_cast<uint2*>(&smK[r][d]) = make_uint2(ml5_pack_bf16x2(fk[0], fk[1]), ml5_pack_bf16x2(fk[2], fk[3]));
++      *reinterpret_cast<uint2*>(&smV[r][d]) = make_uint2(ml5_pack_bf16x2(fv[0], fv[1]), ml5_pack_bf16x2(fv[2], fv[3]));
++    }
++  };
++
++  float o[16][4];
++#pragma unroll
++  for (int d = 0; d < 16; ++d) { o[d][0] = 0.f; o[d][1] = 0.f; o[d][2] = 0.f; o[d][3] = 0.f; }
++  float m0 = -1e30f, m1 = -1e30f;
++  float l0 = 0.0f, l1 = 0.0f;
++  fetch(0);
++  for (int k = 0; k < n_tiles; ++k) {
++    __syncthreads();
++    store();
++    __syncthreads();
++    if (k + 1 < n_tiles) fetch(k + 1);
++
++    float h[4] = {0.f, 0.f, 0.f, 0.f};
++    const int kr = d_half * 8 + gid;
++#pragma unroll 4
++    for (int k0 = 0; k0 < HD; k0 += 16) {
++      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smQ[gid][k0 + tg * 2]);
++      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smQ[gid + 8][k0 + tg * 2]);
++      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smQ[gid][k0 + 8 + tg * 2]);
++      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smQ[gid + 8][k0 + 8 + tg * 2]);
++      const uint32_t b0_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + tg * 2]);
++      const uint32_t b1_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + 8 + tg * 2]);
++      ml5_mma_m16n8k16_bf16(h[0], h[1], h[2], h[3], a0, a1, a2, a3, b0_r, b1_r);
++    }
++    // The barrier at the top of the next tile keeps the other warp's read ahead of this warp's next write.
++    smX[warp][lane] = make_float4(h[0], h[1], h[2], h[3]);
++    __syncthreads();
++    const float4 x = smX[warp ^ 1][lane];
++    const float4 lo = d_half ? x : make_float4(h[0], h[1], h[2], h[3]);
++    const float4 hi = d_half ? make_float4(h[0], h[1], h[2], h[3]) : x;
++    const float s[2][4] = {{lo.x * scale, lo.y * scale, lo.z * scale, lo.w * scale},
++                           {hi.x * scale, hi.y * scale, hi.z * scale, hi.w * scale}};
++
++    float rmax0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
++    float rmax1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
++    rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
++    rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
++    rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
++    rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
++    const float m0_new = fmaxf(m0, rmax0);
++    const float m1_new = fmaxf(m1, rmax1);
++    const float alpha0 = expf(m0 - m0_new);
++    const float alpha1 = expf(m1 - m1_new);
++#pragma unroll
++    for (int d = 0; d < 16; ++d) {
++      o[d][0] *= alpha0; o[d][1] *= alpha0;
++      o[d][2] *= alpha1; o[d][3] *= alpha1;
++    }
++    const float p00 = expf(s[0][0] - m0_new), p01 = expf(s[0][1] - m0_new);
++    const float p02 = expf(s[0][2] - m1_new), p03 = expf(s[0][3] - m1_new);
++    const float p10 = expf(s[1][0] - m0_new), p11 = expf(s[1][1] - m0_new);
++    const float p12 = expf(s[1][2] - m1_new), p13 = expf(s[1][3] - m1_new);
++    float psum0 = p00 + p01 + p10 + p11;
++    float psum1 = p02 + p03 + p12 + p13;
++    psum0 += __shfl_xor_sync(0xffffffffu, psum0, 1);
++    psum0 += __shfl_xor_sync(0xffffffffu, psum0, 2);
++    psum1 += __shfl_xor_sync(0xffffffffu, psum1, 1);
++    psum1 += __shfl_xor_sync(0xffffffffu, psum1, 2);
++    l0 = l0 * alpha0 + psum0;
++    l1 = l1 * alpha1 + psum1;
++    m0 = m0_new;
++    m1 = m1_new;
++    const uint32_t pa0 = ml5_pack_bf16x2(p00, p01);
++    const uint32_t pa1 = ml5_pack_bf16x2(p02, p03);
++    const uint32_t pa2 = ml5_pack_bf16x2(p10, p11);
++    const uint32_t pa3 = ml5_pack_bf16x2(p12, p13);
++    const uint32_t v_addr = (uint32_t)__cvta_generic_to_shared(&smV[lane & 15][d_half * 128 + (lane >> 4) * 8]);
++#pragma unroll
++    for (int d = 0; d < 16; d += 2) {
++      uint32_t vb0, vb1, vb2, vb3;
++      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++                   : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3)
++                   : "r"(v_addr + d * 16));
++      ml5_mma_m16n8k16_bf16(o[d][0], o[d][1], o[d][2], o[d][3], pa0, pa1, pa2, pa3, vb0, vb1);
++      ml5_mma_m16n8k16_bf16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3], pa0, pa1, pa2, pa3, vb2, vb3);
++    }
++  }
++
++  const float inv0 = 1.0f / l0;
++  const float inv1 = 1.0f / l1;
++  __nv_bfloat16* op0 = out + ((int64_t)b * n_heads + gid) * HD + d_half * 128;
++  __nv_bfloat16* op1 = out + ((int64_t)b * n_heads + gid + 8) * HD + d_half * 128;
++#pragma unroll
++  for (int d = 0; d < 16; ++d) {
++    const int col = d * 8 + tg * 2;
++    op0[col] = __float2bfloat16(o[d][0] * inv0);
++    op0[col + 1] = __float2bfloat16(o[d][1] * inv0);
++    op1[col] = __float2bfloat16(o[d][2] * inv1);
++    op1[col + 1] = __float2bfloat16(o[d][3] * inv1);
++  }
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index e9a32e3f23..ec5832d532 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -435,7 +435,7 @@ __global__ void tf_ml5_mqa_dec_scores(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk, float scale,
+-    const int32_t* __restrict__ topk_idx, int only_indexed) {
++    const int32_t* __restrict__ topk_idx) {
+   ML5_PDL_ENTRY();
+   constexpr int HD_MAX = 256;
+   constexpr int PL_MAX = HD_MAX / 32;
+@@ -444,7 +444,6 @@ __global__ void tf_ml5_mqa_dec_scores(
+   const int seq_len = positions[b] + 1;
+   // topk_idx: the indexer's positions for rows longer than topk; without it those rows read the last topk.
+   const bool indexed = topk_idx != nullptr && seq_len > topk;
+-  if (only_indexed && !indexed) return;
+   const int num_active = (seq_len <= topk) ? seq_len : topk;
+   const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
+   const int t0 = blockIdx.x * ML5_MQA_DEC_TOK;
+@@ -519,7 +518,7 @@ __global__ void __launch_bounds__(ML5_MQA_DEC_DIMS) tf_ml5_mqa_dec_combine(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk,
+-    const int32_t* __restrict__ topk_idx, int only_indexed) {
++    const int32_t* __restrict__ topk_idx) {
+   ML5_PDL_ENTRY();
+   const int parts = head_dim / ML5_MQA_DEC_DIMS;
+   const int h = blockIdx.x / parts;
+@@ -528,7 +527,6 @@ __global__ void __launch_bounds__(ML5_MQA_DEC_DIMS) tf_ml5_mqa_dec_combine(
+   if (b >= B || h >= n_heads) return;
+   const int seq_len = positions[b] + 1;
+   const bool indexed = topk_idx != nullptr && seq_len > topk;
+-  if (only_indexed && !indexed) return;
+   const int n = (seq_len <= topk) ? seq_len : topk;
+   const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
+   const int64_t slot_row = (int64_t)slot_ids[b] * max_seq;
+diff --git a/zig/src/families/mistral5/cuda_indexer.zig b/zig/src/families/mistral5/cuda_indexer.zig
+index 99f9f07407..6deac5ed68 100644
+--- a/zig/src/families/mistral5/cuda_indexer.zig
++++ b/zig/src/families/mistral5/cuda_indexer.zig
+@@ -17,10 +17,15 @@ const TOPK_THREADS = 1024; // ml5_idx::TOPK_THREADS
+ const DECODE_SCORE_BLOCKS = 96;
+ /// Most blocks a prefill slice's score kernel uses.
+ const SLICE_SCORE_BLOCKS = 192;
++/// Prefill rows selected before one attention launch: enough blocks to fill the GPU, 4 MiB of positions.
++const SELECT_GROUP = 512;
++/// Rows of scores held at once (SCORE_ROWS x max_seq floats), so one top-k launch has enough blocks.
++const SCORE_ROWS = 128;
+ 
+-pub fn scoreSmem(rows: usize) u32 {
+-    return @intCast(rows * HEADS * HEAD_DIM * 4 + rows * HEADS * 4);
+-}
++/// Dynamic shared memory of the decode score kernel: one row's query floats and head weights.
++const DECODE_SCORE_SMEM: u32 = HEADS * HEAD_DIM * 4 + HEADS * 4;
++/// Keys per tile of the tensor-core slice score kernel (its KT).
++const SLICE_KEYS = 64;
+ 
+ pub const Indexer = struct {
+     on: bool = false,
+@@ -34,11 +39,13 @@ pub const Indexer = struct {
+     w: CUdeviceptr = 0,
+     /// [chunk][HEADS * HEAD_DIM] f32: the FP8 query values
+     qf: CUdeviceptr = 0,
++    /// [chunk][HEADS * HEAD_DIM] the same as FP8 bytes, for the tensor-core scores
++    q8: CUdeviceptr = 0,
+     /// [chunk][HEADS] f32: head weights with the query scales folded in
+     weff: CUdeviceptr = 0,
+-    /// [SLICE_ROWS][max_seq] f32
++    /// [SCORE_ROWS][max_seq] f32
+     scores: CUdeviceptr = 0,
+-    /// [SLICE_ROWS][topk] i32: the attended positions, increasing
++    /// [SELECT_GROUP][topk] i32: the attended positions, increasing
+     selected: CUdeviceptr = 0,
+ 
+     /// On unless M5_DSA_INDEXER=0, when every sparse MQA layer has its indexer weights.
+@@ -59,9 +66,10 @@ pub const Indexer = struct {
+         self.k_raw = try eng.trackAlloc(mb * HEAD_DIM * 2);
+         self.w = try eng.trackAlloc(mb * HEADS * 2);
+         self.qf = try eng.trackAlloc(mb * HEADS * HEAD_DIM * 4);
++        self.q8 = try eng.trackAlloc(mb * HEADS * HEAD_DIM);
+         self.weff = try eng.trackAlloc(mb * HEADS * 4);
+-        self.scores = try eng.trackAlloc(SLICE_ROWS * @as(usize, eng.max_seq) * 4);
+-        self.selected = try eng.trackAlloc(SLICE_ROWS * @as(usize, eng.cfg.dsa.topk) * 4);
++        self.scores = try eng.trackAlloc(SCORE_ROWS * @as(usize, eng.max_seq) * 4);
++        self.selected = try eng.trackAlloc(SELECT_GROUP * @as(usize, eng.cfg.dsa.topk) * 4);
+     }
+ 
+     /// Writes the keys of the B rows of eng.norm_buf at eng.d_slot_ids / eng.d_positions.
+@@ -88,24 +96,35 @@ pub const Indexer = struct {
+         try self.prepQueries(eng, w, B);
+         const q_bytes: u64 = @as(u64, eng.cfg.n_heads) * eng.cfg.head_dim * 2;
+         if (B < types.MQA_TC_MIN_ROWS) {
+-            try self.select(eng, pool, 0, B, .decode, keys);
++            try self.score(eng, pool, 0, B, .decode, keys, self.scores);
++            try self.topk(eng, 0, B, self.selected);
+             return types.sparseMqaRows(eng, pool, .{ .q = eng.mqa_q, .out = eng.mqa_out, .slots = eng.d_slot_ids, .positions = eng.d_positions, .B = B, .selected = self.selected });
+         }
+-        // Prefill: the tensor-core kernel takes every row, then each slice of long rows is redone over its selection.
++        // Prefill: the tensor-core window kernel takes every row, then the long rows are redone over their selection,
++        // SELECT_GROUP rows per attention launch.
+         try types.sparseMqa(eng, pool, eng.d_slot_ids, eng.d_positions, B);
+-        var r = first_long;
+-        while (r < B) : (r += SLICE_ROWS) {
+-            const rows = @min(SLICE_ROWS, B - r);
+-            const ru: u64 = @intCast(r);
+-            try self.select(eng, pool, r, rows, .slice, keys);
+-            try types.sparseMqaRows(eng, pool, .{
+-                .q = eng.mqa_q + ru * q_bytes,
+-                .out = eng.mqa_out + ru * q_bytes,
+-                .slots = eng.d_slot_ids + ru * 4,
+-                .positions = eng.d_positions + ru * 4,
+-                .B = rows,
++        const topk_bytes: u64 = @as(u64, eng.cfg.dsa.topk) * 4;
++        var g = first_long;
++        while (g < B) : (g += SELECT_GROUP) {
++            const g_rows = @min(SELECT_GROUP, B - g);
++            var r: i32 = 0;
++            while (r < g_rows) : (r += SCORE_ROWS) {
++                const s_rows = @min(SCORE_ROWS, g_rows - r);
++                var sr: i32 = 0;
++                while (sr < s_rows) : (sr += SLICE_ROWS) {
++                    const scores = self.scores + @as(u64, @intCast(sr)) * eng.max_seq * 4;
++                    try self.score(eng, pool, g + r + sr, @min(SLICE_ROWS, s_rows - sr), .slice, keys, scores);
++                }
++                try self.topk(eng, g + r, s_rows, self.selected + @as(u64, @intCast(r)) * topk_bytes);
++            }
++            const gu: u64 = @intCast(g);
++            try types.sparseMqaSelected(eng, pool, .{
++                .q = eng.mqa_q + gu * q_bytes,
++                .out = eng.mqa_out + gu * q_bytes,
++                .slots = eng.d_slot_ids + gu * 4,
++                .positions = eng.d_positions + gu * 4,
++                .B = g_rows,
+                 .selected = self.selected,
+-                .only_selected = true,
+             });
+         }
+     }
+@@ -127,39 +146,52 @@ pub const Indexer = struct {
+         var pq = self.q;
+         var pw = self.w;
+         var pqf = self.qf;
++        var pq8 = self.q8;
+         var pwe = self.weff;
+         var pB = B;
+         // vLLM weights_scale = head_dim^-0.5 * n_heads^-0.5, a Python float.
+         var pws: f32 = @floatCast(1.0 / @sqrt(@as(f64, HEAD_DIM)) * (1.0 / @sqrt(@as(f64, HEADS))));
+-        var args = [_]?*anyopaque{ &pq, &pw, &pqf, &pwe, &pB, &pws };
++        var args = [_]?*anyopaque{ &pq, &pw, &pqf, &pq8, &pwe, &pB, &pws };
+         try eng.cuda.launchOn(eng.stream, eng.k.idx_q_prep, .{ @intCast(B), 1, 1 }, .{ HEADS * 32, 1, 1 }, 0, &args);
+     }
+ 
+     const Rows = enum { decode, slice };
+ 
+-    /// Scores and top-k selection of rows [r0, r0 + rows) into self.selected (indexed from r0).
+-    fn select(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, r0: i32, rows: i32, kind: Rows, keys: usize) !void {
++    /// Indexer scores of rows [r0, r0 + rows) into `scores` (indexed from r0).
++    fn score(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, r0: i32, rows: i32, kind: Rows, keys: usize, scores: CUdeviceptr) !void {
+         const ru: u64 = @intCast(r0);
+-        var pqf = self.qf + ru * HEADS * HEAD_DIM * 4;
++        var pq = switch (kind) {
++            .decode => self.qf + ru * HEADS * HEAD_DIM * 4,
++            .slice => self.q8 + ru * HEADS * HEAD_DIM,
++        };
+         var pwe = self.weff + ru * HEADS * 4;
+         var pik = pool.ik_pool;
+         var piks = pool.iks_pool;
+-        var psc = self.scores;
++        var psc = scores;
+         var psl = eng.d_slot_ids + ru * 4;
+         var ppos = eng.d_positions + ru * 4;
+         var pB = rows;
+         var pms: i32 = @intCast(eng.max_seq);
+         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+-        var args = [_]?*anyopaque{ &pqf, &pwe, &pik, &piks, &psc, &psl, &ppos, &pB, &pms, &ptk };
++        var args = [_]?*anyopaque{ &pq, &pwe, &pik, &piks, &psc, &psl, &ppos, &pB, &pms, &ptk };
+         switch (kind) {
+-            .decode => try eng.cuda.launchOn(eng.stream, eng.k.idx_scores, .{ DECODE_SCORE_BLOCKS, @intCast(rows), 1 }, .{ SCORE_KEYS, 1, 1 }, scoreSmem(1), &args),
++            .decode => try eng.cuda.launchOn(eng.stream, eng.k.idx_scores, .{ DECODE_SCORE_BLOCKS, @intCast(rows), 1 }, .{ SCORE_KEYS, 1, 1 }, DECODE_SCORE_SMEM, &args),
+             .slice => {
+-                const want = if (keys == 0) SLICE_SCORE_BLOCKS else (keys + SCORE_KEYS - 1) / SCORE_KEYS;
++                const want = if (keys == 0) SLICE_SCORE_BLOCKS else (keys + SLICE_KEYS - 1) / SLICE_KEYS;
+                 const blocks: u32 = @intCast(std.math.clamp(want, 1, SLICE_SCORE_BLOCKS));
+-                try eng.cuda.launchOn(eng.stream, eng.k.idx_scores_rows32, .{ blocks, 1, 1 }, .{ SCORE_KEYS, 1, 1 }, scoreSmem(SLICE_ROWS), &args);
++                try eng.cuda.launchOn(eng.stream, eng.k.idx_scores_tc, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+             },
+         }
+-        var psel = self.selected;
++    }
++
++    /// Top-k positions of rows [r0, r0 + rows), whose scores start at self.scores, into `selected`.
++    fn topk(self: *const Indexer, eng: anytype, r0: i32, rows: i32, selected: CUdeviceptr) !void {
++        var psc = self.scores;
++        var psel = selected;
++        var ppos = eng.d_positions + @as(u64, @intCast(r0)) * 4;
++        var pB = rows;
++        var pms: i32 = @intCast(eng.max_seq);
++        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+         var targs = [_]?*anyopaque{ &psc, &psel, &ppos, &pB, &pms, &ptk };
+         try eng.cuda.launchOn(eng.stream, eng.k.idx_topk, .{ @intCast(rows), 1, 1 }, .{ TOPK_THREADS, 1, 1 }, 0, &targs);
+     }
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 78fae2d57f..a80df77caf 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -111,11 +111,12 @@ pub const Kernels = struct {
+     mqa_dec_scores: CUfunction,
+     mqa_dec_combine: CUfunction,
+     sparse_mqa_fp8_tc: CUfunction,
++    sparse_mqa_sel_tc: CUfunction,
+     idx_layernorm: CUfunction,
+     idx_k_write: CUfunction,
+     idx_q_prep: CUfunction,
+     idx_scores: CUfunction,
+-    idx_scores_rows32: CUfunction,
++    idx_scores_tc: CUfunction,
+     idx_topk: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+@@ -175,11 +176,12 @@ pub const Kernels = struct {
+             .mqa_dec_scores = try c.getFn(mod, "tf_ml5_mqa_dec_scores"),
+             .mqa_dec_combine = try c.getFn(mod, "tf_ml5_mqa_dec_combine"),
+             .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tc"),
++            .sparse_mqa_sel_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_sel_tc"),
+             .idx_layernorm = try c.getFn(mod, "tf_ml5_idx_layernorm"),
+             .idx_k_write = try c.getFn(mod, "tf_ml5_idx_k_write"),
+             .idx_q_prep = try c.getFn(mod, "tf_ml5_idx_q_prep"),
+             .idx_scores = try c.getFn(mod, "tf_ml5_idx_scores"),
+-            .idx_scores_rows32 = try c.getFn(mod, "tf_ml5_idx_scores_rows32"),
++            .idx_scores_tc = try c.getFn(mod, "tf_ml5_idx_scores_tc"),
+             .idx_topk = try c.getFn(mod, "tf_ml5_idx_topk"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+@@ -192,7 +194,6 @@ pub const Kernels = struct {
+             .mtp_verify_sample = try c.getFn(mod, "tf_ml5_mtp_verify_sample"),
+         };
+         try c.setMaxDynamicSmem(k.sparse_mqa_fp8_tc, MQA_TC_SMEM);
+-        try c.setMaxDynamicSmem(k.idx_scores_rows32, @intCast(indexer_mod.scoreSmem(indexer_mod.SLICE_ROWS)));
+         return k;
+     }
+ };
+@@ -774,8 +775,8 @@ fn mqaScale(cfg: anytype) f32 {
+     return 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+ }
+ 
+-/// Rows for the two-pass MQA kernels. With `selected` set ([B][topk] positions from the indexer), rows longer than
+-/// topk attend those positions instead of the last topk; with `only_selected` the other rows are left as they are.
++/// Rows for the MQA kernels. With `selected` set ([B][topk] positions from the indexer), rows longer than topk attend
++/// those positions instead of the last topk.
+ pub const MqaRows = struct {
+     q: CUdeviceptr,
+     out: CUdeviceptr,
+@@ -783,9 +784,31 @@ pub const MqaRows = struct {
+     positions: CUdeviceptr,
+     B: i32,
+     selected: CUdeviceptr = 0,
+-    only_selected: bool = false,
+ };
+ 
++/// Tensor-core MQA of the rows with more than topk positions over their `selected` positions (prefill); other rows
++/// are left as they are.
++pub fn sparseMqaSelected(eng: anytype, pool: *const MqaPool, r: MqaRows) !void {
++    const cfg = eng.cfg;
++    if (cfg.n_heads != 16 or cfg.head_dim != 256 or cfg.dsa.topk % 16 != 0) return error.UnsupportedMqaShape;
++    var pq = r.q;
++    var pkc = pool.k_pool;
++    var pks = pool.ks_pool;
++    var pvc = pool.v_pool;
++    var pvs = pool.vs_pool;
++    var po = r.out;
++    var psl = r.slots;
++    var ppos = r.positions;
++    var psel = r.selected;
++    var pB = r.B;
++    var pms: i32 = @intCast(eng.max_seq);
++    var pnh: i32 = @intCast(cfg.n_heads);
++    var ptk: i32 = @intCast(cfg.dsa.topk);
++    var pscale: f32 = mqaScale(cfg);
++    var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &psel, &pB, &pms, &pnh, &ptk, &pscale };
++    try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_sel_tc, .{ @intCast(r.B), 1, 1 }, .{ 64, 1, 1 }, 0, &args);
++}
++
+ /// At most MQA_TC_MIN_ROWS rows (the size of eng.mqa_scores).
+ pub fn sparseMqaRows(eng: anytype, pool: *const MqaPool, r: MqaRows) !void {
+     const cfg = eng.cfg;
+@@ -806,11 +829,10 @@ pub fn sparseMqaRows(eng: anytype, pool: *const MqaPool, r: MqaRows) !void {
+     var ptk: i32 = @intCast(cfg.dsa.topk);
+     var pscale: f32 = mqaScale(cfg);
+     var psel = r.selected;
+-    var ponly: i32 = @intFromBool(r.only_selected);
+     var psc = eng.mqa_scores;
+-    var sargs = [_]?*anyopaque{ &pq, &pkc, &pks, &psc, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale, &psel, &ponly };
++    var sargs = [_]?*anyopaque{ &pq, &pkc, &pks, &psc, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale, &psel };
+     try eng.cuda.launchOn(eng.stream, eng.k.mqa_dec_scores, .{ @intCast(cfg.dsa.topk / MQA_DEC_TOK), @intCast(r.B), 1 }, .{ 256, 1, 1 }, 0, &sargs);
+-    var cargs = [_]?*anyopaque{ &psc, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &psel, &ponly };
++    var cargs = [_]?*anyopaque{ &psc, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &psel };
+     try eng.cuda.launchOn(eng.stream, eng.k.mqa_dec_combine, .{ @intCast(cfg.n_heads * cfg.head_dim / MQA_DEC_DIMS), @intCast(r.B), 1 }, .{ MQA_DEC_DIMS, 1, 1 }, 2 * cfg.dsa.topk * 4, &cargs);
+ }
+ 
+-- 
+2.56.1
+

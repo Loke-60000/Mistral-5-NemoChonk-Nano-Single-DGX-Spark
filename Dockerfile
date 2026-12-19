@@ -19,7 +19,8 @@ RUN for p in /src/patches/*.patch; do git apply "$p"; done
 
 RUN mkdir -p /opt/nemochonk \
  && ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache /opt/zig-aarch64-linux-${ZIG_VERSION}/zig build-exe -O ReleaseFast -lc \
-      --dep tekken -Mroot=zig/src/families/mistral5/server.zig -Mtekken=zig/src/core/tokenizer/tekken.zig \
+      --dep tekken --dep copy_index -Mroot=zig/src/families/mistral5/server.zig \
+      -Mtekken=zig/src/core/tokenizer/tekken.zig -Mcopy_index=zig/src/core/copy_index.zig \
       -femit-bin=/opt/nemochonk/m5-server \
  && nvcc -arch=sm_121 --cubin -O3 -o /opt/nemochonk/mistral5_ops.cubin zig/kernels/cuda/mistral5_ops.cu \
  && cp LICENSE /opt/nemochonk/ && rm -rf /tmp/zig-cache /src

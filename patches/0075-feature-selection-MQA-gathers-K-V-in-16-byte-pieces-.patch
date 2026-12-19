@@ -1,0 +1,156 @@
+From effe75f096e6120e530d2767c3c58a3ffff85699 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:00:00 +0100
+Subject: [PATCH 75/77] feature: selection MQA gathers K/V in 16-byte pieces
+ and keeps Q fragments in registers; prefill runs the window kernel only on
+ rows within topk
+
+---
+ zig/kernels/cuda/mistral5_mqa_tc.cuh       | 73 +++++++++++++---------
+ zig/src/families/mistral5/cuda_indexer.zig | 12 +++-
+ 2 files changed, 51 insertions(+), 34 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+index 72bbc06057..bfe6dc246e 100644
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -294,8 +294,10 @@ __global__ void __launch_bounds__(64) tf_ml5_sparse_mqa_sel_tc(
+   constexpr int NH = 16;
+   constexpr int NT = 64;
+   constexpr int RS = HD + 8;
+-  constexpr int PER = BKV * (HD / 4) / NT;
+-  __shared__ __align__(16) __nv_bfloat16 smQ[NH][RS];
++  // Each thread moves 16-byte pieces of PER tile rows: rows tid / 16 + 4i, bytes (tid % 16) * 16.
++  constexpr int SEGS = HD / 16;
++  constexpr int PER = BKV * SEGS / NT;
++  static_assert(NH == BKV, "Q is staged through the K tile");
+   __shared__ __align__(16) __nv_bfloat16 smK[BKV][RS];
+   __shared__ __align__(16) __nv_bfloat16 smV[BKV][RS];
+   __shared__ float4 smX[2][32];
+@@ -314,39 +316,52 @@ __global__ void __launch_bounds__(64) tf_ml5_sparse_mqa_sel_tc(
+   for (int idx = tid; idx < NH * (HD / 8); idx += NT) {
+     const int row = idx >> 5;
+     const int c8 = (idx & 31) * 8;
+-    *reinterpret_cast<uint4*>(&smQ[row][c8]) = __ldg(reinterpret_cast<const uint4*>(Q + ((int64_t)b * n_heads + row) * HD + c8));
++    *reinterpret_cast<uint4*>(&smK[row][c8]) = __ldg(reinterpret_cast<const uint4*>(Q + ((int64_t)b * n_heads + row) * HD + c8));
++  }
++  __syncthreads();
++  // The Q A-fragments of all 16 k-steps stay in registers; the barrier at the top of the first tile frees smK.
++  uint32_t qa[HD / 16][4];
++#pragma unroll
++  for (int ks = 0; ks < HD / 16; ++ks) {
++    qa[ks][0] = *reinterpret_cast<const uint32_t*>(&smK[gid][ks * 16 + tg * 2]);
++    qa[ks][1] = *reinterpret_cast<const uint32_t*>(&smK[gid + 8][ks * 16 + tg * 2]);
++    qa[ks][2] = *reinterpret_cast<const uint32_t*>(&smK[gid][ks * 16 + 8 + tg * 2]);
++    qa[ks][3] = *reinterpret_cast<const uint32_t*>(&smK[gid + 8][ks * 16 + 8 + tg * 2]);
+   }
+ 
+-  uint32_t rk[PER], rv[PER];
++  uint4 rk[PER], rv[PER];
+   float rks[PER], rvs[PER];
++  const int seg = tid % SEGS;
+   auto fetch = [&](int k) {
+ #pragma unroll
+     for (int i = 0; i < PER; ++i) {
+-      const int idx = tid + i * NT;
+-      const int64_t row = sl_base + __ldg(sel + k * BKV + idx / (HD / 4));
+-      const int d = (idx % (HD / 4)) * 4;
+-      rk[i] = __ldg(reinterpret_cast<const uint32_t*>(k_pool + row * HD + d));
+-      rv[i] = __ldg(reinterpret_cast<const uint32_t*>(v_pool + row * HD + d));
++      const int64_t row = sl_base + __ldg(sel + k * BKV + tid / SEGS + i * (NT / SEGS));
++      rk[i] = __ldg(reinterpret_cast<const uint4*>(k_pool + row * HD) + seg);
++      rv[i] = __ldg(reinterpret_cast<const uint4*>(v_pool + row * HD) + seg);
+       rks[i] = __ldg(ks_pool + row);
+       rvs[i] = __ldg(vs_pool + row);
+     }
+   };
++  // bf16(float(fp8) * scale) per element, 16 elements into smem.
++  auto dequant = [](uint4 q, float sc, __nv_bfloat16* dst) {
++    const uint32_t w[4] = {q.x, q.y, q.z, q.w};
++    uint32_t p[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      __nv_fp8_e4m3 lo, hi;
++      lo.__x = (uint8_t)(w[j >> 1] >> (16 * (j & 1)));
++      hi.__x = (uint8_t)(w[j >> 1] >> (16 * (j & 1) + 8));
++      p[j] = ml5_pack_bf16x2((float)lo * sc, (float)hi * sc);
++    }
++    reinterpret_cast<uint4*>(dst)[0] = make_uint4(p[0], p[1], p[2], p[3]);
++    reinterpret_cast<uint4*>(dst)[1] = make_uint4(p[4], p[5], p[6], p[7]);
++  };
+   auto store = [&]() {
+ #pragma unroll
+     for (int i = 0; i < PER; ++i) {
+-      const int idx = tid + i * NT;
+-      const int r = idx / (HD / 4);
+-      const int d = (idx % (HD / 4)) * 4;
+-      float fk[4], fv[4];
+-#pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        __nv_fp8_e4m3 qk; qk.__x = (uint8_t)(rk[i] >> (8 * j));
+-        __nv_fp8_e4m3 qv; qv.__x = (uint8_t)(rv[i] >> (8 * j));
+-        fk[j] = (float)qk * rks[i];
+-        fv[j] = (float)qv * rvs[i];
+-      }
+-      *reinterpret_cast<uint2*>(&smK[r][d]) = make_uint2(ml5_pack_bf16x2(fk[0], fk[1]), ml5_pack_bf16x2(fk[2], fk[3]));
+-      *reinterpret_cast<uint2*>(&smV[r][d]) = make_uint2(ml5_pack_bf16x2(fv[0], fv[1]), ml5_pack_bf16x2(fv[2], fv[3]));
++      const int r = tid / SEGS + i * (NT / SEGS);
++      dequant(rk[i], rks[i], &smK[r][seg * 16]);
++      dequant(rv[i], rvs[i], &smV[r][seg * 16]);
+     }
+   };
+ 
+@@ -364,15 +379,11 @@ __global__ void __launch_bounds__(64) tf_ml5_sparse_mqa_sel_tc(
+ 
+     float h[4] = {0.f, 0.f, 0.f, 0.f};
+     const int kr = d_half * 8 + gid;
+-#pragma unroll 4
+-    for (int k0 = 0; k0 < HD; k0 += 16) {
+-      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smQ[gid][k0 + tg * 2]);
+-      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smQ[gid + 8][k0 + tg * 2]);
+-      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smQ[gid][k0 + 8 + tg * 2]);
+-      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smQ[gid + 8][k0 + 8 + tg * 2]);
+-      const uint32_t b0_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + tg * 2]);
+-      const uint32_t b1_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + 8 + tg * 2]);
+-      ml5_mma_m16n8k16_bf16(h[0], h[1], h[2], h[3], a0, a1, a2, a3, b0_r, b1_r);
++#pragma unroll
++    for (int ks = 0; ks < HD / 16; ++ks) {
++      const uint32_t b0_r = *reinterpret_cast<const uint32_t*>(&smK[kr][ks * 16 + tg * 2]);
++      const uint32_t b1_r = *reinterpret_cast<const uint32_t*>(&smK[kr][ks * 16 + 8 + tg * 2]);
++      ml5_mma_m16n8k16_bf16(h[0], h[1], h[2], h[3], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0_r, b1_r);
+     }
+     // The barrier at the top of the next tile keeps the other warp's read ahead of this warp's next write.
+     smX[warp][lane] = make_float4(h[0], h[1], h[2], h[3]);
+diff --git a/zig/src/families/mistral5/cuda_indexer.zig b/zig/src/families/mistral5/cuda_indexer.zig
+index b485c76b7e..8ad8a9aea6 100644
+--- a/zig/src/families/mistral5/cuda_indexer.zig
++++ b/zig/src/families/mistral5/cuda_indexer.zig
+@@ -24,6 +24,8 @@ const SCORE_TILE_KEYS = 64;
+ const SELECT_GROUP = 512;
+ /// Rows of scores held at once (SCORE_ROWS x max_seq floats), so one top-k launch has enough blocks.
+ const SCORE_ROWS = 128;
++// Query rows per block of the tensor-core window kernel (2 * NP in tf_ml5_sparse_mqa_fp8_tc).
++const WINDOW_BLOCK_ROWS = 8;
+ 
+ /// Device arrays with each row's cache slot and position: the trunk's, or MTP's for its own cache.
+ pub const Rows = struct {
+@@ -107,9 +109,13 @@ pub const Indexer = struct {
+             try self.topk(eng, at, 0, B, self.selected);
+             return types.sparseMqaRows(eng, pool, .{ .q = eng.mqa_q, .out = eng.mqa_out, .slots = at.slots, .positions = at.positions, .B = B, .selected = self.selected });
+         }
+-        // Prefill: the tensor-core window kernel takes every row, then the long rows are redone over their selection,
+-        // SELECT_GROUP rows per attention launch.
+-        try types.sparseMqa(eng, pool, at.slots, at.positions, B);
++        // Prefill: the tensor-core window kernel takes the rows with at most topk positions (whole 8-row blocks, so
++        // each block sees the rows it always did, and at least the kernel's minimum), then the long rows attend their
++        // selection, SELECT_GROUP rows per launch.
++        if (first_long > 0) {
++            const window_rows = @min(B, @max(types.MQA_TC_MIN_ROWS, std.mem.alignForward(i32, first_long, WINDOW_BLOCK_ROWS)));
++            try types.sparseMqa(eng, pool, at.slots, at.positions, window_rows);
++        }
+         const topk_bytes: u64 = @as(u64, eng.cfg.dsa.topk) * 4;
+         var g = first_long;
+         while (g < B) : (g += SELECT_GROUP) {
+-- 
+2.56.1
+

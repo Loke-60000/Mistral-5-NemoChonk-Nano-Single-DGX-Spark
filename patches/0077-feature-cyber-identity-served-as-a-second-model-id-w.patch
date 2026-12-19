@@ -1,0 +1,557 @@
+From 65789f5b7d9f17a0a5e2fb119685f4f95f5c9831 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:01:13 +0100
+Subject: [PATCH 77/77] feature: cyber identity served as a second model id,
+ which removes a refusal subspace from the edited layers' residual writes for
+ its rows only
+
+---
+ zig/kernels/cuda/mistral5_cyber.cuh       |  49 ++++++++
+ zig/kernels/cuda/mistral5_ops.cu          |   1 +
+ zig/src/families/mistral5/cuda_cyber.zig  | 132 ++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig |  21 +++-
+ zig/src/families/mistral5/cuda_prefix.zig |  10 +-
+ zig/src/families/mistral5/cuda_types.zig  |   2 +
+ zig/src/families/mistral5/scheduler.zig   |   4 +-
+ zig/src/families/mistral5/server.zig      |  65 ++++++++---
+ 8 files changed, 261 insertions(+), 23 deletions(-)
+ create mode 100644 zig/kernels/cuda/mistral5_cyber.cuh
+ create mode 100644 zig/src/families/mistral5/cuda_cyber.zig
+
+diff --git a/zig/kernels/cuda/mistral5_cyber.cuh b/zig/kernels/cuda/mistral5_cyber.cuh
+new file mode 100644
+index 0000000000..9edd359751
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_cyber.cuh
+@@ -0,0 +1,49 @@
++// Cyber identity: rows of flagged slots remove a refusal subspace from a block's residual writes,
++// y -= B diag(s) B^T y with B [D][3] orthonormal (OpenUncensored v2 per-block basis). Same result as the edited
++// weights W' = W - B diag(s) B^T W, applied to the branch output, so rows of other slots are never touched.
++
++extern "C" {
++
++// One block per row; y0 and y1 (y1 may be null: the MoE halves, or the mixer output alone) are projected in place.
++__global__ void __launch_bounds__(256) tf_ml5_cyber_project(__nv_bfloat16* __restrict__ y0, __nv_bfloat16* __restrict__ y1,
++                                                            const float* __restrict__ basis, const float* __restrict__ s,
++                                                            const int32_t* __restrict__ slot_ids,
++                                                            const int32_t* __restrict__ slot_on, int D) {
++  ML5_PDL_ENTRY();
++  const int r = blockIdx.x;
++  if (!slot_on[slot_ids[r]]) return;
++  __shared__ float red[3][8];
++  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++  __nv_bfloat16* const ys[2] = {y0, y1};
++  for (int which = 0; which < 2; ++which) {
++    __nv_bfloat16* y = ys[which];
++    if (y == nullptr) continue;
++    y += (int64_t)r * D;
++    float c[3] = {0.0f, 0.0f, 0.0f};
++    for (int d = threadIdx.x; d < D; d += blockDim.x) {
++      const float v = __bfloat162float(y[d]);
++#pragma unroll
++      for (int j = 0; j < 3; ++j) c[j] = fmaf(basis[d * 3 + j], v, c[j]);
++    }
++#pragma unroll
++    for (int j = 0; j < 3; ++j) {
++      c[j] = warp_reduce_sum(c[j]);
++      if (lane == 0) red[j][warp] = c[j];
++    }
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < 3; ++j) {
++      float t = 0.0f;
++      for (int w = 0; w < (int)(blockDim.x >> 5); ++w) t += red[j][w];
++      c[j] = s[j] * t;
++    }
++    __syncthreads();
++    for (int d = threadIdx.x; d < D; d += blockDim.x) {
++      const float* b = basis + d * 3;
++      const float v = __bfloat162float(y[d]) - (b[0] * c[0] + b[1] * c[1] + b[2] * c[2]);
++      y[d] = __float2bfloat16(v);
++    }
++  }
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index db1cfb5c6b..0d668fd77d 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -425,3 +425,4 @@ __global__ void tf_ml5_clamped_relu2(
+ #include "mistral5_moe_sparse.cuh"
+ #include "mistral5_mqa_tc.cuh"
+ #include "mistral5_indexer.cuh"
++#include "mistral5_cyber.cuh"
+diff --git a/zig/src/families/mistral5/cuda_cyber.zig b/zig/src/families/mistral5/cuda_cyber.zig
+new file mode 100644
+index 0000000000..bc100f1f6f
+--- /dev/null
++++ b/zig/src/families/mistral5/cuda_cyber.zig
+@@ -0,0 +1,132 @@
++//! The cyber identity, served as a second model id: requests on it get a refusal subspace removed from the residual
++//! writes of the edited layers (kernels/cuda/mistral5_cyber.cuh). Off unless M5_CYBER_DIRECTIONS names a directions
++//! file: safetensors with `layers.<ckpt>.basis` F32 [dim, 3] (orthonormal columns) and `layers.<ckpt>.strength` F32 [3],
++//! keyed by the checkpoint's own layer index. Rows of base requests never run an extra instruction on their values.
++const std = @import("std");
++const cuda_api = @import("cuda_api.zig");
++const types = @import("cuda_types.zig");
++const CUdeviceptr = cuda_api.CUdeviceptr;
++
++pub const Identity = enum { base, cyber };
++
++const RANK = 3;
++
++pub const Cyber = struct {
++    /// Per engine layer: its basis [dim][RANK] and strengths [RANK] on the device, 0 when the layer is not edited.
++    basis: []CUdeviceptr = &.{},
++    strength: []CUdeviceptr = &.{},
++    /// [num_slots] i32: 1 while the slot holds a cyber request. The kernel reads it through the rows' slot ids.
++    slot_on: CUdeviceptr = 0,
++    flags: [types.MAX_DECODE_SLOTS]i32 = @splat(0),
++
++    pub fn on(self: *const Cyber) bool {
++        return self.slot_on != 0;
++    }
++
++    pub fn load(self: *Cyber, eng: anytype, io: std.Io) !void {
++        const path = std.c.getenv("M5_CYBER_DIRECTIONS") orelse return;
++        const raw = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(path), eng.a, .limited(256 << 20));
++        defer eng.a.free(raw);
++        if (raw.len < 8) return error.BadCyberDirections;
++        const hlen: usize = @intCast(std.mem.readInt(u64, raw[0..8], .little));
++        if (8 + hlen > raw.len) return error.BadCyberDirections;
++        const parsed = try std.json.parseFromSlice(std.json.Value, eng.a, raw[8 .. 8 + hlen], .{});
++        defer parsed.deinit();
++        const data = raw[8 + hlen ..];
++
++        self.basis = try eng.a.alloc(CUdeviceptr, eng.layers.len);
++        self.strength = try eng.a.alloc(CUdeviceptr, eng.layers.len);
++        @memset(self.basis, 0);
++        @memset(self.strength, 0);
++        const dim: usize = eng.cfg.dim;
++        var edited: usize = 0;
++        var it = parsed.value.object.iterator();
++        while (it.next()) |e| {
++            const name = e.key_ptr.*;
++            if (!std.mem.startsWith(u8, name, "layers.")) continue;
++            const rest = name["layers.".len..];
++            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.BadCyberDirections;
++            const ckpt = try std.fmt.parseInt(usize, rest[0..dot], 10);
++            const field = rest[dot + 1 ..];
++            const li = layerOf(eng, ckpt) orelse {
++                std.debug.print("cyber directions: no layer with checkpoint index {d}\n", .{ckpt});
++                return error.BadCyberDirections;
++            };
++            const want: usize = if (std.mem.eql(u8, field, "basis")) dim * RANK else if (std.mem.eql(u8, field, "strength")) RANK else return error.BadCyberDirections;
++            const bytes = try f32Tensor(e.value_ptr.*, data, want);
++            const dst = try eng.trackAlloc(bytes.len);
++            try eng.cuda.htod(dst, bytes);
++            if (want == RANK) {
++                self.strength[li] = dst;
++            } else {
++                self.basis[li] = dst;
++                edited += 1;
++            }
++        }
++        for (self.basis, self.strength) |b, s| if ((b == 0) != (s == 0)) return error.BadCyberDirections;
++        self.slot_on = try eng.trackAlloc(types.MAX_DECODE_SLOTS * 4);
++        try eng.cuda.htod(self.slot_on, std.mem.sliceAsBytes(&self.flags));
++        std.debug.print("Cyber identity: {d} edited layers from {s}\n", .{ edited, std.mem.span(path) });
++    }
++
++    /// Marks which identity the slot serves from its next pass on.
++    pub fn setSlot(self: *Cyber, eng: anytype, slot: usize, id: Identity) !void {
++        if (!self.on()) return;
++        const v: i32 = @backingInt(id);
++        if (self.flags[slot] == v) return;
++        self.flags[slot] = v;
++        try eng.cuda.htodAsync(self.slot_on, std.mem.sliceAsBytes(&self.flags), eng.stream);
++    }
++
++    /// Projects a layer's branch output for the cyber rows before it is written into the streams. `prefill` is the
++    /// identity of a prefill chunk (one slot), or null in decode graphs, whose rows can mix identities and never
++    /// carry pending FP8 scales (fewer than CUBLAS_MIN_ROWS rows).
++    pub fn project(self: *const Cyber, eng: anytype, layer: usize, update: *types.Update, B: i32, prefill: ?Identity) !void {
++        if (!self.on() or self.basis[layer] == 0 or prefill == .base) return;
++        const dim: i32 = @intCast(eng.cfg.dim);
++        // The scales hold a per-column factor, which the projection does not commute with: apply them first.
++        if (update.scale) |s| {
++            std.debug.assert(prefill == .cyber);
++            try s.apply(eng, update.y, B, dim);
++            update.scale = null;
++        }
++        var y1: CUdeviceptr = 0;
++        if (update.plus) |*p| {
++            if (p.scale) |s| {
++                std.debug.assert(prefill == .cyber);
++                try s.apply(eng, p.y, B, dim);
++                p.scale = null;
++            }
++            y1 = p.y;
++        }
++        var py0 = update.y;
++        var py1 = y1;
++        var pb = self.basis[layer];
++        var ps = self.strength[layer];
++        var psl = eng.d_slot_ids;
++        var pon = self.slot_on;
++        var pd = dim;
++        var args = [_]?*anyopaque{ &py0, &py1, &pb, &ps, &psl, &pon, &pd };
++        try eng.cuda.launchOn(eng.stream, eng.k.cyber_project, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    fn layerOf(eng: anytype, ckpt: usize) ?usize {
++        for (eng.layers, 0..) |*l, i| if (l.spec.ckpt_index == ckpt) return i;
++        return null;
++    }
++
++    fn f32Tensor(v: std.json.Value, data: []const u8, want: usize) ![]const u8 {
++        if (v != .object) return error.BadCyberDirections;
++        const o = v.object;
++        const dtype = o.get("dtype") orelse return error.BadCyberDirections;
++        if (dtype != .string or !std.mem.eql(u8, dtype.string, "F32")) return error.BadCyberDirections;
++        const offs = o.get("data_offsets") orelse return error.BadCyberDirections;
++        if (offs != .array or offs.array.items.len != 2) return error.BadCyberDirections;
++        const off = offs.array.items;
++        if (off[0] != .integer or off[1] != .integer or off[0].integer < 0 or off[1].integer < off[0].integer) return error.BadCyberDirections;
++        const lo: usize = @intCast(off[0].integer);
++        const hi: usize = @intCast(off[1].integer);
++        if (hi > data.len or hi - lo != want * 4) return error.BadCyberDirections;
++        return data[lo..hi];
++    }
++};
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index debe4692d4..ae1bd97f25 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -7,6 +7,8 @@ const mtp_mod = @import("cuda_mtp.zig");
+ const cublas_mod = @import("cuda_cublas.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const indexer_mod = @import("cuda_indexer.zig");
++const cyber_mod = @import("cuda_cyber.zig");
++pub const Identity = cyber_mod.Identity;
+ const Allocator = std.mem.Allocator;
+ const Cuda = cuda_api.Cuda;
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+@@ -144,6 +146,9 @@ pub const Engine = struct {
+     mqa_out: CUdeviceptr = 0,
+     mqa_scores: CUdeviceptr = 0,
+     indexer: indexer_mod.Indexer = .{},
++    cyber: cyber_mod.Cyber = .{},
++    /// The identity of the request a prefill chunk serves; null in decode and the captured graphs.
++    prefill_identity: ?Identity = null,
+     /// Set during a prefill chunk to the position after its last row; 0 in decode and the captured graphs.
+     prefill_end: usize = 0,
+     router_logits: CUdeviceptr = 0,
+@@ -263,6 +268,7 @@ pub const Engine = struct {
+             try self.mtp.w.moe.makeW2Kmajor(&self, tmp);
+             try self.cuda.sync();
+         }
++        try self.cyber.load(&self, io);
+         self.indexer.enable(self.layers);
+         try types.allocRuntimeBuffers(&self);
+         if (self.indexer.on) try self.indexer.alloc(&self);
+@@ -472,11 +478,13 @@ pub const Engine = struct {
+                     .sparse_mqa => try self.recordSparseMqa(l, B, steps_per_seq, dim, pq.norm),
+                     else => null,
+                 };
+-                try streams.write(self, .{ .y = self.mixer_out, .scale = scale, .outlives_ffn = true }, l.attn_conn);
++                var update: types.Update = .{ .y = self.mixer_out, .scale = scale, .outlives_ffn = true };
++                try self.cyber.project(self, li, &update, B, self.prefill_identity);
++                try streams.write(self, update, l.attn_conn);
+             }
+             if (l.spec.ffn) |ffn| {
+                 try streams.readNormBeforeFfn(self, .{ .read_logit = l.ffn_conn.read_logit, .norm_w = l.ffn_norm, .out = self.ffn_in, .q = pq.ffn });
+-                const update: types.Update = switch (ffn) {
++                var update: types.Update = switch (ffn) {
+                     .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+                         break :blk .{
+@@ -499,6 +507,7 @@ pub const Engine = struct {
+                     },
+                     else => .{ .y = self.ffn_out },
+                 };
++                try self.cyber.project(self, li, &update, B, self.prefill_identity);
+                 try streams.write(self, update, l.ffn_conn);
+             }
+         }
+@@ -711,13 +720,14 @@ pub const Engine = struct {
+         top_p: f32,
+         rng: ?*std.Random.DefaultPrng,
+     ) !u32 {
+-        return self.forwardPrefillFrom(slot, tokens, 0, .none, temperature, top_p, 0.0, rng);
++        return self.forwardPrefillFrom(slot, tokens, .base, 0, .none, temperature, top_p, 0.0, rng);
+     }
+ 
+     pub fn forwardPrefillFrom(
+         self: *Engine,
+         slot: usize,
+         tokens: []const u32,
++        identity: Identity,
+         start_pos: usize,
+         match_kind: prefix_mod.MatchKind,
+         temperature: f32,
+@@ -726,6 +736,9 @@ pub const Engine = struct {
+         rng: ?*std.Random.DefaultPrng,
+     ) !u32 {
+         const dim_bytes: usize = self.cfg.dim * 2;
++        try self.cyber.setSlot(self, slot, identity);
++        self.prefill_identity = identity;
++        defer self.prefill_identity = null;
+         if (match_kind == .none or start_pos == 0) {
+             try self.resetSlot(slot);
+             self.prefix.invalidateSlot(slot);
+@@ -803,7 +816,7 @@ pub const Engine = struct {
+                 const last_h = self.norm_buf + (n - 1) * dim_bytes;
+                 try self.cuda.dtodAsync(self.mtp.slot_base_h + slot * dim_bytes, last_h, dim_bytes, self.stream);
+                 try self.prefix.savePromptSnap(self, slot, tokens, last_h);
+-                try self.prefix.setLivePrompt(self.a, slot, tokens);
++                try self.prefix.setLivePrompt(self.a, slot, tokens, identity);
+                 if (temperature <= 0.0 or rng == null) {
+                     try mtp_mod.launchFusedLmHeadArgmax(self, last_h, self.argmax_buf, 1);
+                 } else {
+diff --git a/zig/src/families/mistral5/cuda_prefix.zig b/zig/src/families/mistral5/cuda_prefix.zig
+index 886a5424ef..68c220d7b3 100644
+--- a/zig/src/families/mistral5/cuda_prefix.zig
++++ b/zig/src/families/mistral5/cuda_prefix.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const cuda_api = @import("cuda_api.zig");
+ const types = @import("cuda_types.zig");
++const Identity = @import("cuda_cyber.zig").Identity;
+ const Allocator = std.mem.Allocator;
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ 
+@@ -16,6 +17,8 @@ pub const SlotPrefix = struct {
+     snap_v: []CUdeviceptr = &.{},
+     snap_last_h: CUdeviceptr = 0,
+     snap_valid: bool = false,
++    // The model identity both states were computed under; a request only resumes a state of its own identity.
++    identity: Identity = .base,
+ };
+ 
+ pub const MatchKind = enum { none, live, snap };
+@@ -89,7 +92,7 @@ pub const PrefixCache = struct {
+ 
+     /// Finds the best idle slot for `prompt`: prefers longest exact prefix (live or prompt snapshot).
+     /// Note: leaves at least 1 token to run forward so logits & base_h for the final prompt token are always fresh.
+-    pub fn findBestIdle(self: *const PrefixCache, idle_mask: []const bool, prompt: []const u32) ?PrefixMatch {
++    pub fn findBestIdle(self: *const PrefixCache, idle_mask: []const bool, prompt: []const u32, identity: Identity) ?PrefixMatch {
+         if (prompt.len == 0) return null;
+         var best: ?PrefixMatch = null;
+         var best_empty: ?usize = null;
+@@ -98,7 +101,7 @@ pub const PrefixCache = struct {
+             if (!idle_mask[sl]) continue;
+             if (best == null) best = .{ .slot = sl, .kind = .none, .matched = 0 };
+             if (best_empty == null and sp.live_tokens.items.len == 0 and !sp.snap_valid) best_empty = sl;
+-            if (max_usable == 0) continue;
++            if (max_usable == 0 or sp.identity != identity) continue;
+ 
+             const live_len = sp.live_tokens.items.len;
+             if (live_len > 0 and live_len <= max_usable and std.mem.eql(u32, sp.live_tokens.items, prompt[0..live_len])) {
+@@ -149,8 +152,9 @@ pub const PrefixCache = struct {
+         return sp.snap_last_h;
+     }
+ 
+-    pub fn setLivePrompt(self: *PrefixCache, a: Allocator, slot: usize, prompt: []const u32) !void {
++    pub fn setLivePrompt(self: *PrefixCache, a: Allocator, slot: usize, prompt: []const u32, identity: Identity) !void {
+         const sp = &self.slots[slot];
++        sp.identity = identity;
+         sp.live_tokens.clearRetainingCapacity();
+         try sp.live_tokens.appendSlice(a, prompt);
+     }
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 47a48b9155..ef13a8117e 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -117,6 +117,7 @@ pub const Kernels = struct {
+     idx_q_prep: CUfunction,
+     idx_scores_tc: CUfunction,
+     idx_topk: CUfunction,
++    cyber_project: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+     map_ids: CUfunction,
+@@ -181,6 +182,7 @@ pub const Kernels = struct {
+             .idx_q_prep = try c.getFn(mod, "tf_ml5_idx_q_prep"),
+             .idx_scores_tc = try c.getFn(mod, "tf_ml5_idx_scores_tc"),
+             .idx_topk = try c.getFn(mod, "tf_ml5_idx_topk"),
++            .cyber_project = try c.getFn(mod, "tf_ml5_cyber_project"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+             .map_ids = try c.getFn(mod, "tf_ml5_map_ids"),
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index c7cfaa692f..7e4d206b67 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -35,6 +35,7 @@ pub const ReqState = struct {
+     next_tok: u32 = 0,
+     generated: u32 = 0,
+     drafts: draft_depth.DraftStats = .{},
++    identity: engine_mod.Identity = .base,
+ 
+     pub fn pushToken(self: *ReqState, tok: u32) !void {
+         self.mu.lockUncancelable(self.io);
+@@ -227,6 +228,7 @@ pub const Scheduler = struct {
+                 const first_tok = self.eng.forwardPrefillFrom(
+                     req.slot,
+                     req.prompt_ids,
++                    req.identity,
+                     req.prefix_matched,
+                     req.prefix_kind,
+                     req.temperature,
+@@ -493,7 +495,7 @@ pub const Scheduler = struct {
+         }
+         if (!any_idle) return null;
+         const req = self.pending.orderedRemove(0);
+-        const match = self.eng.prefix.findBestIdle(idle_mask[0..self.active.len], req.prompt_ids).?;
++        const match = self.eng.prefix.findBestIdle(idle_mask[0..self.active.len], req.prompt_ids, req.identity).?;
+         req.slot = match.slot;
+         req.prefix_kind = match.kind;
+         req.prefix_matched = match.matched;
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 8f8f3b4a44..1ee8dbc850 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -8,6 +8,19 @@ const tekken = @import("tekken");
+ const Allocator = std.mem.Allocator;
+ 
+ const MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview";
++const CYBER_ID = MODEL_ID ++ "-cyber";
++
++fn modelId(identity: engine_mod.Identity) []const u8 {
++    return switch (identity) {
++        .base => MODEL_ID,
++        .cyber => CYBER_ID,
++    };
++}
++
++/// The JSON string list of model ids this server answers to.
++fn modelIdsJson(eng: *const engine_mod.Engine) []const u8 {
++    return if (eng.cyber.on()) "\"" ++ MODEL_ID ++ "\",\"" ++ CYBER_ID ++ "\"" else "\"" ++ MODEL_ID ++ "\"";
++}
+ 
+ const c = std.c;
+ const posix = std.posix;
+@@ -220,8 +233,8 @@ fn handleConn(
+         const free_toks: u64 = if (pool_toks > st.used_kv_tokens) pool_toks - st.used_kv_tokens else 0;
+         const resp = try std.fmt.allocPrint(
+             a,
+-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[\"{s}\"],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.1},\"prefill_tokens_per_second\":{d:.1}}}}}",
+-            .{ MODEL_ID, MODEL_ID, shared.eng.num_slots, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, st.decoding, st.prefilling, pool_toks, free_toks, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
++            "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[{s}],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.1},\"prefill_tokens_per_second\":{d:.1}}}}}",
++            .{ MODEL_ID, modelIdsJson(shared.eng), shared.eng.num_slots, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, st.decoding, st.prefilling, pool_toks, free_toks, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
+         );
+         defer a.free(resp);
+         return sendJson(a, fd, "200 OK", resp);
+@@ -288,13 +301,22 @@ fn handleConn(
+         return sendText(a, fd, "200 OK", hist_txt.items);
+     }
+     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
+-        const resp = try std.fmt.allocPrint(
+-            a,
+-            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"tensorfold\",\"arch\":\"mistral5\",\"context_length\":{d},\"max_model_len\":{d}}}]}}",
+-            .{ MODEL_ID, shared.eng.max_seq, shared.eng.max_seq },
+-        );
+-        defer a.free(resp);
+-        return sendJson(a, fd, "200 OK", resp);
++        var resp: std.ArrayList(u8) = .empty;
++        defer resp.deinit(a);
++        try resp.appendSlice(a, "{\"object\":\"list\",\"data\":[");
++        const served: []const engine_mod.Identity = if (shared.eng.cyber.on()) &.{ .base, .cyber } else &.{.base};
++        for (served, 0..) |identity, i| {
++            if (i > 0) try resp.append(a, ',');
++            const entry = try std.fmt.allocPrint(
++                a,
++                "{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"tensorfold\",\"arch\":\"mistral5\",\"context_length\":{d},\"max_model_len\":{d}}}",
++                .{ modelId(identity), shared.eng.max_seq, shared.eng.max_seq },
++            );
++            defer a.free(entry);
++            try resp.appendSlice(a, entry);
++        }
++        try resp.appendSlice(a, "]}");
++        return sendJson(a, fd, "200 OK", resp.items);
+     }
+     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/tokenize")) {
+         return handleTokenize(a, fd, shared.tk, body);
+@@ -388,6 +410,14 @@ fn handleCompletions(
+     const top_p = getJsonF32(o, "top_p", 0.95);
+     const min_p = getJsonF32(o, "min_p", 0.0);
+     const stream = getJsonBool(o, "stream", false);
++    // Any other model name keeps the base identity, as before the cyber id existed.
++    const identity: engine_mod.Identity = if (o.get("model")) |v|
++        (if (v == .string and std.mem.eql(u8, v.string, CYBER_ID)) .cyber else .base)
++    else
++        .base;
++    if (identity == .cyber and !eng.cyber.on())
++        return sendJson(a, fd, "404 Not Found", "{\"error\":\"model " ++ CYBER_ID ++ " is not loaded; the server needs M5_CYBER_DIRECTIONS\"}");
++    const model = modelId(identity);
+     // A request seed makes sampling repeatable; without one each request draws from its own connection stream.
+     const req_rng = if (o.get("seed")) |v| (if (v == .integer) std.Random.DefaultPrng.init(@bitCast(v.integer)) else rng.*) else rng.*;
+ 
+@@ -434,6 +464,7 @@ fn handleCompletions(
+         .top_p = top_p,
+         .min_p = min_p,
+         .rng = req_rng,
++        .identity = identity,
+     };
+     defer {
+         req_state.cancel();
+@@ -473,7 +504,9 @@ fn handleCompletions(
+                 try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+                 var idb: [24]u8 = undefined;
+                 try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
+-                try chunk.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"");
++                try chunk.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"model\":\"");
++                try chunk.appendSlice(a, model);
++                try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"delta\":{\"");
+                 try chunk.appendSlice(a, field);
+                 try chunk.appendSlice(a, "\":");
+                 try appendJsonEscaped(a, &chunk, piece);
+@@ -482,7 +515,9 @@ fn handleCompletions(
+                 try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+                 var idb: [24]u8 = undefined;
+                 try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
+-                try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"text\":");
++                try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"");
++                try chunk.appendSlice(a, model);
++                try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"text\":");
+                 try appendJsonEscaped(a, &chunk, piece);
+                 try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
+             }
+@@ -512,12 +547,12 @@ fn handleCompletions(
+     });
+ 
+     if (stream) {
+-        try tool_calls.streamCalls(a, SseSink{ .fd = fd }, req_id, MODEL_ID, tools.calls.items);
++        try tool_calls.streamCalls(a, SseSink{ .fd = fd }, req_id, model, tools.calls.items);
+         const obj_type = if (is_chat) "chat.completion.chunk" else "text_completion";
+         const body_chunk = try std.fmt.allocPrint(
+             a,
+             "data: {{\"id\":\"cmpl-{d}\",\"object\":\"{s}\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n",
+-            .{ req_id, obj_type, MODEL_ID, finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens },
++            .{ req_id, obj_type, model, finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens },
+         );
+         defer a.free(body_chunk);
+         try writeAll(fd, body_chunk);
+@@ -530,7 +565,7 @@ fn handleCompletions(
+         const hdr = try std.fmt.allocPrint(
+             a,
+             "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
+-            .{ req_id, MODEL_ID },
++            .{ req_id, model },
+         );
+         defer a.free(hdr);
+         try resp.appendSlice(a, hdr);
+@@ -554,7 +589,7 @@ fn handleCompletions(
+         const hdr = try std.fmt.allocPrint(
+             a,
+             "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
+-            .{ req_id, MODEL_ID },
++            .{ req_id, model },
+         );
+         defer a.free(hdr);
+         try resp.appendSlice(a, hdr);
+-- 
+2.56.1
+

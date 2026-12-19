@@ -1,0 +1,424 @@
+From 600f6a4969f74a3482d7d331cce8bb39b5dc0f4f Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:00:12 +0100
+Subject: [PATCH 76/77] feature: copy drafts verify the continuation of an
+ earlier repeat of a lone greedy stream's last tokens, strict 12-token key
+ until a copy round pays off
+
+---
+ zig/src/families/mistral5/copy_drafts.zig | 74 +++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig | 24 +++++++-
+ zig/src/families/mistral5/cuda_mtp.zig    | 52 +++++++++++++++-
+ zig/src/families/mistral5/scheduler.zig   | 32 ++++++++--
+ zig/src/families/mistral5/server.zig      |  6 +-
+ 5 files changed, 174 insertions(+), 14 deletions(-)
+ create mode 100644 zig/src/families/mistral5/copy_drafts.zig
+
+diff --git a/zig/src/families/mistral5/copy_drafts.zig b/zig/src/families/mistral5/copy_drafts.zig
+new file mode 100644
+index 0000000000..0b6d4edb6b
+--- /dev/null
++++ b/zig/src/families/mistral5/copy_drafts.zig
+@@ -0,0 +1,74 @@
++//! Copy drafts: when a greedy stream's last 8 tokens appeared earlier in its prompt or reply, the tokens that followed
++//! them there are drafted for the next verify round (code edits, quoting, repeated structure). Verification keeps the
++//! reply identical; a wrong draft only costs the round. One index per slot, owned by the scheduler thread.
++//! Until a copy round of the reply pays off, the repeat must reach 12 tokens back: chat repeats 8-token phrases by
++//! chance, and a round spent on them drafts fewer tokens than MTP would have.
++const std = @import("std");
++const copy_index = @import("copy_index");
++const engine_mod = @import("cuda_engine.zig");
++
++const STRICT_KEY = 12;
++/// A copy round accepting this many drafts beats an MTP round (about 1.8 on chat), so the reply is copying.
++const PAID_OFF = 4;
++
++pub const CopyDrafts = struct {
++    a: std.mem.Allocator,
++    slots: []?copy_index.CopyIndex,
++    trusted: []bool,
++    on: bool,
++
++    pub fn init(a: std.mem.Allocator, num_slots: usize) !CopyDrafts {
++        const slots = try a.alloc(?copy_index.CopyIndex, num_slots);
++        errdefer a.free(slots);
++        @memset(slots, null);
++        const trusted = try a.alloc(bool, num_slots);
++        @memset(trusted, false);
++        const on = if (std.c.getenv("M5_COPY_DRAFTS")) |v| v[0] != '0' else true;
++        return .{ .a = a, .slots = slots, .trusted = trusted, .on = on };
++    }
++
++    pub fn deinit(self: *CopyDrafts) void {
++        for (self.slots) |*s| stop(s);
++        self.a.free(self.slots);
++        self.a.free(self.trusted);
++    }
++
++    /// Indexes a slot's prompt and its first reply token. A failed allocation only turns copy drafts off for the slot.
++    pub fn start(self: *CopyDrafts, slot: usize, prompt: []const u32, first: u32) void {
++        stop(&self.slots[slot]);
++        self.trusted[slot] = false;
++        if (!self.on) return;
++        var x = copy_index.CopyIndex.init(self.a, prompt) catch return;
++        x.extend(&.{first}) catch {
++            x.deinit();
++            return;
++        };
++        self.slots[slot] = x;
++    }
++
++    pub fn release(self: *CopyDrafts, slot: usize) void {
++        stop(&self.slots[slot]);
++    }
++
++    /// The tokens a round committed, ending with the stream's next input token.
++    pub fn push(self: *CopyDrafts, slot: usize, tokens: []const u32) void {
++        if (self.slots[slot]) |*x| x.extend(tokens) catch stop(&self.slots[slot]);
++    }
++
++    /// Drafts to verify after the slot's last token, at least copy_index.min_match of them, or none.
++    pub fn drafts(self: *const CopyDrafts, slot: usize, buf: *[engine_mod.ROUND_K_MAX - 1]u32) []const u32 {
++        const x = if (self.slots[slot]) |*x| x else return &.{};
++        if (!self.trusted[slot] and x.longest(STRICT_KEY).n < STRICT_KEY) return &.{};
++        return x.chain(buf);
++    }
++
++    /// Records how many drafts a copy round of the slot accepted.
++    pub fn settle(self: *CopyDrafts, slot: usize, accepted: usize) void {
++        if (accepted >= PAID_OFF) self.trusted[slot] = true;
++    }
++
++    fn stop(s: *?copy_index.CopyIndex) void {
++        if (s.*) |*x| x.deinit();
++        s.* = null;
++    }
++};
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 9751943e08..debe4692d4 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -25,6 +25,7 @@ pub const MAX_DECODE_SLOTS = types.MAX_DECODE_SLOTS;
+ pub const MTP_DEPTH = mtp_mod.MTP_DEPTH;
+ pub const VERIFY_K = mtp_mod.VERIFY_K;
+ pub const MAX_VERIFY_SEQS = mtp_mod.MAX_VERIFY_SEQS;
++pub const ROUND_K_MAX = mtp_mod.ROUND_K_MAX;
+ 
+ /// Prefill chunks from this many rows run the routed experts on the side lane.
+ const MOE_OVERLAP_MIN_ROWS = 512;
+@@ -99,6 +100,8 @@ pub const Engine = struct {
+     /// host is still submitting the large verify graph (about 0.4 ms per launch).
+     draft_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
+     verify_sampled_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
++    /// [verify rows]: one greedy stream verifying copy drafts, for the round sizes copy drafts use.
++    copy_graphs: [ROUND_K_MAX + 1]?cuda_api.CUgraphExec = @splat(null),
+     mtp: mtp_mod.MtpRuntime = .{},
+     cublas: ?cublas_mod.CublasLt = null,
+     /// M5_MOE_OVERLAP=0 keeps every MoE layer on the main stream, for A/B runs.
+@@ -306,6 +309,9 @@ pub const Engine = struct {
+         for (self.draft_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
++        for (self.copy_graphs) |mg| if (mg) |g| {
++            _ = self.cuda.cuGraphExecDestroy(g);
++        };
+         if (self.mtp.snaps.len > 0) self.a.free(self.mtp.snaps);
+         if (self.mtp.backlog.count.len > 0) {
+             self.a.free(self.mtp.backlog.tids);
+@@ -373,6 +379,9 @@ pub const Engine = struct {
+             // Sampled verify: the same base forward, writing full logits_buf rows for rejection sampling.
+             self.verify_sampled_graphs[depth - 1][ns - 1] = try self.captureGraph(recordBatch, .{ self, @as(i32, @intCast(ns)), @as(i32, @intCast(depth + 1)), true, true, false });
+         };
++        if (self.mtp.w.loaded) for (mtp_mod.COPY_K_MIN..ROUND_K_MAX + 1) |k| {
++            self.copy_graphs[k] = try self.captureGraph(recordBatch, .{ self, 1, @as(i32, @intCast(k)), true, true, true });
++        };
+     }
+ 
+     /// Instantiates a graph of what record(args...) enqueues on the main stream.
+@@ -821,7 +830,7 @@ pub const Engine = struct {
+         cur_tokens: []const i32,
+         positions: []const i32,
+         depth: usize,
+-        out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
++        out_tokens: *[MAX_VERIFY_SEQS][ROUND_K_MAX]u32,
+         out_counts: *[MAX_VERIFY_SEQS]usize,
+     ) !void {
+         for (slots) |sl| try mtp_mod.backlogFlush(self, @intCast(sl), std.math.maxInt(i32));
+@@ -839,7 +848,7 @@ pub const Engine = struct {
+         min_ps: []const f32,
+         rngs: []*std.Random.DefaultPrng,
+         depth: usize,
+-        out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
++        out_tokens: *[MAX_VERIFY_SEQS][ROUND_K_MAX]u32,
+         out_counts: *[MAX_VERIFY_SEQS]usize,
+     ) !void {
+         for (slots) |sl| try mtp_mod.backlogFlush(self, @intCast(sl), std.math.maxInt(i32));
+@@ -847,11 +856,20 @@ pub const Engine = struct {
+         self.appendRoundTokens(slots, cur_tokens, out_tokens, out_counts);
+     }
+ 
++    /// One greedy round of one stream over copy drafts (see mtp_mod.forwardCopy); `count` gets the tokens it commits.
++    pub fn forwardCopy(self: *Engine, slot: i32, cur: i32, pos: i32, drafts: []const u32, out: *[ROUND_K_MAX]u32, count: *usize) !void {
++        const n = try mtp_mod.forwardCopy(self, slot, cur, pos, drafts, out);
++        count.* = n;
++        const sl: usize = @intCast(slot);
++        self.prefix.appendLiveToken(self.a, sl, @intCast(cur));
++        for (out[0 .. n - 1]) |t| self.prefix.appendLiveToken(self.a, sl, t);
++    }
++
+     fn appendRoundTokens(
+         self: *Engine,
+         slots: []const i32,
+         cur_tokens: []const i32,
+-        out_tokens: *const [MAX_VERIFY_SEQS][VERIFY_K]u32,
++        out_tokens: *const [MAX_VERIFY_SEQS][ROUND_K_MAX]u32,
+         out_counts: *const [MAX_VERIFY_SEQS]usize,
+     ) void {
+         for (0..slots.len) |i| {
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 5d4cefd236..72ba9a0695 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -10,6 +10,10 @@ pub const MTP_DEPTH: usize = 3;
+ pub const VERIFY_K: usize = MTP_DEPTH + 1;
+ pub const MAX_VERIFY_SEQS: usize = 4;
+ pub const LM_ARGMAX_PARTS: i32 = 256;
++/// Most tokens one stream commits in a round: verify rows stay below CUBLAS_MIN_ROWS.
++pub const ROUND_K_MAX: usize = types.CUBLAS_MIN_ROWS - 1;
++/// Fewest verify rows of a copy round: copy_index.min_match drafts plus the input token.
++pub const COPY_K_MIN: usize = 9;
+ 
+ pub const MtpWeights = struct {
+     linear: types.Fp8Linear = .{},
+@@ -510,7 +514,7 @@ pub fn forwardMtpBatch(
+     cur_tokens: []const i32,
+     positions: []const i32,
+     depth: usize,
+-    out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
++    out_tokens: *[MAX_VERIFY_SEQS][ROUND_K_MAX]u32,
+     out_counts: *[MAX_VERIFY_SEQS]usize,
+ ) !void {
+     const S = slots.len;
+@@ -592,6 +596,50 @@ pub fn forwardMtpBatch(
+     }
+ }
+ 
++/// One greedy round of one stream whose drafts are copied from earlier text: the base verifies cur + drafts in one
++/// forward, then the MTP cache gets the rows the round skipped (cur on the previous base hidden, and each accepted
++/// draft). Returns how many tokens the round commits, the last one the base's own next token.
++pub fn forwardCopy(self: anytype, slot: i32, cur: i32, pos: i32, drafts: []const u32, out: *[ROUND_K_MAX]u32) !usize {
++    const K = drafts.len + 1;
++    std.debug.assert(K >= COPY_K_MIN and K <= ROUND_K_MAX);
++    const dim_bytes: usize = self.cfg.dim * 2;
++    const sl: usize = @intCast(slot);
++    var tids: [ROUND_K_MAX]i32 = undefined;
++    var slots: [ROUND_K_MAX]i32 = @splat(slot);
++    var pos_v: [ROUND_K_MAX]i32 = undefined;
++    tids[0] = cur;
++    for (drafts, 1..) |d, k| tids[k] = @intCast(d);
++    for (0..K) |k| pos_v[k] = pos + @as(i32, @intCast(k));
++    try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots[0..1]), self.stream);
++    try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(tids[0..K]), self.stream);
++    try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(slots[0..K]), self.stream);
++    try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(pos_v[0..K]), self.stream);
++    try cuda_api.check(self.cuda.cuGraphLaunch(self.copy_graphs[K].?, self.stream));
++
++    var preds: [ROUND_K_MAX]i32 = undefined;
++    try self.cuda.dtohAsync(std.mem.sliceAsBytes(preds[0..K]), self.argmax_buf, self.stream);
++    try self.cuda.syncStream(self.stream);
++    var n_acc: usize = 0;
++    while (n_acc < drafts.len and preds[n_acc] == @as(i32, @intCast(drafts[n_acc]))) : (n_acc += 1) out[n_acc] = drafts[n_acc];
++    out[n_acc] = @intCast(preds[n_acc]);
++
++    // MTP rows: position pos-1 (input cur, hidden of pos-1), then pos+j (input draft j, hidden of pos+j).
++    var r_pos: [ROUND_K_MAX]i32 = undefined;
++    r_pos[0] = pos - 1;
++    for (0..n_acc) |j| r_pos[j + 1] = pos + @as(i32, @intCast(j));
++    try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.slot_base_h + sl * dim_bytes, dim_bytes, self.stream);
++    try self.cuda.dtodAsync(self.mtp.h_cur + dim_bytes, self.mtp.verify_base_h, n_acc * dim_bytes, self.stream);
++    var rollback = Rollback{ .steps = K };
++    rollback.add(sl, 0, n_acc);
++    try rollback.launch(self);
++    try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + n_acc * dim_bytes, dim_bytes, self.stream);
++    try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(tids[0 .. n_acc + 1]), self.stream);
++    try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(slots[0 .. n_acc + 1]), self.stream);
++    try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0 .. n_acc + 1]), self.stream);
++    try writeMtpKv(self, self.mtp.h_cur, @intCast(n_acc + 1));
++    return n_acc + 1;
++}
++
+ /// Lossless sampled MTP round for S <= MAX_VERIFY_SEQS streams (temperature > 0, top_p >= 0.999, any min_p): draft
+ /// `depth` tokens per stream from the MTP head's sampled logits, verify them in one base forward, then run exact
+ /// rejection sampling per stream on the GPU.
+@@ -605,7 +653,7 @@ pub fn forwardMtpSampled(
+     min_ps: []const f32,
+     rngs: []*std.Random.DefaultPrng,
+     depth: usize,
+-    out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
++    out_tokens: *[MAX_VERIFY_SEQS][ROUND_K_MAX]u32,
+     out_counts: *[MAX_VERIFY_SEQS]usize,
+ ) !void {
+     const S = slots.len;
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 6dd7918431..c7cfaa692f 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -4,6 +4,7 @@ const engine_mod = @import("cuda_engine.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const chat_mod = @import("chat.zig");
+ const draft_depth = @import("draft_depth.zig");
++const CopyDrafts = @import("copy_drafts.zig").CopyDrafts;
+ const Allocator = std.mem.Allocator;
+ 
+ pub const ReqState = struct {
+@@ -80,6 +81,7 @@ pub const Scheduler = struct {
+     cond: std.Io.Condition = .init,
+     pending: std.ArrayList(*ReqState) = .empty,
+     active: []?*ReqState,
++    copy: CopyDrafts,
+     stop_flag: bool = false,
+     prompt_tokens_total: u64 = 0,
+     prefill_cache_tokens_total: u64 = 0,
+@@ -90,6 +92,7 @@ pub const Scheduler = struct {
+     accepted_total: u64 = 0,
+     /// MTP rounds by drafts accepted (0..MTP_DEPTH), per sequence.
+     accept_hist: [engine_mod.MTP_DEPTH + 1]u64 = @splat(0),
++    copy_rounds_total: u64 = 0,
+     requests_started: u64 = 0,
+     prefilling_count: usize = 0,
+     /// Decode rounds of the last 2 s (tokens landed, and when): the live decode rate is their sum over the window.
+@@ -139,6 +142,7 @@ pub const Scheduler = struct {
+         drafted_total: u64,
+         accepted_total: u64,
+         accept_hist: [engine_mod.MTP_DEPTH + 1]u64,
++        copy_rounds_total: u64,
+         live_decode_tps: f64,
+         live_prefill_tps: f64,
+         generation_tokens_running: u64,
+@@ -179,6 +183,7 @@ pub const Scheduler = struct {
+             .drafted_total = self.drafted_total,
+             .accepted_total = self.accepted_total,
+             .accept_hist = self.accept_hist,
++            .copy_rounds_total = self.copy_rounds_total,
+             .live_decode_tps = @as(f64, @floatFromInt(window_toks)) / 2.0,
+             .generation_tokens_running = gen_running,
+             .decode_rounds_total = self.decode_rounds_total,
+@@ -190,10 +195,11 @@ pub const Scheduler = struct {
+     pub fn init(a: Allocator, io: std.Io, eng: *engine_mod.Engine) !Scheduler {
+         const active = try a.alloc(?*ReqState, eng.num_slots);
+         @memset(active, null);
+-        return .{ .a = a, .io = io, .eng = eng, .active = active };
++        return .{ .a = a, .io = io, .eng = eng, .active = active, .copy = try CopyDrafts.init(a, eng.num_slots) };
+     }
+ 
+     pub fn deinit(self: *Scheduler) void {
++        self.copy.deinit();
+         self.a.free(self.active);
+         self.pending.deinit(self.a);
+     }
+@@ -266,6 +272,7 @@ pub const Scheduler = struct {
+                     self.releaseSlot(req.slot);
+                     continue;
+                 };
++                if (req.temperature <= 0.0) self.copy.start(req.slot, req.prompt_ids, first_tok);
+                 if (req.generated >= req.max_tokens or req.pos >= self.eng.max_seq) {
+                     req.decode_end_ns = @intCast(t1.nanoseconds);
+                     req.markDone("length", false);
+@@ -332,13 +339,19 @@ pub const Scheduler = struct {
+             const use_sampled_mtp = can_mtp_pos and all_sampled;
+ 
+             if (use_greedy_mtp or use_sampled_mtp) {
+-                var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
++                var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.ROUND_K_MAX]u32 = undefined;
+                 var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
++                // ponytail: copy rounds only for a lone greedy stream; mixed copy/MTP batches if several streams copy.
++                var copy_buf: [engine_mod.ROUND_K_MAX - 1]u32 = undefined;
++                const copy_fits = pos_arr[0] + @as(i32, @intCast(engine_mod.ROUND_K_MAX)) < @as(i32, @intCast(self.eng.max_seq));
++                const copied: []const u32 = if (use_greedy_mtp and B == 1 and copy_fits) self.copy.drafts(@intCast(slots[0]), &copy_buf) else &.{};
+                 var stats: [engine_mod.MAX_VERIFY_SEQS]*const draft_depth.DraftStats = undefined;
+                 for (0..B) |i| stats[i] = &reqs[i].drafts;
+-                const depth = draft_depth.choose(stats[0..B], self.eng.maxMtpDepth(B));
++                const depth = if (copied.len > 0) copied.len else draft_depth.choose(stats[0..B], self.eng.maxMtpDepth(B));
+                 const td_s = std.Io.Clock.awake.now(self.io);
+-                const mtp_res = if (use_greedy_mtp)
++                const mtp_res = if (copied.len > 0)
++                    self.eng.forwardCopy(slots[0], tids[0], pos_arr[0], copied, &spec_toks[0], &spec_cnts[0])
++                else if (use_greedy_mtp)
+                     self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], depth, &spec_toks, &spec_cnts)
+                 else
+                     self.eng.forwardMtpSampled(slots[0..B], tids[0..B], pos_arr[0..B], temps[0..B], top_ps[0..B], min_ps[0..B], rngs[0..B], depth, &spec_toks, &spec_cnts);
+@@ -357,10 +370,13 @@ pub const Scheduler = struct {
+                 for (0..B) |i| {
+                     round_toks += spec_cnts[i];
+                     round_acc += spec_cnts[i] - 1;
+-                    reqs[i].drafts.record(depth, spec_cnts[i] - 1);
++                    if (copied.len == 0) reqs[i].drafts.record(depth, spec_cnts[i] - 1);
+                 }
++                if (copied.len > 0) self.copy.settle(reqs[0].slot, spec_cnts[0] - 1);
+                 var hist: [engine_mod.MTP_DEPTH + 1]u64 = @splat(0);
+-                for (0..B) |i| hist[spec_cnts[i] - 1] += 1;
++                if (copied.len == 0) for (0..B) |i| {
++                    hist[spec_cnts[i] - 1] += 1;
++                };
+                 {
+                     self.mu.lockUncancelable(self.io);
+                     defer self.mu.unlock(self.io);
+@@ -369,6 +385,7 @@ pub const Scheduler = struct {
+                     self.drafted_total += @as(u64, B) * depth;
+                     self.accepted_total += round_acc;
+                     for (&self.accept_hist, hist) |*h, n| h.* += n;
++                    if (copied.len > 0) self.copy_rounds_total += 1;
+                     self.markDecode(td_e.nanoseconds, round_toks);
+                     self.decode_rounds_total += 1;
+                 }
+@@ -379,6 +396,7 @@ pub const Scheduler = struct {
+                         const tok = spec_toks[i][k];
+                         r.pos += 1;
+                         r.next_tok = tok;
++                        self.copy.push(r.slot, &.{tok});
+                         if (tok == chat_mod.Special.eos) {
+                             r.decode_end_ns = now_ns;
+                             r.markDone("stop", false);
+@@ -438,6 +456,7 @@ pub const Scheduler = struct {
+                 const tok = out_toks[i];
+                 r.pos += 1;
+                 r.next_tok = tok;
++                self.copy.push(r.slot, &.{tok});
+                 if (tok == chat_mod.Special.eos) {
+                     r.decode_end_ns = now_ns;
+                     r.markDone("stop", false);
+@@ -487,6 +506,7 @@ pub const Scheduler = struct {
+         defer self.mu.unlock(self.io);
+         if (self.active[slot]) |r| self.accountFinished(r);
+         self.active[slot] = null;
++        self.copy.release(slot);
+     }
+ 
+     /// A request left its slot: fold it into the finished-request totals. Caller holds `mu`.
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 37db778679..8f8f3b4a44 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -263,7 +263,7 @@ fn handleConn(
+                 "tensorfold:decode_rounds_total {d}\n" ++
+                 "tensorfold:scheduler_tokens_total{{mode=\"prefill_compute\"}} {d}\ntensorfold:scheduler_tokens_total{{mode=\"prefill_cache\"}} {d}\ntensorfold:scheduler_tokens_total{{mode=\"decode\"}} {d}\n" ++
+                 "tensorfold:prefill_busy_seconds_total {d:.6}\ntensorfold:decode_tokens_per_second {d:.1}\ntensorfold:prefill_tokens_per_second {d:.1}\n" ++
+-                "tensorfold:mtp_drafted_total {d}\ntensorfold:mtp_accepted_total {d}\n" ++
++                "tensorfold:mtp_drafted_total {d}\ntensorfold:mtp_accepted_total {d}\ntensorfold:copy_rounds_total {d}\n" ++
+                 "tensorfold:num_requests_running {d}\ntensorfold:num_requests_waiting {d}\ntensorfold:kv_cache_usage_ratio {d:.6}\n",
+             .{
+                 shared.eng.num_slots,          st.running,                 st.waiting,               st.requests_started,
+@@ -272,8 +272,8 @@ fn handleConn(
+                 f.tpot_seconds,                f.requests,                 sec(f.ttft_ns),           f.requests,
+                 sec(f.latency_ns),             f.requests,                 st.decode_rounds_total,   pf_comp,
+                 st.prefill_cache_tokens_total, st.completion_tokens_total, st.prefill_seconds_total, st.live_decode_tps,
+-                st.live_prefill_tps,           st.drafted_total,           st.accepted_total,        st.running,
+-                st.waiting,                    kv_ratio,
++                st.live_prefill_tps,           st.drafted_total,           st.accepted_total,        st.copy_rounds_total,
++                st.running,                    st.waiting,                 kv_ratio,
+             },
+         );
+         defer a.free(body_txt);
+-- 
+2.56.1
+

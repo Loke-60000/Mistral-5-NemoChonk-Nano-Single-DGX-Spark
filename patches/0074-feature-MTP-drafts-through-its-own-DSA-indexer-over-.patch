@@ -1,0 +1,444 @@
+From 0d2015a0cb748d06964f80762209152a7693bc1f Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:45:00 +0100
+Subject: [PATCH 74/77] feature: MTP drafts through its own DSA indexer over a
+ cache warmed for the whole prompt; top-k picks radix digits with a warp scan
+ and orders the selection with a bitmap
+
+---
+ zig/kernels/cuda/mistral5_indexer.cuh      | 102 ++++++++++++++++-----
+ zig/src/families/mistral5/cuda_engine.zig  |  13 ++-
+ zig/src/families/mistral5/cuda_indexer.zig |  50 ++++++----
+ zig/src/families/mistral5/cuda_mtp.zig     |  24 ++++-
+ zig/src/families/mistral5/cuda_types.zig   |  22 +++--
+ 5 files changed, 151 insertions(+), 60 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_indexer.cuh b/zig/kernels/cuda/mistral5_indexer.cuh
+index 1a984bc2e1..9927172fe2 100644
+--- a/zig/kernels/cuda/mistral5_indexer.cuh
++++ b/zig/kernels/cuda/mistral5_indexer.cuh
+@@ -16,6 +16,8 @@ constexpr int TOPK_THREADS = 1024;
+ constexpr int TOPK_SAMPLE = 8192;
+ constexpr int TOPK_CAP = 10240;
+ constexpr int TOPK_MAX = 2048;
++// Rows up to this many positions order the selection with a bitmap in the candidate buffer; longer rows sort it.
++constexpr int BITMAP_MAX = TOPK_CAP * 64;
+ 
+ // UE8M0: amax / 448 rounded up to a power of two (vLLM _ue8m0_scale_from_amax).
+ __device__ __forceinline__ float ue8m0_scale(float amax) {
+@@ -50,6 +52,32 @@ __device__ __forceinline__ float block_max(float v, float* red) {
+   return m;
+ }
+ 
++// Exclusive prefix sum of v over the block; s_warp holds THREADS / 32 ints.
++template <int THREADS>
++__device__ __forceinline__ int block_exclusive_scan(int v, int* s_warp) {
++  static_assert(THREADS <= 1024 && THREADS % 32 == 0, "one warp scans the warp totals");
++  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++  int incl = v;
++#pragma unroll
++  for (int o = 1; o < 32; o <<= 1) {
++    const int x = __shfl_up_sync(0xffffffffu, incl, o);
++    if (lane >= o) incl += x;
++  }
++  if (lane == 31) s_warp[warp] = incl;
++  __syncthreads();
++  if (warp == 0) {
++    int t = lane < THREADS / 32 ? s_warp[lane] : 0;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int x = __shfl_up_sync(0xffffffffu, t, o);
++      if (lane >= o) t += x;
++    }
++    if (lane < THREADS / 32) s_warp[lane] = t;
++  }
++  __syncthreads();
++  return incl - v + (warp > 0 ? s_warp[warp - 1] : 0);
++}
++
+ // Larger float -> larger key.
+ __device__ __forceinline__ uint32_t order_key(float f) {
+   const uint32_t u = __float_as_uint(f);
+@@ -241,14 +269,42 @@ __global__ void __launch_bounds__(256) tf_ml5_idx_scores_tc(const uint8_t* __res
+ }  // extern "C"
+ 
+ namespace ml5_idx {
++// Warp 0 finds the radix digit of the need-th largest key from a 256-bin histogram: the largest d whose bins d..255
++// hold at least `need` keys (0 if none do), and how many keys of digit d the top set still takes. The same result as
++// a serial scan down from bin 255, as a lane scan over 8 bins per lane.
++__device__ __forceinline__ void pick_digit(const int* hist, int need, int* s_digit, int* s_need) {
++  if (threadIdx.x >= 32) return;
++  const int lane = threadIdx.x;
++  const int top = 255 - 8 * lane;
++  int sum = 0;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) sum += hist[top - j];
++  int incl = sum;
++#pragma unroll
++  for (int o = 1; o < 32; o <<= 1) {
++    const int v = __shfl_up_sync(0xffffffffu, incl, o);
++    if (lane >= o) incl += v;
++  }
++  const unsigned hit = __ballot_sync(0xffffffffu, incl >= need);
++  if (hit == 0) {
++    if (lane == 31) { *s_digit = 0; *s_need = need - (incl - hist[0]); }
++    return;
++  }
++  if (lane == __ffs(hit) - 1) {
++    int cum = incl - sum, d = top;
++    for (; d > 0 && cum + hist[d] < need; --d) cum += hist[d];
++    *s_digit = d;
++    *s_need = need - cum;
++  }
++}
++
+ // Exact top-k of srow[0, n) by radix select on the order keys, 8 bits a pass over global memory, then one ordered
+ // compaction: keys above the cut plus the first `need` keys equal to it. Five passes over the row.
+ __device__ void topk_radix(const float* __restrict__ srow, int32_t* __restrict__ out, int n, int topk) {
+   constexpr int T = ml5_idx::TOPK_THREADS;
+   constexpr int WARPS = T / 32;
+   __shared__ int hist[257];
+-  __shared__ uint32_t s_digit;
+-  __shared__ int s_need;
++  __shared__ int s_digit, s_need;
+   __shared__ int s_warp_gt[WARPS];
+   __shared__ int s_warp_eq[WARPS];
+   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+@@ -271,17 +327,9 @@ __device__ void topk_radix(const float* __restrict__ srow, int32_t* __restrict__
+       if (bin < 256 && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], __popc(peers));
+     }
+     __syncthreads();
+-    if (tid == 0) {
+-      int cum = 0, d = 255;
+-      for (; d > 0; --d) {
+-        if (cum + hist[d] >= need) break;
+-        cum += hist[d];
+-      }
+-      s_digit = (uint32_t)d;
+-      s_need = need - cum;
+-    }
++    pick_digit(hist, need, &s_digit, &s_need);
+     __syncthreads();
+-    prefix |= s_digit << shift;
++    prefix |= (uint32_t)s_digit << shift;
+     mask |= 255u << shift;
+     need = s_need;
+   }
+@@ -344,15 +392,7 @@ struct RadixSelect {
+         if ((u & mask) == prefix) atomicAdd(&hist[(int)((u >> shift) & 255)], 1);
+       }
+       __syncthreads();
+-      if (threadIdx.x == 0) {
+-        int cum = 0, d = 255;
+-        for (; d > 0; --d) {
+-          if (cum + hist[d] >= need) break;
+-          cum += hist[d];
+-        }
+-        s_digit = d;
+-        s_need = need - cum;
+-      }
++      pick_digit(hist, need, &s_digit, &s_need);
+       __syncthreads();
+       prefix |= (K)s_digit << shift;
+       mask |= (K)255 << shift;
+@@ -432,7 +472,25 @@ __global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_topk(const f
+     if (c >= cut) s_pos[atomicAdd(&s_sel, 1)] = 0xFFFFFFFFu - (uint32_t)c;
+   }
+   __syncthreads();
+-  // Bitonic sort of the topk positions, increasing.
++  if (n <= ml5_idx::BITMAP_MAX) {
++    // In position order: mark the positions in a bitmap over the candidate buffer, then each thread writes the set
++    // bits of its run of words after the bits of the runs before it.
++    uint32_t* bits = reinterpret_cast<uint32_t*>(sm_cand);
++    const int words = (n + 31) >> 5;
++    for (int i = tid; i < words; i += blockDim.x) bits[i] = 0;
++    __syncthreads();
++    for (int i = tid; i < topk; i += blockDim.x) atomicOr(&bits[s_pos[i] >> 5], 1u << (s_pos[i] & 31));
++    __syncthreads();
++    const int run = (words + blockDim.x - 1) / blockDim.x;
++    const int w0 = min(tid * run, words), w1 = min(w0 + run, words);
++    int count = 0;
++    for (int w = w0; w < w1; ++w) count += __popc(bits[w]);
++    int at = ml5_idx::block_exclusive_scan<ml5_idx::TOPK_THREADS>(count, hist);
++    for (int w = w0; w < w1; ++w)
++      for (uint32_t x = bits[w]; x; x &= x - 1) out[at++] = (w << 5) + __ffs(x) - 1;
++    return;
++  }
++  // ponytail: bitonic sort past BITMAP_MAX positions (18 us of 40 at 30k); a two-level bitmap if 1M rows matter.
+   for (int k = 2; k <= topk; k <<= 1) {
+     for (int j = k >> 1; j > 0; j >>= 1) {
+       for (int i = tid; i < topk; i += blockDim.x) {
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index b215c22a92..9751943e08 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -665,14 +665,15 @@ pub const Engine = struct {
+     /// steps_per_seq: consecutive rows of one slot (MTP verify rows, or a whole prefill chunk).
+     fn recordMqaAttention(self: *Engine, idx: *const types.IndexerWeights, mp: *const types.MqaPool, B: i32, steps_per_seq: i32) !void {
+         if (!self.indexer.on) return types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+-        try self.indexer.writeKeys(self, idx, mp, B);
++        const at: indexer_mod.Rows = .{ .slots = self.d_slot_ids, .positions = self.d_positions };
++        try self.indexer.writeKeys(self, idx, mp, at, B);
+         const topk: usize = self.cfg.dsa.topk;
+-        if (self.prefill_end == 0) return self.indexer.attend(self, idx, mp, B, steps_per_seq, 0, 0);
++        if (self.prefill_end == 0) return self.indexer.attend(self, idx, mp, at, B, steps_per_seq, 0, 0);
+         // A prefill chunk knows its positions: rows below first_long have at most topk of them.
+         if (self.prefill_end <= topk) return types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+         const chunk_start = self.prefill_end - @as(usize, @intCast(B));
+         const first_long: i32 = @intCast(if (topk > chunk_start) topk - chunk_start else 0);
+-        return self.indexer.attend(self, idx, mp, B, steps_per_seq, first_long, self.prefill_end);
++        return self.indexer.attend(self, idx, mp, at, B, steps_per_seq, first_long, self.prefill_end);
+     }
+ 
+     /// Queues the routed experts on the side lane after everything queued so far on the main stream (which produced
+@@ -758,9 +759,11 @@ pub const Engine = struct {
+             defer self.prefill_end = 0;
+             try self.recordBatch(1, @intCast(n), false, false, false);
+ 
+-            // Warm MTP KV cache only for the last topk (2048) prompt positions (earlier positions are never attended).
++            // Warm the MTP KV cache over the whole prompt when MTP selects with its indexer, else over the last topk
++            // positions only (the window never reads earlier ones).
+             if (self.mtp.w.loaded) {
+-                const mtp_win_start: usize = if (tokens.len > self.cfg.dsa.topk) tokens.len - self.cfg.dsa.topk else 0;
++                const topk = self.cfg.dsa.topk;
++                const mtp_win_start: usize = if (self.mtp.indexed or tokens.len <= topk) 0 else tokens.len - topk;
+                 if (off + n > mtp_win_start) {
+                     const local_start: usize = if (off < mtp_win_start) (mtp_win_start - off) else 0;
+                     if (local_start == 0 and off > 0) {
+diff --git a/zig/src/families/mistral5/cuda_indexer.zig b/zig/src/families/mistral5/cuda_indexer.zig
+index d318d0e528..b485c76b7e 100644
+--- a/zig/src/families/mistral5/cuda_indexer.zig
++++ b/zig/src/families/mistral5/cuda_indexer.zig
+@@ -25,6 +25,18 @@ const SELECT_GROUP = 512;
+ /// Rows of scores held at once (SCORE_ROWS x max_seq floats), so one top-k launch has enough blocks.
+ const SCORE_ROWS = 128;
+ 
++/// Device arrays with each row's cache slot and position: the trunk's, or MTP's for its own cache.
++pub const Rows = struct {
++    slots: CUdeviceptr,
++    positions: CUdeviceptr,
++
++    /// The same arrays from row r on.
++    fn from(self: Rows, r: i32) Rows {
++        const off: u64 = @as(u64, @intCast(r)) * 4;
++        return .{ .slots = self.slots + off, .positions = self.positions + off };
++    }
++};
++
+ pub const Indexer = struct {
+     on: bool = false,
+     /// [chunk][dim] BF16: q_input_norm(x)
+@@ -67,8 +79,8 @@ pub const Indexer = struct {
+         self.selected = try eng.trackAlloc(SELECT_GROUP * @as(usize, eng.cfg.dsa.topk) * 4);
+     }
+ 
+-    /// Writes the keys of the B rows of eng.norm_buf at eng.d_slot_ids / eng.d_positions.
+-    pub fn writeKeys(self: *const Indexer, eng: anytype, w: *const types.IndexerWeights, pool: *const types.MqaPool, B: i32) !void {
++    /// Writes the keys of the B rows of eng.norm_buf at their slots and positions.
++    pub fn writeKeys(self: *const Indexer, eng: anytype, w: *const types.IndexerWeights, pool: *const types.MqaPool, at: Rows, B: i32) !void {
+         const dim: i32 = @intCast(eng.cfg.dim);
+         try types.gemmBf16(eng, w.wk, eng.norm_buf, self.k_raw, B, HEAD_DIM, dim);
+         var pk = self.k_raw;
+@@ -76,8 +88,8 @@ pub const Indexer = struct {
+         var pnb = w.k_norm_b;
+         var pik = pool.ik_pool;
+         var piks = pool.iks_pool;
+-        var psl = eng.d_slot_ids;
+-        var ppos = eng.d_positions;
++        var psl = at.slots;
++        var ppos = at.positions;
+         var pB = B;
+         var pms: i32 = @intCast(eng.max_seq);
+         var peps: f32 = eng.cfg.dsa.norm_eps;
+@@ -87,17 +99,17 @@ pub const Indexer = struct {
+ 
+     /// Sparse MQA of the B rows (eng.mqa_q -> eng.mqa_out), runs of steps_per_seq rows of one slot. Rows before
+     /// first_long have at most topk positions. keys: the most positions any row has, or 0 when unknown (graphs).
+-    pub fn attend(self: *const Indexer, eng: anytype, w: *const types.IndexerWeights, pool: *const types.MqaPool, B: i32, steps_per_seq: i32, first_long: i32, keys: usize) !void {
++    pub fn attend(self: *const Indexer, eng: anytype, w: *const types.IndexerWeights, pool: *const types.MqaPool, at: Rows, B: i32, steps_per_seq: i32, first_long: i32, keys: usize) !void {
+         try self.prepQueries(eng, w, B);
+         const q_bytes: u64 = @as(u64, eng.cfg.n_heads) * eng.cfg.head_dim * 2;
+         if (B < types.MQA_TC_MIN_ROWS) {
+-            try self.score(eng, pool, 0, B, steps_per_seq, keys, self.scores);
+-            try self.topk(eng, 0, B, self.selected);
+-            return types.sparseMqaRows(eng, pool, .{ .q = eng.mqa_q, .out = eng.mqa_out, .slots = eng.d_slot_ids, .positions = eng.d_positions, .B = B, .selected = self.selected });
++            try self.score(eng, pool, at, 0, B, steps_per_seq, keys, self.scores);
++            try self.topk(eng, at, 0, B, self.selected);
++            return types.sparseMqaRows(eng, pool, .{ .q = eng.mqa_q, .out = eng.mqa_out, .slots = at.slots, .positions = at.positions, .B = B, .selected = self.selected });
+         }
+         // Prefill: the tensor-core window kernel takes every row, then the long rows are redone over their selection,
+         // SELECT_GROUP rows per attention launch.
+-        try types.sparseMqa(eng, pool, eng.d_slot_ids, eng.d_positions, B);
++        try types.sparseMqa(eng, pool, at.slots, at.positions, B);
+         const topk_bytes: u64 = @as(u64, eng.cfg.dsa.topk) * 4;
+         var g = first_long;
+         while (g < B) : (g += SELECT_GROUP) {
+@@ -109,16 +121,17 @@ pub const Indexer = struct {
+                 while (sr < s_rows) : (sr += SLICE_ROWS) {
+                     const scores = self.scores + @as(u64, @intCast(sr)) * eng.max_seq * 4;
+                     const rows = @min(SLICE_ROWS, s_rows - sr);
+-                    try self.score(eng, pool, g + r + sr, rows, rows, keys, scores);
++                    try self.score(eng, pool, at, g + r + sr, rows, rows, keys, scores);
+                 }
+-                try self.topk(eng, g + r, s_rows, self.selected + @as(u64, @intCast(r)) * topk_bytes);
++                try self.topk(eng, at, g + r, s_rows, self.selected + @as(u64, @intCast(r)) * topk_bytes);
+             }
+             const gu: u64 = @intCast(g);
++            const at_g = at.from(g);
+             try types.sparseMqaSelected(eng, pool, .{
+                 .q = eng.mqa_q + gu * q_bytes,
+                 .out = eng.mqa_out + gu * q_bytes,
+-                .slots = eng.d_slot_ids + gu * 4,
+-                .positions = eng.d_positions + gu * 4,
++                .slots = at_g.slots,
++                .positions = at_g.positions,
+                 .B = g_rows,
+                 .selected = self.selected,
+             });
+@@ -152,16 +165,17 @@ pub const Indexer = struct {
+ 
+     /// Indexer scores of rows [r0, r0 + rows) into `scores` (indexed from r0), in groups of group_rows rows of one
+     /// slot (at most SLICE_ROWS) that read each key once.
+-    fn score(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, r0: i32, rows: i32, group_rows: i32, keys: usize, scores: CUdeviceptr) !void {
++    fn score(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, at: Rows, r0: i32, rows: i32, group_rows: i32, keys: usize, scores: CUdeviceptr) !void {
+         std.debug.assert(group_rows <= SLICE_ROWS);
+         const ru: u64 = @intCast(r0);
+         var pq = self.q8 + ru * HEADS * HEAD_DIM;
+         var pwe = self.weff + ru * HEADS * 4;
+         var pik = pool.ik_pool;
+         var piks = pool.iks_pool;
++        const at_r = at.from(r0);
+         var psc = scores;
+-        var psl = eng.d_slot_ids + ru * 4;
+-        var ppos = eng.d_positions + ru * 4;
++        var psl = at_r.slots;
++        var ppos = at_r.positions;
+         var pB = rows;
+         var pg = group_rows;
+         var pms: i32 = @intCast(eng.max_seq);
+@@ -173,10 +187,10 @@ pub const Indexer = struct {
+     }
+ 
+     /// Top-k positions of rows [r0, r0 + rows), whose scores start at self.scores, into `selected`.
+-    fn topk(self: *const Indexer, eng: anytype, r0: i32, rows: i32, selected: CUdeviceptr) !void {
++    fn topk(self: *const Indexer, eng: anytype, at: Rows, r0: i32, rows: i32, selected: CUdeviceptr) !void {
+         var psc = self.scores;
+         var psel = selected;
+-        var ppos = eng.d_positions + @as(u64, @intCast(r0)) * 4;
++        var ppos = at.from(r0).positions;
+         var pB = rows;
+         var pms: i32 = @intCast(eng.max_seq);
+         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index a1e696a40d..5d4cefd236 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const config_mod = @import("config.zig");
+ const cuda_api = @import("cuda_api.zig");
+ const types = @import("cuda_types.zig");
++const indexer_mod = @import("cuda_indexer.zig");
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ 
+ pub const MTP_DEPTH: usize = 3;
+@@ -57,6 +58,8 @@ pub const MtpRuntime = struct {
+     draft: DraftHead = .{},
+     backlog: Backlog = .{},
+     kv: types.MqaPool = .{},
++    /// MTP attention goes through its own DSA indexer, as the trunk's does, over a cache warmed for the whole prompt.
++    indexed: bool = false,
+     snaps: []GdpSnaps = &.{},
+     // [GDP layers, 8]: each layer's s/q/k/v pools, then its snapshots, for tf_ml5_gdp_rollback.
+     rollback_tbl: CUdeviceptr = 0,
+@@ -116,6 +119,7 @@ pub fn resolveMtpTarget(mtp: *MtpRuntime, cfg: *const config_mod.Config, name: [
+     if (std.mem.eql(u8, sub, "attention.wk.weight")) return .{ .quant_fp8 = &mtp.w.mqa.wk };
+     if (std.mem.eql(u8, sub, "attention.wv.weight")) return .{ .quant_fp8 = &mtp.w.mqa.wv };
+     if (std.mem.eql(u8, sub, "attention.wo.weight")) return .{ .quant_fp8 = &mtp.w.mqa.wo };
++    if (std.mem.startsWith(u8, sub, "attention.indexer.")) return mtp.w.mqa.idx.target(sub["attention.indexer.".len..]);
+     if (std.mem.eql(u8, sub, "ffn_norm.weight")) return .{ .alloc_into = &mtp.w.ffn_norm };
+     if (std.mem.eql(u8, sub, "shortcut_moe_pre_norm.weight")) return .{ .alloc_into = &mtp.w.moe.shortcut_pre_norm };
+     if (std.mem.eql(u8, sub, "gate.weight")) return .{ .alloc_into = &mtp.w.moe.gate };
+@@ -146,10 +150,9 @@ pub fn allocRuntime(eng: anytype) !void {
+     const max_m: usize = @max(max_b, types.MAX_PREFILL_CHUNK);
+     const dim: usize = cfg.dim;
+ 
+-    eng.mtp.kv.k_pool = try eng.trackAlloc(ns * @as(usize, eng.max_seq) * cfg.head_dim);
+-    eng.mtp.kv.ks_pool = try eng.trackAlloc(ns * @as(usize, eng.max_seq) * 4);
+-    eng.mtp.kv.v_pool = try eng.trackAlloc(ns * @as(usize, eng.max_seq) * cfg.head_dim);
+-    eng.mtp.kv.vs_pool = try eng.trackAlloc(ns * @as(usize, eng.max_seq) * 4);
++    eng.mtp.indexed = eng.indexer.on and eng.mtp.w.mqa.idx.loaded();
++    if (eng.indexer.on and !eng.mtp.indexed) std.debug.print("MTP indexer weights missing: MTP attention reads the last topk positions\n", .{});
++    try eng.mtp.kv.alloc(eng, eng.mtp.indexed);
+ 
+     eng.mtp.snaps = try eng.a.alloc(GdpSnaps, eng.gdp_pools.len);
+     const q_dim: usize = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
+@@ -393,6 +396,11 @@ pub fn writeMtpKv(eng: anytype, h_in_ptr: CUdeviceptr, B: i32) !void {
+         var args = [_]?*anyopaque{ &pk, &pv, &pkc, &pks, &pvc, &pvs, &psl, &ppos, &pB, &pms, &phd };
+         try eng.cuda.launchOn(eng.stream, eng.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
++    if (eng.mtp.indexed) try eng.indexer.writeKeys(eng, &w.mqa.idx, &eng.mtp.kv, mtpRows(eng), B);
++}
++
++fn mtpRows(eng: anytype) indexer_mod.Rows {
++    return .{ .slots = eng.mtp.d_mtp_slots, .positions = eng.mtp.d_mtp_pos };
+ }
+ 
+ /// One MTP layer over `B` rows: writes their KV entries, attends, runs the MoE and leaves the normed output in
+@@ -415,7 +423,13 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+     // 4. Sparse MQA with MTP's own FP8 KV cache
+     const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
+     try types.gemmFp8Reuse(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
+-    try types.sparseMqa(eng, &eng.mtp.kv, eng.mtp.d_mtp_slots, eng.mtp.d_mtp_pos, B);
++    if (eng.mtp.indexed) {
++        // Draft rows: one per slot, so a decode-sized batch.
++        std.debug.assert(B < types.MQA_TC_MIN_ROWS);
++        try eng.indexer.attend(eng, &w.mqa.idx, &eng.mtp.kv, mtpRows(eng), B, 1, 0, 0);
++    } else {
++        try types.sparseMqa(eng, &eng.mtp.kv, eng.mtp.d_mtp_slots, eng.mtp.d_mtp_pos, B);
++    }
+     try types.gemmFp8(eng, w.mqa.wo, eng.mqa_out, eng.mixer_out, B, dim, q_total);
+ 
+     // 5. Fused residual add + post-attention ffn_norm: res_buf += mixer_out; ffn_in = rms_norm(res_buf)
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 93fa0fc9eb..47a48b9155 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -328,6 +328,17 @@ pub const MqaPool = struct {
+     /// Indexer keys: 128 FP8 values and a power-of-two scale per slot position (left empty with the indexer off).
+     ik_pool: CUdeviceptr = 0,
+     iks_pool: CUdeviceptr = 0,
++
++    pub fn alloc(self: *MqaPool, eng: anytype, indexed: bool) !void {
++        const rows: usize = eng.num_slots * @as(usize, eng.max_seq);
++        self.k_pool = try eng.trackAlloc(rows * eng.cfg.head_dim);
++        self.ks_pool = try eng.trackAlloc(rows * 4);
++        self.v_pool = try eng.trackAlloc(rows * eng.cfg.head_dim);
++        self.vs_pool = try eng.trackAlloc(rows * 4);
++        if (!indexed) return;
++        self.ik_pool = try eng.trackAlloc(rows * indexer_mod.HEAD_DIM);
++        self.iks_pool = try eng.trackAlloc(rows * 4);
++    }
+ };
+ 
+ pub const Target = union(enum) {
+@@ -420,16 +431,7 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+         gp.k_conv_pool = try self.trackAlloc(ns * k_dim * 3 * 2);
+         gp.v_conv_pool = try self.trackAlloc(ns * v_dim * 3 * 2);
+     }
+-    for (self.mqa_pools) |*mp| {
+-        mp.k_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * cfg.head_dim);
+-        mp.ks_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * 4);
+-        mp.v_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * cfg.head_dim);
+-        mp.vs_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * 4);
+-        if (self.indexer.on) {
+-            mp.ik_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * indexer_mod.HEAD_DIM);
+-            mp.iks_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * 4);
+-        }
+-    }
++    for (self.mqa_pools) |*mp| try mp.alloc(self, self.indexer.on);
+ 
+     self.d_token_ids = try self.trackAlloc(mb * 4);
+     self.d_slot_ids = try self.trackAlloc(mb * 4);
+-- 
+2.56.1
+
