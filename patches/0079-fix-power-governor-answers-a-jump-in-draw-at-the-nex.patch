@@ -1,0 +1,116 @@
+From 05f35287c41d4619129d7897ab0869d420cfaacd Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:30:29 +0100
+Subject: [PATCH 79/79] fix: power governor answers a jump in draw at the next
+ reading, skips idle time before a chunk, and pauses at most 40% of the time
+
+---
+ zig/kernels/cuda/mistral5_power.cuh       |  7 ++++---
+ zig/src/families/mistral5/cuda_engine.zig |  3 ++-
+ zig/src/families/mistral5/cuda_power.zig  | 25 +++++++++++++++--------
+ 3 files changed, 23 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_power.cuh b/zig/kernels/cuda/mistral5_power.cuh
+index a475c7c5e5..38eb360c67 100644
+--- a/zig/kernels/cuda/mistral5_power.cuh
++++ b/zig/kernels/cuda/mistral5_power.cuh
+@@ -1,16 +1,17 @@
+ // Power governor (cuda_power.zig): one thread between prefill layers sleeps share/1000 of the GPU time since the
+ // previous pace point, so the layers in between run at most 1 - share of the wall time. It releases no dependents
+-// early, so the next kernel starts after the sleep. A gap of a second or more is idle time, not work.
++// early, so the next kernel starts after the sleep. Each prefill chunk starts with a mark-only call (mark != 0), so the
++// GPU's idle time before the chunk never counts as work.
+ 
+ extern "C" {
+ 
+-__global__ void tf_ml5_power_pace(const volatile unsigned* share, unsigned long long* last_end) {
++__global__ void tf_ml5_power_pace(const volatile unsigned* share, unsigned long long* last_end, int mark) {
+   ML5_PDL_WAIT();
+   unsigned long long now;
+   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+   const unsigned s = *share;
+   const unsigned long long busy = now - *last_end;
+-  if (s > 0 && s < 1000 && busy < 1000000000ull) {
++  if (!mark && s > 0 && s < 1000) {
+     const unsigned long long until = now + busy * s / (1000 - s);
+     while (now < until) {
+       __nanosleep(100000);
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index fb9434e511..863b3700c7 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -456,6 +456,7 @@ pub const Engine = struct {
+             try self.cuda.launchOn(self.stream, self.k.embed_init_batch, .{ (self.cfg.dim + 255) / 256, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+ 
++        if (self.prefill_identity != null) try self.power.pace(self, .chunk_start);
+         var streams = types.WideStreams{ .B = B };
+         const side: ?*SideLane = if (B >= MOE_OVERLAP_MIN_ROWS and self.side != null) &self.side.? else null;
+         const pq: Prequant = if (types.cublasRows(self, B)) self.prequant else .{};
+@@ -514,7 +515,7 @@ pub const Engine = struct {
+                 try self.cyber.project(self, li, &update, B, self.prefill_identity);
+                 try streams.write(self, update, l.ffn_conn);
+             }
+-            if (self.prefill_identity != null) try self.power.pace(self);
++            if (self.prefill_identity != null) try self.power.pace(self, .after_layer);
+         }
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+diff --git a/zig/src/families/mistral5/cuda_power.zig b/zig/src/families/mistral5/cuda_power.zig
+index 5c85319fda..d6a29acb31 100644
+--- a/zig/src/families/mistral5/cuda_power.zig
++++ b/zig/src/families/mistral5/cuda_power.zig
+@@ -13,8 +13,12 @@ const PERIOD_MS = 100;
+ /// Sleep share added per second for each watt over the budget.
+ const RISE_PER_W_S = 0.01;
+ /// The share falls by at most this much per second, so a prefill that follows a long one right away starts paced.
+-const FALL_PER_S = 0.02;
+-const MAX_SHARE = 0.6;
++const FALL_PER_S = 0.05;
++/// Share added at once for each watt over the budget, on top of the slow part, so a jump in draw (the dense start of
++/// a prompt) is answered by the next reading instead of over seconds.
++const KICK_PER_W = 0.01;
++/// 87 W held to 70 W needs about 0.24; the cap bounds an overshoot to 1.67x the unpaced time.
++const MAX_SHARE = 0.4;
+ 
+ const Nvml = struct {
+     lib: std.DynLib,
+@@ -66,11 +70,12 @@ const Loop = struct {
+ 
+     fn run(self: *Loop) void {
+         const dt: f32 = @as(f32, PERIOD_MS) / 1000.0;
+-        var share: f32 = 0;
++        var slow: f32 = 0;
+         while (!self.stop.load(.acquire)) {
+             if (self.nvml.watts()) |w| {
+-                const step = @max(RISE_PER_W_S * (w - self.budget_w) * dt, -FALL_PER_S * dt);
+-                share = std.math.clamp(share + step, 0, MAX_SHARE);
++                const over = w - self.budget_w;
++                slow = std.math.clamp(slow + @max(RISE_PER_W_S * over * dt, -FALL_PER_S * dt), 0, MAX_SHARE);
++                const share = @min(slow + KICK_PER_W * @max(over, 0), MAX_SHARE);
+                 self.share.* = @intFromFloat(share * 1000);
+             }
+             self.io.sleep(.fromMilliseconds(PERIOD_MS), .awake) catch {};
+@@ -113,12 +118,16 @@ pub const PowerGovernor = struct {
+         std.debug.print("power governor: prefill keeps the GPU under {d} W\n", .{budget_w});
+     }
+ 
+-    /// Between two prefill layers: the GPU sleeps the governor's share of the time since the previous pace point.
+-    pub fn pace(self: *const PowerGovernor, eng: anytype) !void {
++    pub const Point = enum(i32) { after_layer = 0, chunk_start = 1 };
++
++    /// After a prefill layer the GPU sleeps the governor's share of the time since the previous point; at the start of
++    /// a chunk it only notes the time.
++    pub fn pace(self: *const PowerGovernor, eng: anytype, point: Point) !void {
+         if (self.loop == null) return;
+         var ps = self.d_share;
+         var pl = self.d_last_end;
+-        var args = [_]?*anyopaque{ &ps, &pl };
++        var pm: i32 = @backingInt(point);
++        var args = [_]?*anyopaque{ &ps, &pl, &pm };
+         try eng.cuda.launchOn(eng.stream, eng.k.power_pace, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, &args);
+     }
+ 
+-- 
+2.56.1
+

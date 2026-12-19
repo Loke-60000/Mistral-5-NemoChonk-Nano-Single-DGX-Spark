@@ -1,0 +1,305 @@
+From 26d8b428be1930c5591fa8bac372e31c20639bdc Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:50:49 +0100
+Subject: [PATCH 78/79] feature: power governor keeps prefill under 70 W of GPU
+ draw, so a Spark without the 2200 MHz clock cap does not power off
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          |   1 +
+ zig/kernels/cuda/mistral5_power.cuh       |  23 ++++
+ zig/src/families/mistral5/cuda_api.zig    |  21 ++++
+ zig/src/families/mistral5/cuda_engine.zig |   5 +
+ zig/src/families/mistral5/cuda_power.zig  | 134 ++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_types.zig  |   2 +
+ 6 files changed, 186 insertions(+)
+ create mode 100644 zig/kernels/cuda/mistral5_power.cuh
+ create mode 100644 zig/src/families/mistral5/cuda_power.zig
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 0d668fd77d..05d1812b93 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -426,3 +426,4 @@ __global__ void tf_ml5_clamped_relu2(
+ #include "mistral5_mqa_tc.cuh"
+ #include "mistral5_indexer.cuh"
+ #include "mistral5_cyber.cuh"
++#include "mistral5_power.cuh"
+diff --git a/zig/kernels/cuda/mistral5_power.cuh b/zig/kernels/cuda/mistral5_power.cuh
+new file mode 100644
+index 0000000000..a475c7c5e5
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_power.cuh
+@@ -0,0 +1,23 @@
++// Power governor (cuda_power.zig): one thread between prefill layers sleeps share/1000 of the GPU time since the
++// previous pace point, so the layers in between run at most 1 - share of the wall time. It releases no dependents
++// early, so the next kernel starts after the sleep. A gap of a second or more is idle time, not work.
++
++extern "C" {
++
++__global__ void tf_ml5_power_pace(const volatile unsigned* share, unsigned long long* last_end) {
++  ML5_PDL_WAIT();
++  unsigned long long now;
++  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
++  const unsigned s = *share;
++  const unsigned long long busy = now - *last_end;
++  if (s > 0 && s < 1000 && busy < 1000000000ull) {
++    const unsigned long long until = now + busy * s / (1000 - s);
++    while (now < until) {
++      __nanosleep(100000);
++      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
++    }
++  }
++  *last_end = now;
++}
++
++}  // extern "C"
+diff --git a/zig/src/families/mistral5/cuda_api.zig b/zig/src/families/mistral5/cuda_api.zig
+index 6dd10ee64d..33c6ea6d47 100644
+--- a/zig/src/families/mistral5/cuda_api.zig
++++ b/zig/src/families/mistral5/cuda_api.zig
+@@ -52,6 +52,9 @@ pub const Cuda = struct {
+     cuMemAlloc_v2: *const fn (*CUdeviceptr, usize) callconv(.c) CUresult,
+     cuMemFree_v2: *const fn (CUdeviceptr) callconv(.c) CUresult,
+     cuMemsetD8_v2: *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult,
++    cuMemHostAlloc: *const fn (*?*anyopaque, usize, c_uint) callconv(.c) CUresult,
++    cuMemHostGetDevicePointer_v2: *const fn (*CUdeviceptr, *anyopaque, c_uint) callconv(.c) CUresult,
++    cuMemFreeHost: *const fn (*anyopaque) callconv(.c) CUresult,
+     cuMemsetD8Async: *const fn (CUdeviceptr, u8, usize, CUstream) callconv(.c) CUresult,
+     cuMemcpyHtoD_v2: *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult,
+     cuMemcpyDtoH_v2: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
+@@ -107,6 +110,9 @@ pub const Cuda = struct {
+             .cuMemAlloc_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemAlloc_v2), "cuMemAlloc_v2") orelse return error.MissingCudaSymbol,
+             .cuMemFree_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemFree_v2), "cuMemFree_v2") orelse return error.MissingCudaSymbol,
+             .cuMemsetD8_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemsetD8_v2), "cuMemsetD8_v2") orelse return error.MissingCudaSymbol,
++            .cuMemHostAlloc = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemHostAlloc), "cuMemHostAlloc") orelse return error.MissingCudaSymbol,
++            .cuMemHostGetDevicePointer_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemHostGetDevicePointer_v2), "cuMemHostGetDevicePointer_v2") orelse return error.MissingCudaSymbol,
++            .cuMemFreeHost = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemFreeHost), "cuMemFreeHost") orelse return error.MissingCudaSymbol,
+             .cuMemsetD8Async = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemsetD8Async), "cuMemsetD8Async") orelse return error.MissingCudaSymbol,
+             .cuMemcpyHtoD_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyHtoD_v2), "cuMemcpyHtoD_v2") orelse return error.MissingCudaSymbol,
+             .cuMemcpyDtoH_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyDtoH_v2), "cuMemcpyDtoH_v2") orelse return error.MissingCudaSymbol,
+@@ -155,6 +161,21 @@ pub const Cuda = struct {
+         if (ptr != 0) _ = self.cuMemFree_v2(ptr);
+     }
+ 
++    /// Pinned host memory that kernels read and write through the returned device pointer.
++    pub fn allocMapped(self: *const Cuda, bytes: usize) !struct { host: *anyopaque, dev: CUdeviceptr } {
++        const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
++        var host: ?*anyopaque = null;
++        try check(self.cuMemHostAlloc(&host, bytes, CU_MEMHOSTALLOC_DEVICEMAP));
++        errdefer _ = self.cuMemFreeHost(host.?);
++        var dev: CUdeviceptr = 0;
++        try check(self.cuMemHostGetDevicePointer_v2(&dev, host.?, 0));
++        return .{ .host = host.?, .dev = dev };
++    }
++
++    pub fn freeMapped(self: *const Cuda, host: *anyopaque) void {
++        _ = self.cuMemFreeHost(host);
++    }
++
+     pub fn zero(self: *const Cuda, ptr: CUdeviceptr, bytes: usize) !void {
+         try check(self.cuMemsetD8_v2(ptr, 0, bytes));
+     }
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index ae1bd97f25..fb9434e511 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -8,6 +8,7 @@ const cublas_mod = @import("cuda_cublas.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const indexer_mod = @import("cuda_indexer.zig");
+ const cyber_mod = @import("cuda_cyber.zig");
++const power_mod = @import("cuda_power.zig");
+ pub const Identity = cyber_mod.Identity;
+ const Allocator = std.mem.Allocator;
+ const Cuda = cuda_api.Cuda;
+@@ -147,6 +148,7 @@ pub const Engine = struct {
+     mqa_scores: CUdeviceptr = 0,
+     indexer: indexer_mod.Indexer = .{},
+     cyber: cyber_mod.Cyber = .{},
++    power: power_mod.PowerGovernor = .{},
+     /// The identity of the request a prefill chunk serves; null in decode and the captured graphs.
+     prefill_identity: ?Identity = null,
+     /// Set during a prefill chunk to the position after its last row; 0 in decode and the captured graphs.
+@@ -293,10 +295,12 @@ pub const Engine = struct {
+         }
+         try self.resetState();
+         try self.captureGraphs();
++        try self.power.start(&self, io);
+         return self;
+     }
+ 
+     pub fn deinit(self: *Engine) void {
++        self.power.deinit(self);
+         self.prefix.deinit(self.a);
+         if (self.cublas) |*clt| clt.deinit(&self.cuda);
+         if (self.side) |*side| side.deinit(&self.cuda);
+@@ -510,6 +514,7 @@ pub const Engine = struct {
+                 try self.cyber.project(self, li, &update, B, self.prefill_identity);
+                 try streams.write(self, update, l.ffn_conn);
+             }
++            if (self.prefill_identity != null) try self.power.pace(self);
+         }
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+diff --git a/zig/src/families/mistral5/cuda_power.zig b/zig/src/families/mistral5/cuda_power.zig
+new file mode 100644
+index 0000000000..5c85319fda
+--- /dev/null
++++ b/zig/src/families/mistral5/cuda_power.zig
+@@ -0,0 +1,134 @@
++//! Keeps the GPU draw under a budget during prefill. GB10 can power off near 90 W of GPU draw, and at full clock a
++//! long prefill here reaches 87 W. NVIDIA's workaround, a 2200 MHz clock cap, needs root. Instead a thread reads the
++//! draw from NVML ten times a second and sets the share of prefill time the GPU spends asleep between layers
++//! (kernels/cuda/mistral5_power.cuh). The share stays 0 while the draw is under the budget, so a GPU that never
++//! exceeds it runs as before, and no kernel's math changes. M5_POWER_LIMIT_W sets the budget (default 70); 0, or no
++//! NVML, turns the governor off.
++const std = @import("std");
++const cuda_api = @import("cuda_api.zig");
++const CUdeviceptr = cuda_api.CUdeviceptr;
++
++const DEFAULT_LIMIT_W = 70;
++const PERIOD_MS = 100;
++/// Sleep share added per second for each watt over the budget.
++const RISE_PER_W_S = 0.01;
++/// The share falls by at most this much per second, so a prefill that follows a long one right away starts paced.
++const FALL_PER_S = 0.02;
++const MAX_SHARE = 0.6;
++
++const Nvml = struct {
++    lib: std.DynLib,
++    device: *anyopaque,
++    getPowerUsage: *const fn (*anyopaque, *c_uint) callconv(.c) c_int,
++    shutdown: *const fn () callconv(.c) c_int,
++
++    /// GPU 0, the engine's CUDA device on a single-GPU Spark. Null when NVML or a power reading is missing.
++    fn open() ?Nvml {
++        var lib = std.DynLib.open("libnvidia-ml.so.1") catch return null;
++        const init = lib.lookup(*const fn () callconv(.c) c_int, "nvmlInit_v2");
++        const byIndex = lib.lookup(*const fn (c_uint, *?*anyopaque) callconv(.c) c_int, "nvmlDeviceGetHandleByIndex_v2");
++        const getPowerUsage = lib.lookup(*const fn (*anyopaque, *c_uint) callconv(.c) c_int, "nvmlDeviceGetPowerUsage");
++        const shutdown = lib.lookup(*const fn () callconv(.c) c_int, "nvmlShutdown");
++        if (init == null or byIndex == null or getPowerUsage == null or shutdown == null or init.?() != 0) {
++            lib.close();
++            return null;
++        }
++        var device: ?*anyopaque = null;
++        var mw: c_uint = 0;
++        if (byIndex.?(0, &device) != 0 or getPowerUsage.?(device.?, &mw) != 0) {
++            _ = shutdown.?();
++            lib.close();
++            return null;
++        }
++        return .{ .lib = lib, .device = device.?, .getPowerUsage = getPowerUsage.?, .shutdown = shutdown.? };
++    }
++
++    fn watts(self: *const Nvml) ?f32 {
++        var mw: c_uint = 0;
++        if (self.getPowerUsage(self.device, &mw) != 0) return null;
++        return @as(f32, @floatFromInt(mw)) / 1000.0;
++    }
++
++    fn close(self: *Nvml) void {
++        _ = self.shutdown();
++        self.lib.close();
++    }
++};
++
++/// The governor thread's state; heap-allocated because the engine is moved after load.
++const Loop = struct {
++    io: std.Io,
++    nvml: Nvml,
++    budget_w: f32,
++    /// Pinned host memory the pace kernel reads: the sleep share in thousandths.
++    share: *volatile u32,
++    stop: std.atomic.Value(bool) = .init(false),
++
++    fn run(self: *Loop) void {
++        const dt: f32 = @as(f32, PERIOD_MS) / 1000.0;
++        var share: f32 = 0;
++        while (!self.stop.load(.acquire)) {
++            if (self.nvml.watts()) |w| {
++                const step = @max(RISE_PER_W_S * (w - self.budget_w) * dt, -FALL_PER_S * dt);
++                share = std.math.clamp(share + step, 0, MAX_SHARE);
++                self.share.* = @intFromFloat(share * 1000);
++            }
++            self.io.sleep(.fromMilliseconds(PERIOD_MS), .awake) catch {};
++        }
++    }
++};
++
++pub const PowerGovernor = struct {
++    loop: ?*Loop = null,
++    thread: ?std.Thread = null,
++    share_host: ?*anyopaque = null,
++    d_share: CUdeviceptr = 0,
++    /// [1] u64: the GPU timer when the last pace kernel finished.
++    d_last_end: CUdeviceptr = 0,
++
++    pub fn start(self: *PowerGovernor, eng: anytype, io: std.Io) !void {
++        const budget_w: u32 = if (std.c.getenv("M5_POWER_LIMIT_W")) |v|
++            std.fmt.parseInt(u32, std.mem.span(v), 10) catch return error.InvalidPowerLimit
++        else
++            DEFAULT_LIMIT_W;
++        if (budget_w == 0) return;
++        var nvml = Nvml.open() orelse {
++            std.debug.print("power governor off: NVML gives no GPU power reading\n", .{});
++            return;
++        };
++        errdefer nvml.close();
++        const mapped = try eng.cuda.allocMapped(4);
++        errdefer eng.cuda.freeMapped(mapped.host);
++        const share: *volatile u32 = @ptrCast(@alignCast(mapped.host));
++        share.* = 0;
++        self.d_last_end = try eng.trackAlloc(8);
++        try eng.cuda.zero(self.d_last_end, 8);
++        const loop = try eng.a.create(Loop);
++        errdefer eng.a.destroy(loop);
++        loop.* = .{ .io = io, .nvml = nvml, .budget_w = @floatFromInt(budget_w), .share = share };
++        self.thread = try std.Thread.spawn(.{}, Loop.run, .{loop});
++        self.loop = loop;
++        self.share_host = mapped.host;
++        self.d_share = mapped.dev;
++        std.debug.print("power governor: prefill keeps the GPU under {d} W\n", .{budget_w});
++    }
++
++    /// Between two prefill layers: the GPU sleeps the governor's share of the time since the previous pace point.
++    pub fn pace(self: *const PowerGovernor, eng: anytype) !void {
++        if (self.loop == null) return;
++        var ps = self.d_share;
++        var pl = self.d_last_end;
++        var args = [_]?*anyopaque{ &ps, &pl };
++        try eng.cuda.launchOn(eng.stream, eng.k.power_pace, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, &args);
++    }
++
++    pub fn deinit(self: *PowerGovernor, eng: anytype) void {
++        const loop = self.loop orelse return;
++        loop.stop.store(true, .release);
++        if (self.thread) |t| t.join();
++        loop.nvml.close();
++        eng.a.destroy(loop);
++        if (self.share_host) |h| eng.cuda.freeMapped(h);
++        self.* = .{};
++    }
++};
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index ef13a8117e..1cfd11d9a5 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -118,6 +118,7 @@ pub const Kernels = struct {
+     idx_scores_tc: CUfunction,
+     idx_topk: CUfunction,
+     cyber_project: CUfunction,
++    power_pace: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+     map_ids: CUfunction,
+@@ -183,6 +184,7 @@ pub const Kernels = struct {
+             .idx_scores_tc = try c.getFn(mod, "tf_ml5_idx_scores_tc"),
+             .idx_topk = try c.getFn(mod, "tf_ml5_idx_topk"),
+             .cyber_project = try c.getFn(mod, "tf_ml5_cyber_project"),
++            .power_pace = try c.getFn(mod, "tf_ml5_power_pace"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+             .map_ids = try c.getFn(mod, "tf_ml5_map_ids"),
+-- 
+2.56.1
+
