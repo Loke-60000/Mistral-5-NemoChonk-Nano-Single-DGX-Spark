@@ -6,10 +6,14 @@ python3 -I ncbench.py [--label NAME] [--out runs.jsonl] [--streams 1,2,4,8] [--t
 
 import argparse
 import concurrent.futures as cf
+import glob
 import json
 import random
 import re
+import shutil
 import statistics
+import subprocess
+import threading
 import time
 import urllib.request
 
@@ -22,6 +26,54 @@ PROMPTS = {
     "code2": "Write a TypeScript Express REST API for a todo app with validation, error handling and an in-memory "
     "store.",
 }
+
+
+class GpuPeaks:
+    """Peak GPU power, GPU temperature and hottest ACPI zone while the block runs, sampled once a second.
+
+    The peaks are None when nvidia-smi is not on this machine (a bench against a remote server)."""
+
+    def __init__(self, period=1.0):
+        self.period = period
+        self.watts = self.gpu_c = self.zone_c = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        if shutil.which("nvidia-smi"):
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+
+    def result(self):
+        return {"peak_gpu_watts": self.watts, "peak_gpu_c": self.gpu_c, "peak_zone_c": self.zone_c}
+
+    def _run(self):
+        while not self._stop.is_set():
+            self._sample()
+            self._stop.wait(self.period)
+
+    def _sample(self):
+        q = subprocess.run(
+            ["nvidia-smi", "--query-gpu=power.draw,temperature.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.split(",")
+        try:
+            watts, gpu_c = float(q[0]), round(float(q[1]))  # newer drivers print the temperature with decimals
+        except (ValueError, IndexError):
+            watts = gpu_c = None  # "[N/A]" or a failed query: this sample only has the zones
+        if watts is not None:
+            self.watts = max(self.watts or 0.0, watts)
+            self.gpu_c = max(self.gpu_c or 0, gpu_c)
+        zones = [int(open(z).read()) // 1000 for z in glob.glob("/sys/class/thermal/thermal_zone*/temp")]
+        if zones:
+            self.zone_c = max(self.zone_c or 0, max(zones))
 
 
 def post(url, path, body, timeout=1800):
@@ -133,17 +185,19 @@ def main():
     stream_chat(a.url, "Say hi.", 16, 0.0, 1, "low")  # warm
     with open(a.out, "a") as f:
 
-        def emit(kind, r):
-            r.update(label=a.label, kind=kind)
+        def emit(kind, run, *args):
+            with GpuPeaks() as peaks:
+                r = run(*args)
+            r.update(peaks.result(), label=a.label, kind=kind)
             f.write(json.dumps(r) + "\n")
             f.flush()
             print(json.dumps(r), flush=True)
 
         for t in [float(x) for x in a.temps.split(",") if x]:
             for s in [int(x) for x in a.streams.split(",") if x]:
-                emit("decode", decode(a.url, s, a.tokens, t, a.effort))
+                emit("decode", decode, a.url, s, a.tokens, t, a.effort)
         for i, n in enumerate(int(x) for x in a.prefill.split(",") if x):
-            emit("prefill", prefill(a.url, n, int(time.time()) + i))
+            emit("prefill", prefill, a.url, n, int(time.time()) + i)
 
 
 if __name__ == "__main__":

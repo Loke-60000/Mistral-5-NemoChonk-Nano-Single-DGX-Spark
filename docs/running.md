@@ -5,6 +5,10 @@
 - One DGX Spark (GB10, 128 GB unified memory) with Docker and the NVIDIA container runtime.
 - The checkpoint [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
   (59 GB on disk).
+- The GPU clock capped at 2200 MHz: `sudo nvidia-smi -lgc 300,2200`. Under long prefills GB10 can power off near
+  90 W of GPU draw, a known platform issue, and this cap is NVIDIA's workaround. It costs 2-4% of prefill speed.
+  `bin/nemochonk start` refuses to start without it. The cap does not survive a reboot; a systemd oneshot unit
+  that runs the same command at boot keeps it.
 - About 79 GB of free GPU memory. The server holds the weights, a 524288-token KV cache for 8 slots and the CUDA
   graphs.
 

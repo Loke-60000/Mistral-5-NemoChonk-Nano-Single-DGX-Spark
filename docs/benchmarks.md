@@ -56,5 +56,6 @@ bin/nemochonk bench --streams 1,2,3,4,8 --temps 1,0 --prefill 3000,12600,50000
 python3 -I bench/gsm8k.py
 ```
 
-The bench writes JSON lines to `bench-runs.jsonl`. The prefill sizes are requested sizes; the reply reports the
+The bench writes JSON lines to `bench-runs.jsonl`. Each line also carries the peak GPU power, GPU temperature and
+hottest ACPI zone of its run, sampled once a second. The prefill sizes are requested sizes; the reply reports the
 real prompt length. Greedy replies are the same from run to run, also after long prompts.

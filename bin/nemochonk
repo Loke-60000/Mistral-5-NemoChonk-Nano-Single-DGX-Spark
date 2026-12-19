@@ -27,8 +27,20 @@ image() {
     -t "$IMAGE" "$ctx"
 }
 
+# An idle GB10 sits at its highest allowed clock, so the current SM clock shows whether the cap is set.
+check_clock_cap() {
+  local mhz
+  mhz=$(nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits | head -1)
+  [[ $mhz =~ ^[0-9]+$ ]] || die "could not read the GPU clock from nvidia-smi"
+  if (( mhz > GPU_CLOCK_CAP_MHZ + 50 )); then
+    die "GPU clock is ${mhz} MHz, not capped at ${GPU_CLOCK_CAP_MHZ} MHz. GB10 can power off near 90 W under long" \
+      "prefills; set the cap first: sudo nvidia-smi -lgc 300,${GPU_CLOCK_CAP_MHZ}"
+  fi
+}
+
 start() {
   [[ -d $MODEL_DIR ]] || die "MODEL_DIR $MODEL_DIR not found"
+  check_clock_cap
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not built; run: nemochonk image"
   if docker container inspect "$NAME" >/dev/null 2>&1; then die "container $NAME exists; run: nemochonk stop"; fi
   if grep -q LISTEN < <(ss -ltn "sport = :$PORT"); then die "port $PORT is in use"; fi
