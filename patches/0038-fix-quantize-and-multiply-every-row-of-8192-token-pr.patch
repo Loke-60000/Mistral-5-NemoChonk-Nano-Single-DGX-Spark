@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:15:00 +0100
+Subject: [PATCH 38/70] fix: quantize and multiply every row of 8192-token
+ prefill chunks
+
+The cuBLAS FP8 path padded rows to at most 4096, so since prefill moved to
+8192-token chunks the dense projections skipped rows 4096-8191 of each
+full chunk and scaled stale data instead. Prompts over 4096 tokens lost
+the end of the prompt: a needle question at 7000 words got unrelated text
+back. Rows now round up to the next power of two, checked at compile time
+against the chunk size. Prompts up to 4096 tokens are unchanged.
+---
+ zig/src/families/mistral5/cuda_types.zig | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 136e916acf..5ae0a9f590 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -575,15 +575,14 @@ const W1_ROWS = 4;
+ /// Block size of tf_ml5_router_topk: one thread per expert.
+ pub const ROUTER_THREADS = 512;
+ 
++/// Rows the cuBLAS FP8 path quantizes and multiplies (plans are cached per value): B rounded up to a power of two,
++/// at least 32. It must cover every row of a prefill chunk.
+ fn bucketM(B: i32) i32 {
+-    if (B <= 32) return 32;
+-    if (B <= 64) return 64;
+-    if (B <= 128) return 128;
+-    if (B <= 256) return 256;
+-    if (B <= 512) return 512;
+-    if (B <= 1024) return 1024;
+-    if (B <= 2048) return 2048;
+-    return 4096;
++    return @intCast(@max(32, std.math.ceilPowerOfTwoAssert(u32, @intCast(B))));
++}
++
++comptime {
++    if (bucketM(MAX_PREFILL_CHUNK) < MAX_PREFILL_CHUNK) @compileError("bucketM drops prefill rows");
+ }
+ 
+ /// The dequant scales a cuBLAS FP8 GEMM output still needs: y[m, n] = bf16(y[m, n] * ws[n] * xs[m]).

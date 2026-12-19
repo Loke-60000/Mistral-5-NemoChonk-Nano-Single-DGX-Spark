@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# NemoChonk Nano on one DGX Spark.
+#   nemochonk image          build the image: TensorFold at TF_REF plus patches/
+#   nemochonk start          start the server and wait until it answers
+#   nemochonk stop           stop and remove the container
+#   nemochonk status         container state and request counters
+#   nemochonk logs [args]    docker logs
+#   nemochonk bench [args]   speed bench against the running server (bench/ncbench.py --help)
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+set -a
+# shellcheck source=config/recipe.env
+source "$here/config/recipe.env"
+# shellcheck source=/dev/null
+[[ -f $HOME/.config/nemochonk.env ]] && source "$HOME/.config/nemochonk.env"
+set +a
+
+die() { echo "nemochonk: $*" >&2; exit 1; }
+
+image() {
+  local ctx
+  ctx=$(mktemp -d)
+  trap 'rm -rf "$ctx"' RETURN
+  cp -R "$here/Dockerfile" "$here/patches" "$here/assets" "$ctx/"
+  docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "TF_REPO=$TF_REPO" --build-arg "TF_REF=$TF_REF" \
+    -t "$IMAGE" "$ctx"
+}
+
+start() {
+  [[ -d $MODEL_DIR ]] || die "MODEL_DIR $MODEL_DIR not found"
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not built; run: nemochonk image"
+  if docker container inspect "$NAME" >/dev/null 2>&1; then die "container $NAME exists; run: nemochonk stop"; fi
+  if grep -q LISTEN < <(ss -ltn "sport = :$PORT"); then die "port $PORT is in use"; fi
+  docker run -d --name "$NAME" --gpus all --init --stop-signal SIGINT --stop-timeout 30 \
+    --restart unless-stopped --network host --ulimit memlock=-1 \
+    -e M5_MTP_DEPTH -e M5_MTP_SEQS \
+    -v "$MODEL_DIR:$MODEL_DIR:ro" \
+    "$IMAGE" "$MODEL_DIR" /opt/nemochonk/mistral5_ops.cubin "$PORT" "$MAX_SEQ" "$SLOTS" >/dev/null
+  for _ in $(seq 60); do
+    if grep -q "ready in" < <(docker logs "$NAME" 2>&1); then
+      docker logs "$NAME" 2>&1 | grep -E "Draft head|ready in"
+      return 0
+    fi
+    [[ $(docker inspect -f '{{.State.Running}}' "$NAME") == true ]] || { docker logs --tail 30 "$NAME"; die "server exited"; }
+    sleep 5
+  done
+  die "server not ready after 300 s; see: nemochonk logs"
+}
+
+stop() {
+  docker container inspect "$NAME" >/dev/null 2>&1 || return 0
+  docker stop "$NAME" >/dev/null
+  docker rm "$NAME" >/dev/null
+}
+
+status() {
+  docker ps -a --filter "name=^$NAME\$" --format '{{.Names}}  {{.Status}}  {{.Image}}'
+  curl -sf "http://127.0.0.1:$PORT/metrics" | grep -E '^tensorfold:(requests_running|requests_waiting|requests_started_total|generation_tokens_total|mtp_drafted_total|mtp_accepted_total) ' \
+    || echo "no answer on port $PORT"
+}
+
+cmd=${1:-}
+[[ $# -gt 0 ]] && shift
+case $cmd in
+  image) image ;;
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  logs) docker logs "$@" "$NAME" ;;
+  bench) python3 -I "$here/bench/ncbench.py" --url "http://127.0.0.1:$PORT" "$@" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:15:00 +0100
+Subject: [PATCH 26/70] fix: remeasure the draft depth cost table after the
+ grouped MoE
+
+---
+ zig/src/families/mistral5/draft_depth.zig | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/draft_depth.zig b/zig/src/families/mistral5/draft_depth.zig
+index afb2a8b74d..d970573f74 100644
+--- a/zig/src/families/mistral5/draft_depth.zig
++++ b/zig/src/families/mistral5/draft_depth.zig
+@@ -6,9 +6,9 @@ const mtp = @import("cuda_mtp.zig");
+ const MAX_DEPTH = mtp.MTP_DEPTH;
+ 
+ /// Extra round time per extra draft, relative to a depth-1 round, by streams in the round. Measured on a GB10
+-/// (2026-12-18, greedy decode, ~600-token context): each extra verified token pulls about ten more distinct experts
+-/// per MoE layer, which costs more as more streams share the round.
+-const DEPTH_COST = [mtp.MAX_VERIFY_SEQS]f32{ 0.176, 0.238, 0.28, 0.324 };
++/// with expert-grouped MoE (2026-12-19, greedy decode, ~600-token context; 3 streams interpolated): each extra
++/// verified token pulls about ten more distinct experts per MoE layer, which costs more as more streams share the round.
++const DEPTH_COST = [mtp.MAX_VERIFY_SEQS]f32{ 0.150, 0.221, 0.295, 0.368 };
+ 
+ /// A deeper round must promise this much more throughput. It keeps noisy prose streams from paying for exploratory
+ /// rounds (simulated: prose -0.1% instead of -0.7%) while counting and copying keep their +34% and +10%.

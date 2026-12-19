@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:42:54 +0100
+Subject: [PATCH 01/70] fix: send reasoning_effort as v15 model settings on the
+ first turn
+
+---
+ zig/src/families/mistral5/chat.zig            | 27 ++++++++++++++++--
+ zig/src/families/mistral5/server.zig          |  1 +
+ zig/src/families/mistral5/tool_calls_test.zig | 28 ++++++++++++++++++-
+ 3 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/chat.zig b/zig/src/families/mistral5/chat.zig
+index 3075242478..24a5a637ee 100644
+--- a/zig/src/families/mistral5/chat.zig
++++ b/zig/src/families/mistral5/chat.zig
+@@ -20,6 +20,8 @@ pub const Special = struct {
+     pub const args: u32 = 32;
+     pub const think: u32 = 34;
+     pub const think_end: u32 = 35;
++    pub const settings: u32 = 36;
++    pub const settings_end: u32 = 37;
+ };
+ 
+ const Function = struct {
+@@ -35,8 +37,24 @@ pub const Tool = struct {
+ pub const Options = struct {
+     tools: []const Tool = &.{},
+     parallel: bool = true,
++    /// tekken.json's model_settings_builder: low, high or max, "high" when the request leaves it out.
++    effort: []const u8 = "high",
+ 
+     pub fn parse(arena: Allocator, request: std.json.ObjectMap) !Options {
++        var opts = try parseTools(arena, request);
++        opts.effort = try parseEffort(request);
++        return opts;
++    }
++
++    fn parseEffort(request: std.json.ObjectMap) ![]const u8 {
++        const v = request.get("reasoning_effort") orelse return "high";
++        if (v == .null) return "high";
++        if (v != .string) return error.InvalidReasoningEffort;
++        for ([_][]const u8{ "low", "high", "max" }) |e| if (eq(v.string, e)) return e;
++        return error.InvalidReasoningEffort;
++    }
++
++    fn parseTools(arena: Allocator, request: std.json.ObjectMap) !Options {
+         if (request.get("tool_choice")) |choice| {
+             if (choice == .string and eq(choice.string, "none")) return .{};
+             if (choice != .null and (choice != .string or !eq(choice.string, "auto")))
+@@ -186,8 +204,13 @@ pub fn formatMessages(a: Allocator, tk: *const Tekken, messages: []const Value,
+         } else if (eq(role, "tool")) {
+             return error.UnmatchedToolResult;
+         } else {
+-            if (first_user and opts.tools.len > 0)
+-                try block(a, tk, &ids, Special.tools, Special.tools_end, try promptJson(arena, opts.tools));
++            if (first_user) {
++                if (opts.tools.len > 0)
++                    try block(a, tk, &ids, Special.tools, Special.tools_end, try promptJson(arena, opts.tools));
++                // mistral-common V15 _encode_settings: sorted keys, json.dumps separators.
++                const settings = try std.fmt.allocPrint(arena, "{{\"reasoning_effort\": \"{s}\"}}", .{opts.effort});
++                try block(a, tk, &ids, Special.settings, Special.settings_end, settings);
++            }
+             first_user = false;
+             try block(a, tk, &ids, Special.inst, Special.inst_end, body);
+         }
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 62e89572b1..d83b14b3d6 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -387,6 +387,7 @@ fn handleCompletions(
+         tools.options = chat_mod.Options.parse(arena, o) catch |err| switch (err) {
+             error.OutOfMemory => return err,
+             error.UnsupportedToolChoice => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"supported tool_choice values are auto and none\"}"),
++            error.InvalidReasoningEffort => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"reasoning_effort must be low, high or max\"}"),
+             else => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid function tools\"}"),
+         };
+         in_ids = chat_mod.formatMessages(a, tk, msgs.array.items, tools.options) catch |err| switch (err) {
+diff --git a/zig/src/families/mistral5/tool_calls_test.zig b/zig/src/families/mistral5/tool_calls_test.zig
+index fc29b9f36c..b8048de084 100644
+--- a/zig/src/families/mistral5/tool_calls_test.zig
++++ b/zig/src/families/mistral5/tool_calls_test.zig
+@@ -54,13 +54,39 @@ test "v15 tool placement, parallel result order, JSON spacing and literal marker
+             try rendered.append(a, @intCast(id - 1000));
+     }
+     try testing.expectEqualStrings(
+-        \\<1><17>sys<18><5>[{"type": "function", "function": {"name": "execute", "description": "Run", "parameters": {"type": "object"}}}]<6><3>go<4><9>execute<32>{"command": "a:b,c"}<9>execute<32>{}<2><7>A<8><7>B<8><3>[TOOL_CALLS]<4>
++        \\<1><17>sys<18><5>[{"type": "function", "function": {"name": "execute", "description": "Run", "parameters": {"type": "object"}}}]<6><36>{"reasoning_effort": "high"}<37><3>go<4><9>execute<32>{"command": "a:b,c"}<9>execute<32>{}<2><7>A<8><7>B<8><3>[TOOL_CALLS]<4>
+     , rendered.items);
+     try testing.expectError(error.MissingToolResult, chat.formatMessages(testing.allocator, &tk, msgs[0..4], opts));
+     msgs[3].object.getPtr("tool_call_id").?.* = .{ .string = "one" };
+     try testing.expectError(error.InvalidToolId, chat.formatMessages(testing.allocator, &tk, msgs, opts));
+ }
+ 
++test "reasoning_effort goes into the first turn's model settings and refuses unknown values" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const req =
++        \\{"reasoning_effort":"max","messages":[{"role":"user","content":"go"},{"role":"assistant","content":"ok"},{"role":"user","content":"again"}]}
++    ;
++    const o = (try std.json.parseFromSliceLeaky(Value, a, req, .{})).object;
++    var tk = try tokenizer();
++    defer tk.deinit();
++    const ids = try chat.formatMessages(testing.allocator, &tk, o.get("messages").?.array.items, try chat.Options.parse(a, o));
++    defer testing.allocator.free(ids);
++    var rendered: std.ArrayList(u8) = .empty;
++    for (ids) |id| {
++        if (id < 1000)
++            try rendered.appendSlice(a, try std.fmt.allocPrint(a, "<{d}>", .{id}))
++        else
++            try rendered.append(a, @intCast(id - 1000));
++    }
++    try testing.expectEqualStrings(
++        \\<1><36>{"reasoning_effort": "max"}<37><3>go<4>ok<2><3>again<4>
++    , rendered.items);
++    const bad = (try std.json.parseFromSliceLeaky(Value, a, "{\"reasoning_effort\":\"medium\"}", .{})).object;
++    try testing.expectError(error.InvalidReasoningEffort, chat.Options.parse(a, bad));
++}
++
+ fn parser(a: Allocator) !protocol.Parser {
+     const o = (try std.json.parseFromSliceLeaky(Value, a, fixture, .{})).object;
+     return .{ .arena = a, .options = try chat.Options.parse(a, o), .request = 3453 };

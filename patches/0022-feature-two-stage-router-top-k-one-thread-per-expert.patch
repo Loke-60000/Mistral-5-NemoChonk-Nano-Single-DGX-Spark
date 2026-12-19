@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:35:00 +0100
+Subject: [PATCH 22/70] feature: two-stage router top-k, one thread per expert
+
+---
+ zig/kernels/cuda/mistral5_moe.cuh         | 95 +++++++++++------------
+ zig/src/families/mistral5/cuda_engine.zig |  1 +
+ zig/src/families/mistral5/cuda_types.zig  |  4 +-
+ 3 files changed, 51 insertions(+), 49 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe.cuh b/zig/kernels/cuda/mistral5_moe.cuh
+index 6c78a05c41..2a53985ee7 100644
+--- a/zig/kernels/cuda/mistral5_moe.cuh
++++ b/zig/kernels/cuda/mistral5_moe.cuh
+@@ -149,8 +149,15 @@ __global__ void tf_ml5_bf16_gemv_f32out(
+   if (lane == 0) y[row] = acc;
+ }
+ 
+-// Parallel warp-per-row normalized sigmoid top-k router (E=512, topk=10, block=32).
+-__global__ void tf_ml5_router_topk(
++// Sigmoid router top-k, one thread per expert (E <= ROUTER_THREADS, topk <= 32). Order: higher biased score first,
++// ties to the lower id. Only a warp's own top-k can reach the global top-k, so each warp ranks its 32 experts, then
++// the candidates rank against each other: a candidate behind fewer than topk of them is behind fewer than topk overall.
++#define ROUTER_THREADS 512
++__device__ __forceinline__ bool router_ahead(float ob, int oe, float b, int e) {
++  return ob > b || (ob == b && oe < e);
++}
++
++__global__ void __launch_bounds__(ROUTER_THREADS) tf_ml5_router_topk(
+     const float* __restrict__ logits,
+     const float* __restrict__ bias,
+     int32_t* __restrict__ top_ids,
+@@ -159,58 +166,50 @@ __global__ void tf_ml5_router_topk(
+   ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+-  const int lane = threadIdx.x;
+-  const float* lr = logits + (int64_t)row * E;
+-
+-  float s_loc[16];
+-  float b_loc[16];
+-  int cnt = 0;
+-  for (int e = lane; e < E; e += 32) {
+-    float s = sigmoid_f32(__ldg(lr + e));
+-    s_loc[cnt] = s;
+-    b_loc[cnt] = s + (bias ? __ldg(bias + e) : 0.0f);
+-    cnt++;
++  constexpr int WARPS = ROUTER_THREADS / 32;
++  __shared__ float cand_b[WARPS * 32];
++  __shared__ float cand_s[WARPS * 32];
++  __shared__ int32_t cand_e[WARPS * 32];
++  __shared__ float top_s[32];
++  __shared__ int32_t top_e[32];
++  const int e = threadIdx.x;
++  const int warp = e >> 5;
++  float s = 0.0f, b = -INFINITY;
++  if (e < E) {
++    s = sigmoid_f32(__ldg(logits + (int64_t)row * E + e));
++    b = s + (bias ? __ldg(bias + e) : 0.0f);
+   }
+-
+-  float denom = 0.0f;
+-  float raw_out[16];
+-  int32_t id_out[16];
+-  for (int k = 0; k < topk; ++k) {
+-    float best_b = -1e30f;
+-    float best_s = 0.0f;
+-    int best_idx = -1;
+-    int best_c = -1;
+-    for (int c = 0; c < cnt; ++c) {
+-      if (b_loc[c] > best_b) {
+-        best_b = b_loc[c];
+-        best_s = s_loc[c];
+-        best_idx = lane + c * 32;
+-        best_c = c;
+-      }
+-    }
+-    // Warp-wide argmax on best_b
+-    float gb = best_b;
+-    float gs = best_s;
+-    int gi = best_idx;
++  int warp_rank = 0;
+ #pragma unroll
+-    for (int off = 16; off > 0; off >>= 1) {
+-      float ob = __shfl_xor_sync(0xffffffffu, gb, off);
+-      float os = __shfl_xor_sync(0xffffffffu, gs, off);
+-      int oi = __shfl_xor_sync(0xffffffffu, gi, off);
+-      if (ob > gb || (ob == gb && oi < gi)) { gb = ob; gs = os; gi = oi; }
+-    }
+-    if (lane == 0) {
+-      id_out[k] = gi;
+-      raw_out[k] = gs;
+-      denom += gs;
++  for (int l = 0; l < 32; ++l) {
++    const float ob = __shfl_sync(0xffffffffu, b, l);
++    warp_rank += router_ahead(ob, (warp << 5) + l, b, e);
++  }
++  if (warp_rank < topk) {
++    cand_b[warp * topk + warp_rank] = b;
++    cand_s[warp * topk + warp_rank] = s;
++    cand_e[warp * topk + warp_rank] = e;
++  }
++  __syncthreads();
++  const int n_cand = WARPS * topk;
++  if (e < n_cand) {
++    const float cb = cand_b[e];
++    const int ce = cand_e[e];
++    int rank = 0;
++    for (int c = 0; c < n_cand; ++c) rank += router_ahead(cand_b[c], cand_e[c], cb, ce);
++    if (rank < topk) {
++      top_e[rank] = ce;
++      top_s[rank] = cand_s[e];
+     }
+-    if (best_idx == gi && best_c >= 0) b_loc[best_c] = -1e30f;
+   }
+-  if (lane == 0) {
++  __syncthreads();
++  if (e == 0) {
++    float denom = 0.0f;
++    for (int k = 0; k < topk; ++k) denom += top_s[k];
+     const float inv = denom > 0.0f ? (routed_scale / denom) : 0.0f;
+     for (int k = 0; k < topk; ++k) {
+-      top_ids[(int64_t)row * topk + k] = id_out[k];
+-      top_weights[(int64_t)row * topk + k] = raw_out[k] * inv;
++      top_ids[(int64_t)row * topk + k] = top_e[k];
++      top_weights[(int64_t)row * topk + k] = top_s[k] * inv;
+     }
+   }
+ }
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index e210d79553..a96aed9b6a 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -175,6 +175,7 @@ pub const Engine = struct {
+         const E: usize = cfg.moe.num_experts;
+         const hidden_e: usize = cfg.moe.expert_hidden_dim;
+         const latent: usize = cfg.moe.expert_latent_dim;
++        if (E > types.ROUTER_THREADS or cfg.moe.num_experts_per_tok > 32) return error.UnsupportedRouterShape;
+         for (self.layers) |*l| {
+             if (l.spec.ffn == .moe) {
+                 l.moe.w1_codes = try self.trackAlloc(E * hidden_e * (latent / 2));
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 4f8eab2716..3be0cac67b 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -553,6 +553,8 @@ pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positio
+ /// From this many rows the dense GEMMs run on cuBLAS with FP8 activations instead of the per-row GEMV kernels, so
+ /// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
+ pub const CUBLAS_MIN_ROWS = 16;
++/// Block size of tf_ml5_router_topk: one thread per expert.
++pub const ROUTER_THREADS = 512;
+ 
+ fn bucketM(B: i32) i32 {
+     if (B <= 32) return 32;
+@@ -747,7 +749,7 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+         var pk = topk;
+         var psc: f32 = self.cfg.moe.routed_scale;
+         var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &rows, &pe, &pk, &psc };
+-        try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++        try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ ROUTER_THREADS, 1, 1 }, 0, &args);
+     }
+     try gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
+     if (B >= 32) {

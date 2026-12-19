@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:45:00 +0100
+Subject: [PATCH 35/70] feature: decode MXFP4 through register prmt tables and
+ give MoE W1 a third stage
+
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh      | 14 +++++++++-----
+ zig/kernels/cuda/mistral5_ops.cu          | 16 ++++++++++------
+ zig/src/families/mistral5/cuda_engine.zig |  1 +
+ zig/src/families/mistral5/cuda_types.zig  |  3 +++
+ 4 files changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 79b9bf8d9d..f50ef0e821 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -17,16 +17,18 @@ __device__ __forceinline__ void ml5_mma_m16n8k16_bf16(
+       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+ }
+ 
+-// MXFP4 MoE prefill GEMM over expert tiles: BM=128 tokens x BN=128 rows x BK=32, 8 warps (2x4), cp.async double
+-// buffer, ldmatrix A fragments, B dequantized once per warp and reused over 4 m16 tiles. The two warp rows take
++// MXFP4 MoE prefill GEMM over expert tiles: BM=128 tokens x BN=128 rows x BK=32, 8 warps (2x4), cp.async ring
++// (3 stages for W1's short K, 2 for W2, so both keep 2 blocks per SM), ldmatrix A fragments, B dequantized once per warp and reused over 4 m16 tiles. The two warp rows take
+ // alternate m16 tiles, so a partly filled tile splits its rows evenly.
+ namespace ml5_moe_tc {
+ 
+-constexpr int BM = 128, BN = 128, BK = 32, STAGES = 2, THREADS = 256;
+-constexpr int K_MAX = 4096;      // largest reduction dim (expert hidden); bounds the per-tile scale buffer
++constexpr int BM = 128, BN = 128, BK = 32, THREADS = 256;
++constexpr int K_MAX_W1 = 768;    // W1 reduction dim (expert latent); bounds its per-tile scale buffer
++constexpr int K_MAX_W2 = 4096;   // W2 reduction dim (expert hidden)
+ constexpr int XS = BK + 8;       // sX row stride in bf16: ldmatrix rows land on distinct banks
+ constexpr int WS = BK / 2;       // packed FP4 bytes per row and stage
+ 
++template <int STAGES, int K_MAX>
+ struct Smem {
+   __nv_bfloat16 x[STAGES][BM][XS];
+   uint8_t w[STAGES][BN][WS];
+@@ -68,7 +70,9 @@ __device__ __forceinline__ void gemm(
+   constexpr int ROW_STEP = THREADS / CH;     // rows between one thread's A chunks
+   constexpr int W_CHUNKS = BN * WS / 16;     // W chunks per stage
+   constexpr int W_PER_ROW = WS / 16;
+-  __shared__ __align__(16) Smem sm;
++  constexpr int STAGES = W2 ? 2 : 3;
++  constexpr int K_MAX = W2 ? K_MAX_W2 : K_MAX_W1;
++  __shared__ __align__(16) Smem<STAGES, K_MAX> sm;
+ 
+   const int tile_id = blockIdx.y;
+   if (tile_id >= d_num_tiles[0]) return;
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 838d2d6de5..1e7da9e809 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -57,13 +57,17 @@ __device__ __forceinline__ float fp4_e2m1(uint32_t nib) {
+   return lut[nib & 0xFu];
+ }
+ 
+-// Fast BF16x2 unpack of packed MXFP4 byte (2 E2M1 nibbles) multiplied by E8M0 scale via 1 HMUL2 instruction.
++// Packed MXFP4 byte (2 E2M1 nibbles) to BF16x2 times an E8M0 scale. The magnitude codes index two 8-byte
++// register tables (low and high bytes of the BF16 values) through prmt, then the sign bits are ORed in. The bits
++// match a 16-entry table lookup, without a memory access per nibble.
+ __device__ __forceinline__ uint32_t ml5_fp4x2_scaled_bf16(uint8_t packed, __nv_bfloat162 sc2) {
+-  static constexpr uint16_t bf16_lut[16] = {
+-      0x0000, 0x3f00, 0x3f80, 0x3fc0, 0x4000, 0x4040, 0x4080, 0x40c0,
+-      0x8000, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0,
+-  };
+-  const uint32_t raw = (uint32_t)bf16_lut[packed & 0xFu] | ((uint32_t)bf16_lut[packed >> 4] << 16);
++  const uint32_t p = packed;
++  const uint32_t sel = p & 0x77u;
++  uint32_t lo, hi, raw;
++  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xc0800000u), "r"(0xc0804000u), "r"(sel));
++  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x3f3f3f00u), "r"(0x40404040u), "r"(sel));
++  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(raw) : "r"(lo), "r"(hi), "r"(0x5140u));
++  raw |= (p * 0x01001000u) & 0x80008000u;
+   const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+   const __nv_bfloat162 prod = __hmul2(v, sc2);
+   return *reinterpret_cast<const uint32_t*>(&prod);
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 382271ea91..ab3aac808c 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -178,6 +178,7 @@ pub const Engine = struct {
+         const hidden_e: usize = cfg.moe.expert_hidden_dim;
+         const latent: usize = cfg.moe.expert_latent_dim;
+         if (E > types.ROUTER_THREADS or cfg.moe.num_experts_per_tok > 32) return error.UnsupportedRouterShape;
++        if (latent > types.MOE_TC_K_MAX_W1 or hidden_e > types.MOE_TC_K_MAX_W2) return error.UnsupportedMoeShape;
+         for (self.layers) |*l| {
+             if (l.spec.ffn == .moe) {
+                 l.moe.w1_codes = try self.trackAlloc(E * hidden_e * (latent / 2));
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 94d60b6057..66f7558241 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -10,6 +10,9 @@ const CUfunction = cuda_api.CUfunction;
+ pub const MAX_PREFILL_CHUNK: usize = 8192;
+ /// Output rows per block of the MoE prefill kernels (ml5_moe_tc::BN); expert hidden and latent dims are multiples.
+ const MOE_TC_BN: i32 = 128;
++/// Largest W1 (expert latent) and W2 (expert hidden) reduction dims the MoE TC kernels hold scales for.
++pub const MOE_TC_K_MAX_W1 = 768; // ml5_moe_tc::K_MAX_W1
++pub const MOE_TC_K_MAX_W2 = 4096; // ml5_moe_tc::K_MAX_W2
+ pub const MAX_DECODE_SLOTS: usize = 8;
+ 
+ pub const Fp8Linear = struct {

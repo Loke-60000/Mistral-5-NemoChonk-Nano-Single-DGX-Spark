@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:51:00 +0100
+Subject: [PATCH 07/70] feature: draft for up to two greedy streams per MTP
+ round
+
+M5_MTP_SEQS (1..4, default 2) replaces M5_MTP_BATCH. With depth 1 and
+the draft-vocab head, two greedy streams drafting together reach 64.5
+tok/s against 59.1 with plain decode. At four streams a shared
+round is slower than plain decode (84.9 against 89.0).
+---
+ zig/src/families/mistral5/cuda_engine.zig | 5 +++--
+ zig/src/families/mistral5/scheduler.zig   | 4 ++--
+ zig/src/families/mistral5/server.zig      | 5 ++++-
+ 3 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 65d493895a..cbcfed15fa 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -33,8 +33,9 @@ pub const Engine = struct {
+     num_slots: u32,
+     /// M5_MTP=0 turns MTP drafting off (plain decode at every batch size), for A/B runs.
+     mtp_enabled: bool = true,
+-    /// M5_MTP_BATCH=1 drafts for up to MAX_VERIFY_SEQS greedy streams at once (default: one stream only).
+-    mtp_batch: bool = false,
++    /// M5_MTP_SEQS: most greedy streams that draft in one round, 1 to MAX_VERIFY_SEQS. Default 2: at 2 streams a
++    /// shared round beats plain decode by about 16%, at 4 it loses.
++    mtp_seqs: usize = 2,
+     /// M5_MTP_DEPTH: drafts per MTP round, 1 to MTP_DEPTH. Read before the verify graphs are captured. Default 1:
+     /// the head accepts about half of its first drafts and much less after that, so deeper rounds cost more than they
+     /// save on a GB10.
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 6e131f8b6b..0b433bd194 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -315,8 +315,8 @@ pub const Scheduler = struct {
+             }
+             if (B == 0) continue;
+ 
+-            // 3. MTP-3 at B==1 (greedy and lossless sampled), greedy up to MAX_VERIFY_SEQS with M5_MTP_BATCH=1, else plain M=B.
+-            const mtp_b_max: usize = if (self.eng.mtp_batch) @min(engine_mod.MAX_VERIFY_SEQS, self.eng.num_slots) else 1;
++            // 3. MTP at B==1 (greedy and lossless sampled), greedy up to M5_MTP_SEQS streams, else plain M=B.
++            const mtp_b_max: usize = @min(self.eng.mtp_seqs, self.eng.num_slots);
+             var can_mtp_pos = B <= mtp_b_max and self.eng.mtp.w.loaded and self.eng.mtp_enabled;
+             var all_greedy = true;
+             for (0..B) |i| {
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index bbe4565195..e5536dcbcb 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -34,7 +34,10 @@ pub fn main(init: std.process.Init) !void {
+     var eng = try engine_mod.Engine.loadWithSlots(io, a, model_dir, cubin_path, max_seq, num_slots);
+     defer eng.deinit();
+     if (std.c.getenv("M5_MTP")) |v| eng.mtp_enabled = v[0] != '0';
+-    if (std.c.getenv("M5_MTP_BATCH")) |v| eng.mtp_batch = v[0] == '1';
++    if (std.c.getenv("M5_MTP_SEQS")) |v| {
++        eng.mtp_seqs = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpSeqs;
++        if (eng.mtp_seqs < 1 or eng.mtp_seqs > engine_mod.MAX_VERIFY_SEQS) return error.InvalidMtpSeqs;
++    }
+     const t1 = std.Io.Clock.awake.now(io);
+     const load_s = @as(f64, @floatFromInt(t1.nanoseconds - t0.nanoseconds)) / 1e9;
+     std.debug.print("Mistral 5 ready in {d:.2}s on port {d} (max_seq={d}, slots={d})\n", .{ load_s, port, max_seq, num_slots });

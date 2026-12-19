@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:25:00 +0100
+Subject: [PATCH 21/70] fix: keep the wide residual norm buffers in registers
+
+---
+ zig/kernels/cuda/mistral5_ops.cu | 51 ++++++++++++++++++--------------
+ 1 file changed, 29 insertions(+), 22 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 05e4e709fc..f4659d3312 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -107,9 +107,11 @@ __global__ void tf_ml5_wide_read_rms_norm(
+   const int d4 = dim >> 2;
+   const float4* base4 = reinterpret_cast<const float4*>(streams + (int64_t)row * num_res * dim);
+   float4 loc[4];
+-  int cnt = 0;
+   float sum_sq = 0.0f;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
++  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
+     float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+       const float f = factors[r];
+@@ -124,8 +126,7 @@ __global__ void tf_ml5_wide_read_rms_norm(
+     a.z = __bfloat162float(__float2bfloat16(a.z));
+     a.w = __bfloat162float(__float2bfloat16(a.w));
+     sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sum_sq))));
+-    if (cnt < 4) loc[cnt] = a;
+-    cnt++;
++    loc[it] = a;
+   }
+   red[threadIdx.x] = sum_sq;
+   __syncthreads();
+@@ -136,9 +137,10 @@ __global__ void tf_ml5_wide_read_rms_norm(
+   const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+   const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+   uint2* dst4 = reinterpret_cast<uint2*>(out + (int64_t)row * dim);
+-  int idx = 0;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
+-    const float4 a = loc[idx++];
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float4 a = loc[it];
+     const uint2 nw = __ldg(nw4 + c4);
+     const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nw);
+     const float2 w0 = __bfloat1622float2(nwp[0]);
+@@ -217,9 +219,11 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+   const int d4 = dim >> 2;
+   const float4* base4 = reinterpret_cast<const float4*>(streams + (int64_t)row * num_res * dim);
+   float4 loc0[4], loc1[4];
+-  int cnt = 0;
+   float sq0 = 0.0f, sq1 = 0.0f;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
++  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
+     float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+     float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+@@ -234,8 +238,8 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+     a1.z = __bfloat162float(__float2bfloat16(a1.z)); a1.w = __bfloat162float(__float2bfloat16(a1.w));
+     sq0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq0))));
+     sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
+-    if (cnt < 4) { loc0[cnt] = a0; loc1[cnt] = a1; }
+-    cnt++;
++    loc0[it] = a0;
++    loc1[it] = a1;
+   }
+   red0[threadIdx.x] = sq0;
+   red1[threadIdx.x] = sq1;
+@@ -253,10 +257,11 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+   const uint2* nw1_4 = reinterpret_cast<const uint2*>(norm_w1);
+   uint2* dst0_4 = reinterpret_cast<uint2*>(out0 + (int64_t)row * dim);
+   uint2* dst1_4 = reinterpret_cast<uint2*>(out1 + (int64_t)row * dim);
+-  int idx = 0;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
+-    const float4 a0 = loc0[idx];
+-    const float4 a1 = loc1[idx++];
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float4 a0 = loc0[it];
++    const float4 a1 = loc1[it];
+     const uint2 n0 = __ldg(nw0_4 + c4), n1 = __ldg(nw1_4 + c4);
+     const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&n0);
+     const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&n1);
+@@ -300,9 +305,11 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+   const uint2* up4 = reinterpret_cast<const uint2*>(update + (int64_t)row * dim);
+   float4 loc[4];
+-  int cnt = 0;
+   float sum_sq = 0.0f;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
++  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
+     const uint2 uv = __ldg(up4 + c4);
+     const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+     const float2 u0 = __bfloat1622float2(up[0]), u1 = __bfloat1622float2(up[1]);
+@@ -320,8 +327,7 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+     a.x = __bfloat162float(__float2bfloat16(a.x)); a.y = __bfloat162float(__float2bfloat16(a.y));
+     a.z = __bfloat162float(__float2bfloat16(a.z)); a.w = __bfloat162float(__float2bfloat16(a.w));
+     sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sum_sq))));
+-    if (cnt < 4) loc[cnt] = a;
+-    cnt++;
++    loc[it] = a;
+   }
+   red[threadIdx.x] = sum_sq;
+   __syncthreads();
+@@ -332,9 +338,10 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+   const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+   const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+   uint2* dst4 = reinterpret_cast<uint2*>(out + (int64_t)row * dim);
+-  int idx = 0;
+-  for (int c4 = threadIdx.x; c4 < d4; c4 += blockDim.x) {
+-    const float4 a = loc[idx++];
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float4 a = loc[it];
+     const uint2 nw = __ldg(nw4 + c4);
+     const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nw);
+     const float2 w0 = __bfloat1622float2(nwp[0]), w1 = __bfloat1622float2(nwp[1]);

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:34:00 +0100
+Subject: [PATCH 06/70] feature: prefill in 8192-token chunks
+
+Each chunk streams every expert's weights once, so bigger chunks spread
+that read over more tokens. Prefill on a GB10 goes from 3372 to 3753
+tok/s at 9.7K tokens and from 3423 to 3956 tok/s at 38K tokens, for
+about 2.5 GB more device memory.
+---
+ zig/src/families/mistral5/cuda_types.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index e349a1680c..5204c08ed2 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -6,7 +6,7 @@ const Cuda = cuda_api.Cuda;
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ const CUfunction = cuda_api.CUfunction;
+ 
+-pub const MAX_PREFILL_CHUNK: usize = 4096;
++pub const MAX_PREFILL_CHUNK: usize = 8192;
+ /// Output rows per block of the MoE prefill kernels (ml5_moe_tc::BN); expert hidden and latent dims are multiples.
+ const MOE_TC_BN: i32 = 128;
+ pub const MAX_DECODE_SLOTS: usize = 8;

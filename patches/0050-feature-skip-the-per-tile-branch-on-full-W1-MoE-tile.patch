@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:10:00 +0100
+Subject: [PATCH 50/70] feature: skip the per-tile branch on full W1 MoE tiles
+
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 277b531746..5750736c7d 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -175,15 +175,21 @@ __device__ __forceinline__ void gemm(
+           b[j][0] = ml5_fp4x2_scaled_bf16(sm.w[st][n][8 * s + tg], sc);
+           b[j][1] = ml5_fp4x2_scaled_bf16(sm.w[st][n][8 * s + 4 + tg], sc);
+         }
++        auto m_tile = [&](int i) {
++          uint32_t a0, a1, a2, a3;
++          ldmatrix_x4(a0, a1, a2, a3, &sm.x[st][(2 * i + wm) * 16 + (lane & 15)][16 * s + (lane >> 4) * 8]);
+ #pragma unroll
+-        for (int i = 0; i < 4; ++i) {
+-          if (i < m_tiles) {
+-            uint32_t a0, a1, a2, a3;
+-            ldmatrix_x4(a0, a1, a2, a3, &sm.x[st][(2 * i + wm) * 16 + (lane & 15)][16 * s + (lane >> 4) * 8]);
++          for (int j = 0; j < 4; ++j)
++            ml5_mma_m16n8k16_bf16(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3], a0, a1, a2, a3, b[j][0], b[j][1]);
++        };
++        // Full W1 tiles skip the per-tile test and the warp sync it costs (3-5% on W1; W2 gains nothing).
++        if (!W2 && m_tiles == 4) {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j)
+-              ml5_mma_m16n8k16_bf16(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3], a0, a1, a2, a3, b[j][0], b[j][1]);
+-          }
++          for (int i = 0; i < 4; ++i) m_tile(i);
++        } else {
++#pragma unroll
++          for (int i = 0; i < 4; ++i)
++            if (i < m_tiles) m_tile(i);
+         }
+       }
+     }

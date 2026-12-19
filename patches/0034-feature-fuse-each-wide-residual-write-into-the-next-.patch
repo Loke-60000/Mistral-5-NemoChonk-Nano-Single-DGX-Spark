@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:35:00 +0100
+Subject: [PATCH 34/70] feature: fuse each wide residual write into the next
+ read
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          | 101 ++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig |  20 ++---
+ zig/src/families/mistral5/cuda_types.zig  |  77 ++++++++++++++++-
+ 3 files changed, 182 insertions(+), 16 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 674919681a..838d2d6de5 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -278,6 +278,107 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+   }
+ }
+ 
++// tf_ml5_wide_write followed by tf_ml5_wide_read_dual_rms_norm in one pass: each written value feeds both reads
++// from registers, with the same arithmetic as the two kernels.
++__global__ void tf_ml5_wide_write_read_dual_rms_norm(
++    float* __restrict__ streams,
++    const __nv_bfloat16* __restrict__ update,
++    const __nv_bfloat16* __restrict__ write_logit,
++    const __nv_bfloat16* __restrict__ retention_logit,
++    const __nv_bfloat16* __restrict__ read_logit0,
++    const __nv_bfloat16* __restrict__ norm_w0,
++    __nv_bfloat16* __restrict__ out0,
++    const __nv_bfloat16* __restrict__ read_logit1,
++    const __nv_bfloat16* __restrict__ norm_w1,
++    __nv_bfloat16* __restrict__ out1,
++    int rows, int num_res, int dim, float max_forget, float eps) {
++  ML5_PDL_ENTRY();
++  const int row = blockIdx.x;
++  if (row >= rows) return;
++  __shared__ float red0[256];
++  __shared__ float red1[256];
++  __shared__ float sw[8], sr[8], f0[8], f1[8];
++  if (threadIdx.x < num_res) {
++    sw[threadIdx.x] = 2.0f * sigmoid_f32(__bfloat162float(write_logit[threadIdx.x]));
++    sr[threadIdx.x] = 1.0f - max_forget * sigmoid_f32(-__bfloat162float(retention_logit[threadIdx.x]));
++    f0[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit0[threadIdx.x]));
++    f1[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit1[threadIdx.x]));
++  }
++  __syncthreads();
++
++  const int d4 = dim >> 2;
++  float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
++  const uint2* up4 = reinterpret_cast<const uint2*>(update + (int64_t)row * dim);
++  float4 loc0[4], loc1[4];
++  float sq0 = 0.0f, sq1 = 0.0f;
++  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const uint2 uv = __ldg(up4 + c4);
++    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
++    const float2 u0 = __bfloat1622float2(up[0]), u1 = __bfloat1622float2(up[1]);
++    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
++    float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
++    for (int r = 0; r < num_res; ++r) {
++      float4 s = base4[(int64_t)r * d4 + c4];
++      const float w = sw[r], ret = sr[r];
++      s.x = fmaf(s.x, ret, u0.x * w);
++      s.y = fmaf(s.y, ret, u0.y * w);
++      s.z = fmaf(s.z, ret, u1.x * w);
++      s.w = fmaf(s.w, ret, u1.y * w);
++      base4[(int64_t)r * d4 + c4] = s;
++      const float k0 = f0[r], k1 = f1[r];
++      a0.x = fmaf(k0, s.x, a0.x); a0.y = fmaf(k0, s.y, a0.y); a0.z = fmaf(k0, s.z, a0.z); a0.w = fmaf(k0, s.w, a0.w);
++      a1.x = fmaf(k1, s.x, a1.x); a1.y = fmaf(k1, s.y, a1.y); a1.z = fmaf(k1, s.z, a1.z); a1.w = fmaf(k1, s.w, a1.w);
++    }
++    a0.x = __bfloat162float(__float2bfloat16(a0.x)); a0.y = __bfloat162float(__float2bfloat16(a0.y));
++    a0.z = __bfloat162float(__float2bfloat16(a0.z)); a0.w = __bfloat162float(__float2bfloat16(a0.w));
++    a1.x = __bfloat162float(__float2bfloat16(a1.x)); a1.y = __bfloat162float(__float2bfloat16(a1.y));
++    a1.z = __bfloat162float(__float2bfloat16(a1.z)); a1.w = __bfloat162float(__float2bfloat16(a1.w));
++    sq0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq0))));
++    sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
++    loc0[it] = a0;
++    loc1[it] = a1;
++  }
++  red0[threadIdx.x] = sq0;
++  red1[threadIdx.x] = sq1;
++  __syncthreads();
++  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
++    if (threadIdx.x < stride) {
++      red0[threadIdx.x] += red0[threadIdx.x + stride];
++      red1[threadIdx.x] += red1[threadIdx.x + stride];
++    }
++    __syncthreads();
++  }
++  const float inv0 = rsqrtf(red0[0] / (float)dim + eps);
++  const float inv1 = rsqrtf(red1[0] / (float)dim + eps);
++  const uint2* nw0_4 = reinterpret_cast<const uint2*>(norm_w0);
++  const uint2* nw1_4 = reinterpret_cast<const uint2*>(norm_w1);
++  uint2* dst0_4 = reinterpret_cast<uint2*>(out0 + (int64_t)row * dim);
++  uint2* dst1_4 = reinterpret_cast<uint2*>(out1 + (int64_t)row * dim);
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float4 a0 = loc0[it];
++    const float4 a1 = loc1[it];
++    const uint2 n0 = __ldg(nw0_4 + c4), n1 = __ldg(nw1_4 + c4);
++    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&n0);
++    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&n1);
++    const float2 w0a = __bfloat1622float2(p0[0]), w0b = __bfloat1622float2(p0[1]);
++    const float2 w1a = __bfloat1622float2(p1[0]), w1b = __bfloat1622float2(p1[1]);
++    uint2 ov0, ov1;
++    __nv_bfloat162* op0 = reinterpret_cast<__nv_bfloat162*>(&ov0);
++    __nv_bfloat162* op1 = reinterpret_cast<__nv_bfloat162*>(&ov1);
++    op0[0] = __floats2bfloat162_rn(a0.x * inv0 * w0a.x, a0.y * inv0 * w0a.y);
++    op0[1] = __floats2bfloat162_rn(a0.z * inv0 * w0b.x, a0.w * inv0 * w0b.y);
++    op1[0] = __floats2bfloat162_rn(a1.x * inv1 * w1a.x, a1.y * inv1 * w1a.y);
++    op1[1] = __floats2bfloat162_rn(a1.z * inv1 * w1b.x, a1.w * inv1 * w1b.y);
++    dst0_4[c4] = ov0;
++    dst1_4[c4] = ov1;
++  }
++}
++
+ // Fused Wide Residual write + immediate next sub-layer read & RMSNorm in ONE pass over streams!
+ __global__ void tf_ml5_wide_write_read_rms_norm(
+     float* __restrict__ streams,
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index c61a445313..382271ea91 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -335,14 +335,14 @@ pub const Engine = struct {
+             try self.cuda.launchOn(self.stream, self.k.embed_init_batch, .{ (self.cfg.dim + 255) / 256, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+ 
++        var streams = types.WideStreams{ .B = B };
+         for (self.layers) |*l| {
+             const has_mixer = (l.spec.mixer != null);
+-            const has_ffn = (l.spec.ffn != null);
+             if (l.spec.ffn == .moe and has_mixer) {
+-                try types.wideReadDualNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
++                try streams.readDualNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
+             } else {
+-                if (l.spec.ffn == .moe) try types.wideReadNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, B);
+-                if (has_mixer) try types.wideReadNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
++                if (l.spec.ffn == .moe) try streams.readNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf);
++                if (has_mixer) try streams.readNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
+             }
+             if (l.spec.mixer) |mixer| {
+                 switch (mixer) {
+@@ -350,14 +350,10 @@ pub const Engine = struct {
+                     .sparse_mqa => try self.recordSparseMqa(l, B, dim),
+                     else => {},
+                 }
+-                if (has_ffn) {
+-                    try types.wideWriteReadNorm(self, self.mixer_out, l.attn_conn, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in, B);
+-                } else {
+-                    try types.wideWrite(self, self.mixer_out, l.attn_conn, B);
+-                }
++                try streams.write(self, self.mixer_out, l.attn_conn);
+             }
+             if (l.spec.ffn) |ffn| {
+-                if (!has_mixer) try types.wideReadNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in, B);
++                try streams.readNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in);
+                 switch (ffn) {
+                     .dense_ffn => {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+@@ -368,12 +364,12 @@ pub const Engine = struct {
+                     .moe => try self.recordMoeWeights(&l.moe, B, dim),
+                     else => {},
+                 }
+-                try types.wideWrite(self, self.ffn_out, l.ffn_conn, B);
++                try streams.write(self, self.ffn_out, l.ffn_conn);
+             }
+         }
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+-        try types.wideReadNorm(self, self.readout_logit, self.final_norm, self.norm_buf, B);
++        try streams.readNorm(self, self.readout_logit, self.final_norm, self.norm_buf);
+         if (write_snaps) {
+             try self.cuda.dtodAsync(self.mtp.verify_base_h, self.norm_buf, @as(usize, @intCast(B)) * self.cfg.dim * 2, self.stream);
+         }
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 54e201187d..94d60b6057 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -67,6 +67,7 @@ pub const Kernels = struct {
+     wide_read_rms_norm: CUfunction,
+     wide_read_dual_rms_norm: CUfunction,
+     wide_write_read_rms_norm: CUfunction,
++    wide_write_read_dual_rms_norm: CUfunction,
+     wide_write: CUfunction,
+     rms_norm: CUfunction,
+     clamped_relu2: CUfunction,
+@@ -116,6 +117,7 @@ pub const Kernels = struct {
+             .wide_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_rms_norm"),
+             .wide_read_dual_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_dual_rms_norm"),
+             .wide_write_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_write_read_rms_norm"),
++            .wide_write_read_dual_rms_norm = try c.getFn(mod, "tf_ml5_wide_write_read_dual_rms_norm"),
+             .wide_write = try c.getFn(mod, "tf_ml5_wide_write"),
+             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
+             .clamped_relu2 = try c.getFn(mod, "tf_ml5_clamped_relu2"),
+@@ -658,7 +660,7 @@ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
+     try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch_f32out, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+-pub fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
++fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
+     var p_st = eng.streams;
+     var p_rl = read_logit;
+     var p_nw = norm_w;
+@@ -671,7 +673,7 @@ pub fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr,
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-pub fn wideReadDualNorm(
++fn wideReadDualNorm(
+     eng: anytype,
+     rl0: CUdeviceptr,
+     nw0: CUdeviceptr,
+@@ -696,7 +698,7 @@ pub fn wideReadDualNorm(
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-pub fn wideWriteReadNorm(
++fn wideWriteReadNorm(
+     eng: anytype,
+     update: CUdeviceptr,
+     conn: WideConnWeights,
+@@ -721,7 +723,7 @@ pub fn wideWriteReadNorm(
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i32) !void {
++fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i32) !void {
+     var p_st = eng.streams;
+     var p_up = update;
+     var p_wl = conn.write_logit;
+@@ -735,6 +737,73 @@ pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i3
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
++fn wideWriteReadDualNorm(
++    eng: anytype,
++    update: CUdeviceptr,
++    conn: WideConnWeights,
++    rl0: CUdeviceptr,
++    nw0: CUdeviceptr,
++    out0: CUdeviceptr,
++    rl1: CUdeviceptr,
++    nw1: CUdeviceptr,
++    out1: CUdeviceptr,
++    B: i32,
++) !void {
++    var p_st = eng.streams;
++    var p_up = update;
++    var p_wl = conn.write_logit;
++    var p_rl = conn.retention_logit;
++    var p_rl0 = rl0;
++    var p_nw0 = nw0;
++    var p_o0 = out0;
++    var p_rl1 = rl1;
++    var p_nw1 = nw1;
++    var p_o1 = out1;
++    var rows = B;
++    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
++    var dim: i32 = @intCast(eng.cfg.dim);
++    var mf: f32 = eng.cfg.wide_residual.max_forget;
++    var eps: f32 = eng.cfg.norm_eps;
++    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &mf, &eps };
++    try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++}
++
++/// The wide residual streams of one forward. A write is held back and fused into the next read, so the streams
++/// are read once per write instead of twice. Nothing may read eng.streams or overwrite the held update buffer
++/// between a write and the next read.
++pub const WideStreams = struct {
++    held: ?Write = null,
++    B: i32,
++
++    const Write = struct { update: CUdeviceptr, conn: WideConnWeights };
++
++    pub fn write(self: *WideStreams, eng: anytype, update: CUdeviceptr, conn: WideConnWeights) !void {
++        if (self.held) |w| try wideWrite(eng, w.update, w.conn, self.B);
++        self.held = .{ .update = update, .conn = conn };
++    }
++
++    pub fn readNorm(self: *WideStreams, eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr) !void {
++        const w = self.held orelse return wideReadNorm(eng, read_logit, norm_w, out, self.B);
++        self.held = null;
++        try wideWriteReadNorm(eng, w.update, w.conn, read_logit, norm_w, out, self.B);
++    }
++
++    pub fn readDualNorm(
++        self: *WideStreams,
++        eng: anytype,
++        rl0: CUdeviceptr,
++        nw0: CUdeviceptr,
++        out0: CUdeviceptr,
++        rl1: CUdeviceptr,
++        nw1: CUdeviceptr,
++        out1: CUdeviceptr,
++    ) !void {
++        const w = self.held orelse return wideReadDualNorm(eng, rl0, nw0, out0, rl1, nw1, out1, self.B);
++        self.held = null;
++        try wideWriteReadDualNorm(eng, w.update, w.conn, rl0, nw0, out0, rl1, nw1, out1, self.B);
++    }
++};
++
+ pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+     var px = x;
+     var po = out;

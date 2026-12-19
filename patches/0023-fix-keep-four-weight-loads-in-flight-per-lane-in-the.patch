@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:45:00 +0100
+Subject: [PATCH 23/70] fix: keep four weight loads in flight per lane in the
+ decode GEMVs
+
+---
+ zig/kernels/cuda/mistral5_batch.cuh | 41 ++++++++++++--------
+ zig/kernels/cuda/mistral5_fast.cuh  | 59 +++++++++++++++++------------
+ zig/kernels/cuda/mistral5_ops.cu    |  3 ++
+ 3 files changed, 64 insertions(+), 39 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_batch.cuh b/zig/kernels/cuda/mistral5_batch.cuh
+index 8bddb846f0..d91b1f88ce 100644
+--- a/zig/kernels/cuda/mistral5_batch.cuh
++++ b/zig/kernels/cuda/mistral5_batch.cuh
+@@ -95,24 +95,35 @@ __global__ void tf_ml5_bf16_gemm_batch(
+   const int k8 = K >> 3;
+   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
+-  for (int i = lane; i < k8; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+-    float2 wf[4];
++  // Issue the next GEMV_BATCH weight loads together; each lane still adds its i in ascending order.
++  for (int i0 = lane; i0 < k8; i0 += 32 * GEMV_BATCH) {
++    uint4 wq[GEMV_BATCH];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(wp[j]);
+-    for (int bi = 0; bi < nb; ++bi) {
+-      const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
+-      const uint4 xv = __ldg(x_vec + i);
+-      const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+-      float a = acc[bi];
++    for (int u = 0; u < GEMV_BATCH; ++u) {
++      const int i = i0 + 32 * u;
++      if (i < k8) wq[u] = __ldg(w_row + i);
++    }
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        float2 xf = __bfloat1622float2(xp[j]);
+-        a = fmaf(wf[j].x, xf.x, a);
+-        a = fmaf(wf[j].y, xf.y, a);
++    for (int u = 0; u < GEMV_BATCH; ++u) {
++      const int i = i0 + 32 * u;
++      if (i >= k8) break;
++      const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wq[u]);
++      float2 wf[4];
++#pragma unroll
++      for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(wp[j]);
++      for (int bi = 0; bi < nb; ++bi) {
++        const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
++        const uint4 xv = __ldg(x_vec + i);
++        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
++        float a = acc[bi];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++          float2 xf = __bfloat1622float2(xp[j]);
++          a = fmaf(wf[j].x, xf.x, a);
++          a = fmaf(wf[j].y, xf.y, a);
++        }
++        acc[bi] = a;
+       }
+-      acc[bi] = a;
+     }
+   }
+   for (int bi = 0; bi < nb; ++bi) {
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index b75e7791f3..e03d280a6a 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -26,34 +26,45 @@ __global__ void tf_ml5_fp8_gemm_n2(
+ 
+   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
+-  for (int i = lane; i < k16; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wv);
+-    __half2 wh[8];
++  // Issue the next GEMV_BATCH weight loads together; each lane still adds its i in ascending order.
++  for (int i0 = lane; i0 < k16; i0 += 32 * GEMV_BATCH) {
++    uint4 wq[GEMV_BATCH];
+ #pragma unroll
+-    for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
+-    for (int bi = 0; bi < nb; ++bi) {
+-      const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
+-      const uint4 xv0 = __ldg(x_vec + (i << 1));
+-      const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
+-      const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+-      const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+-      float a = acc[bi];
++    for (int u = 0; u < GEMV_BATCH; ++u) {
++      const int i = i0 + 32 * u;
++      if (i < k16) wq[u] = __ldg(w_row + i);
++    }
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        const float2 wf = __half22float2(wh[j]);
+-        const float2 xf = __bfloat1622float2(xp0[j]);
+-        a = fmaf(wf.x, xf.x, a);
+-        a = fmaf(wf.y, xf.y, a);
+-      }
++    for (int u = 0; u < GEMV_BATCH; ++u) {
++      const int i = i0 + 32 * u;
++      if (i >= k16) break;
++      const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wq[u]);
++      __half2 wh[8];
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        const float2 wf = __half22float2(wh[4 + j]);
+-        const float2 xf = __bfloat1622float2(xp1[j]);
+-        a = fmaf(wf.x, xf.x, a);
+-        a = fmaf(wf.y, xf.y, a);
++      for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
++      for (int bi = 0; bi < nb; ++bi) {
++        const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
++        const uint4 xv0 = __ldg(x_vec + (i << 1));
++        const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
++        const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
++        const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
++        float a = acc[bi];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++          const float2 wf = __half22float2(wh[j]);
++          const float2 xf = __bfloat1622float2(xp0[j]);
++          a = fmaf(wf.x, xf.x, a);
++          a = fmaf(wf.y, xf.y, a);
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++          const float2 wf = __half22float2(wh[4 + j]);
++          const float2 xf = __bfloat1622float2(xp1[j]);
++          a = fmaf(wf.x, xf.x, a);
++          a = fmaf(wf.y, xf.y, a);
++        }
++        acc[bi] = a;
+       }
+-      acc[bi] = a;
+     }
+   }
+   const float sc = __ldg(row_scales + row);
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index f4659d3312..7040534a1a 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -25,6 +25,9 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
+   return 1.0f / (1.0f + expf(-x));
+ }
+ 
++// Weight loads each lane of a decode GEMV keeps in flight.
++#define GEMV_BATCH 4
++
+ __device__ __forceinline__ float warp_reduce_sum(float v) {
+ #pragma unroll
+   for (int off = 16; off > 0; off >>= 1) {

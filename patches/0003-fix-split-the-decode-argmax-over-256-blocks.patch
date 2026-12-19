@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:31:00 +0100
+Subject: [PATCH 03/70] fix: split the decode argmax over 256 blocks
+
+The decode graph ran its greedy argmax as one 256-thread block per row,
+about 420 us per token over the 262144-entry vocabulary (1.5% of a
+token at one stream). It now runs 256 partial blocks and reuses the
+LM-head argmax reduce. Ties go to the lowest token id.
+---
+ zig/kernels/cuda/mistral5_batch.cuh       | 32 ------------------
+ zig/kernels/cuda/mistral5_fast.cuh        | 41 +++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig |  7 +---
+ zig/src/families/mistral5/cuda_mtp.zig    | 17 ++++++++++
+ zig/src/families/mistral5/cuda_types.zig  |  4 +--
+ 5 files changed, 61 insertions(+), 40 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_batch.cuh b/zig/kernels/cuda/mistral5_batch.cuh
+index 96dfc928e8..c1641ed9f5 100644
+--- a/zig/kernels/cuda/mistral5_batch.cuh
++++ b/zig/kernels/cuda/mistral5_batch.cuh
+@@ -534,36 +534,4 @@ __global__ void tf_ml5_sparse_mqa_fp8_batch(
+   }
+ }
+ 
+-// Batched GPU argmax over BF16 logits [B, vocab_size] -> out_ids[B].
+-__global__ void tf_ml5_argmax_bf16_batch(
+-    const __nv_bfloat16* __restrict__ logits,
+-    int32_t* __restrict__ out_ids,
+-    int B, int vocab_size) {
+-  const int b = blockIdx.x;
+-  if (b >= B) return;
+-  __shared__ float s_val[256];
+-  __shared__ int32_t s_idx[256];
+-  const __nv_bfloat16* row = logits + (int64_t)b * vocab_size;
+-  float best_v = -1e30f;
+-  int32_t best_i = 0;
+-  for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+-    float v = __bfloat162float(row[i]);
+-    if (v > best_v) {
+-      best_v = v;
+-      best_i = i;
+-    }
+-  }
+-  s_val[threadIdx.x] = best_v;
+-  s_idx[threadIdx.x] = best_i;
+-  __syncthreads();
+-  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-    if (threadIdx.x < s && s_val[threadIdx.x + s] > s_val[threadIdx.x]) {
+-      s_val[threadIdx.x] = s_val[threadIdx.x + s];
+-      s_idx[threadIdx.x] = s_idx[threadIdx.x + s];
+-    }
+-    __syncthreads();
+-  }
+-  if (threadIdx.x == 0) out_ids[b] = s_idx[0];
+-}
+-
+ }  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index e0f5229a48..3bdadd03c5 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -149,6 +149,47 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
+   }
+ }
+ 
++// Partial argmax over BF16 logits (grid = num_parts x B, 128 threads). V must be a multiple of 8 * num_parts.
++__global__ void __launch_bounds__(128) tf_ml5_argmax_bf16_part(
++    const __nv_bfloat16* __restrict__ logits,
++    float* __restrict__ part_vals,
++    int32_t* __restrict__ part_ids,
++    int V, int num_parts) {
++  const int part = blockIdx.x;
++  const int b = blockIdx.y;
++  const int per = V / num_parts;
++  const int lo = part * per;
++  const uint4* row = reinterpret_cast<const uint4*>(logits + (int64_t)b * V + lo);
++  float bv = -1e30f;
++  int32_t bi = 0;
++  for (int i = threadIdx.x; i < per / 8; i += blockDim.x) {
++    const uint4 v = __ldg(row + i);
++    const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      const float f = __bfloat162float(e[j]);
++      if (f > bv) { bv = f; bi = lo + i * 8 + j; }
++    }
++  }
++  __shared__ float sv[128];
++  __shared__ int32_t si[128];
++  sv[threadIdx.x] = bv;
++  si[threadIdx.x] = bi;
++  __syncthreads();
++  for (int s = 64; s > 0; s >>= 1) {
++    if (threadIdx.x < s) {
++      const float o = sv[threadIdx.x + s];
++      const int32_t oi = si[threadIdx.x + s];
++      if (o > sv[threadIdx.x] || (o == sv[threadIdx.x] && oi < si[threadIdx.x])) { sv[threadIdx.x] = o; si[threadIdx.x] = oi; }
++    }
++    __syncthreads();
++  }
++  if (threadIdx.x == 0) {
++    part_vals[(int64_t)b * num_parts + part] = sv[0];
++    part_ids[(int64_t)b * num_parts + part] = si[0];
++  }
++}
++
+ // Finalizes partial LM-head argmax across num_parts (gridDim.x = B, blockDim.x = 256).
+ __global__ void tf_ml5_argmax_reduce(
+     const float* __restrict__ part_vals,
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 0a07cd1e6f..947e795774 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -370,12 +370,7 @@ pub const Engine = struct {
+         } else {
+             const vocab: i32 = @intCast(self.cfg.vocab_size);
+             try types.gemmFp8(self, self.lm_head, self.norm_buf, self.logits_buf, B, vocab, dim);
+-            var pl = self.logits_buf;
+-            var po = self.argmax_buf;
+-            var pb = B;
+-            var pv = vocab;
+-            var args = [_]?*anyopaque{ &pl, &po, &pb, &pv };
+-            try self.cuda.launchOn(self.stream, self.k.argmax_bf16_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            try mtp_mod.launchLogitsArgmax(self, self.logits_buf, vocab, self.argmax_buf, B);
+         }
+     }
+ 
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index d06bbcb541..357edbf323 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -230,6 +230,23 @@ pub fn launchFusedLmHeadArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CU
+     return launchHeadArgmax(eng, eng.lm_head, @intCast(eng.cfg.vocab_size), x_ptr, out_ids_ptr, B);
+ }
+ 
++/// Argmax over BF16 logits [B, vocab] already in memory, split across LM_ARGMAX_PARTS blocks per row.
++pub fn launchLogitsArgmax(eng: anytype, logits: CUdeviceptr, vocab: i32, out_ids_ptr: CUdeviceptr, B: i32) !void {
++    std.debug.assert(@mod(vocab, 8 * LM_ARGMAX_PARTS) == 0);
++    var pl = logits;
++    var pv = eng.mtp.part_vals;
++    var pi = eng.mtp.part_ids;
++    var pvoc = vocab;
++    var pnp = LM_ARGMAX_PARTS;
++    var args1 = [_]?*anyopaque{ &pl, &pv, &pi, &pvoc, &pnp };
++    try eng.cuda.launchOn(eng.stream, eng.k.argmax_bf16_part, .{ @intCast(LM_ARGMAX_PARTS), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args1);
++
++    var po = out_ids_ptr;
++    var pb = B;
++    var args2 = [_]?*anyopaque{ &pv, &pi, &po, &pb, &pnp };
++    try eng.cuda.launchOn(eng.stream, eng.k.argmax_reduce, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args2);
++}
++
+ fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
+     const dim: i32 = @intCast(eng.cfg.dim);
+     var pw = head.w;
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 0c1aa9c193..64804133d3 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -98,7 +98,7 @@ pub const Kernels = struct {
+     scatter_bf16: CUfunction,
+     add_rms_norm: CUfunction,
+     add_bf16: CUfunction,
+-    argmax_bf16_batch: CUfunction,
++    argmax_bf16_part: CUfunction,
+     sample_topp_bf16: CUfunction,
+     mtp_verify_sample: CUfunction,
+ 
+@@ -144,7 +144,7 @@ pub const Kernels = struct {
+             .scatter_bf16 = try c.getFn(mod, "tf_ml5_scatter_bf16"),
+             .add_rms_norm = try c.getFn(mod, "tf_ml5_add_rms_norm"),
+             .add_bf16 = try c.getFn(mod, "tf_ml5_add_bf16"),
+-            .argmax_bf16_batch = try c.getFn(mod, "tf_ml5_argmax_bf16_batch"),
++            .argmax_bf16_part = try c.getFn(mod, "tf_ml5_argmax_bf16_part"),
+             .sample_topp_bf16 = try c.getFn(mod, "tf_ml5_sample_topp_bf16"),
+             .mtp_verify_sample = try c.getFn(mod, "tf_ml5_mtp_verify_sample"),
+         };

@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:45:00 +0100
+Subject: [PATCH 11/70] feature: parallel decode attention, bit-identical to
+ the tiled kernel
+
+---
+ zig/kernels/cuda/mistral5_prefill.cuh     | 255 +++++++++++++++++-----
+ zig/src/families/mistral5/cuda_engine.zig |  25 +--
+ zig/src/families/mistral5/cuda_mtp.zig    |  24 +-
+ zig/src/families/mistral5/cuda_types.zig  |  41 +++-
+ 4 files changed, 242 insertions(+), 103 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index e84f0add2b..ae07fec11b 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -350,86 +350,231 @@ __global__ void tf_ml5_mxfp4_moe_w2_grouped(
+   }
+ }
+ 
+-// Tiled MQA-shared FP8 Sparse Attention: one warp per Q head (8 per block) shares 16-token KV tiles in smem.
+-// head_dim is 128 or 256; a lane owns head_dim/32 consecutive elements.
+-__global__ void tf_ml5_sparse_mqa_fp8_tiled(
++// Decode sparse MQA in two passes that reproduce the earlier tiled online-softmax kernel bit for bit. That kernel
++// walked the keys one by one per head on 2-4 blocks. Here the per-token scores (same lane split, FMA order and warp tree)
++// run in parallel, the running max is a prefix max, and only the two-flop o/l recurrence stays sequential, with
++// one thread per (row, head, element).
++constexpr int ML5_MQA_DEC_TOK = 32;
++
++// Pass 1: scores[b][h][t] = scale * q.k_t. grid (topk / 32, B), 256 threads.
++__global__ void tf_ml5_mqa_dec_scores(
+     const __nv_bfloat16* __restrict__ Q,
+     const uint8_t* __restrict__ k_pool,
+     const float* __restrict__ ks_pool,
+-    const uint8_t* __restrict__ v_pool,
+-    const float* __restrict__ vs_pool,
+-    __nv_bfloat16* __restrict__ out,
++    float* __restrict__ scores,
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk, float scale) {
+-  constexpr int BKV = 16;
+   constexpr int HD_MAX = 256;
+   constexpr int PL_MAX = HD_MAX / 32;
+-  const int warp = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int h = blockIdx.x * 8 + warp;
+   const int b = blockIdx.y;
+   if (b >= B || head_dim > HD_MAX) return;
+-  const int pl = head_dim >> 5;
+-
+-  __shared__ float smK[BKV][HD_MAX];
+-  __shared__ float smV[BKV][HD_MAX];
+-
+-  const int sl = slot_ids[b];
+   const int seq_len = positions[b] + 1;
+   const int num_active = (seq_len <= topk) ? seq_len : topk;
+   const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
+-  const int64_t sl_base = (int64_t)sl * max_seq;
++  const int t0 = blockIdx.x * ML5_MQA_DEC_TOK;
++  if (t0 >= num_active) return;
++  const int nt = min(ML5_MQA_DEC_TOK, num_active - t0);
++  const int64_t row0 = (int64_t)slot_ids[b] * max_seq + start_pos + t0;
++
++  __shared__ float smK[ML5_MQA_DEC_TOK][HD_MAX];
++  for (int idx = threadIdx.x; idx < nt * head_dim; idx += blockDim.x) {
++    const int ti = idx / head_dim;
++    const int d = idx - ti * head_dim;
++    __nv_fp8_e4m3 qk; qk.__x = __ldg(k_pool + (row0 + ti) * head_dim + d);
++    smK[ti][d] = (float)qk * __ldg(ks_pool + row0 + ti);
++  }
++  __syncthreads();
+ 
+-  float q[PL_MAX];
+-  float o[PL_MAX];
+-#pragma unroll
+-  for (int j = 0; j < PL_MAX; ++j) { q[j] = 0.f; o[j] = 0.f; }
+-  if (h < n_heads) {
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int pl = head_dim >> 5;
++  for (int h = warp; h < n_heads; h += blockDim.x >> 5) {
++    float q[PL_MAX];
+     const __nv_bfloat16* qp = Q + ((int64_t)b * n_heads + h) * head_dim + lane * pl;
+     for (int j = 0; j < pl; ++j) q[j] = __bfloat162float(qp[j]);
++    float* srow = scores + ((int64_t)b * n_heads + h) * topk + t0;
++    // Four tokens at a time so their shuffle trees overlap; 128-bit smem reads, same FMA order as the tiled kernel.
++    int ti = 0;
++    for (; ti + 4 <= nt; ti += 4) {
++      float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++      for (int u = 0; u < 4; ++u) {
++        const float4* kr = reinterpret_cast<const float4*>(smK[ti + u] + lane * pl);
++        for (int j4 = 0; j4 < (pl >> 2); ++j4) {
++          const float4 k = kr[j4];
++          dot[u] = fmaf(q[4 * j4 + 0], k.x, dot[u]);
++          dot[u] = fmaf(q[4 * j4 + 1], k.y, dot[u]);
++          dot[u] = fmaf(q[4 * j4 + 2], k.z, dot[u]);
++          dot[u] = fmaf(q[4 * j4 + 3], k.w, dot[u]);
++        }
++      }
++#pragma unroll
++      for (int u = 0; u < 4; ++u) dot[u] = warp_reduce_sum(dot[u]);
++      if (lane == 0) {
++#pragma unroll
++        for (int u = 0; u < 4; ++u) srow[ti + u] = dot[u] * scale;
++      }
++    }
++    for (; ti < nt; ++ti) {
++      const float* kr = smK[ti] + lane * pl;
++      float dot = 0.0f;
++      for (int j = 0; j < pl; ++j) dot = fmaf(q[j], kr[j], dot);
++      dot = warp_reduce_sum(dot);
++      if (lane == 0) srow[ti] = dot * scale;
++    }
+   }
+-  float m = -1e30f;
+-  float l = 0.0f;
++}
+ 
+-  for (int t0 = 0; t0 < num_active; t0 += BKV) {
+-    const int nt = (num_active - t0 < BKV) ? (num_active - t0) : BKV;
+-    // 256 threads cooperatively load nt x head_dim FP8 K and V into shared memory.
+-    for (int idx = threadIdx.x; idx < nt * head_dim; idx += 256) {
+-      const int ti = idx / head_dim;
+-      const int d = idx - ti * head_dim;
+-      const int64_t row = sl_base + start_pos + t0 + ti;
+-      __nv_fp8_e4m3 qk; qk.__x = __ldg(k_pool + row * head_dim + d);
+-      __nv_fp8_e4m3 qv; qv.__x = __ldg(v_pool + row * head_dim + d);
+-      smK[ti][d] = (float)qk * __ldg(ks_pool + row);
+-      smV[ti][d] = (float)qv * __ldg(vs_pool + row);
+-    }
+-    __syncthreads();
++// Pass 2: softmax-weighted V sum. grid (n_heads * head_dim / 128, B), 128 threads (one per element of half a
++// head), dynamic smem 2 * topk floats. V streams through a 6-stage cp.async pipeline of 32-token chunks, so the
++// sequential recurrence does not wait on memory.
++constexpr int ML5_MQA_DEC_DIMS = 128;
++constexpr int ML5_MQA_DEC_VCH = 32;
++constexpr int ML5_MQA_DEC_STAGES = 6;
+ 
+-    if (h < n_heads) {
+-      for (int ti = 0; ti < nt; ++ti) {
+-        const float* kr = smK[ti] + lane * pl;
+-        float dot = 0.0f;
+-        for (int j = 0; j < pl; ++j) dot = fmaf(q[j], kr[j], dot);
+-        dot = warp_reduce_sum(dot);
+-        const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+-        const float m_new = fmaxf(m, score);
+-        const float alpha = expf(m - m_new);
+-        const float p = expf(score - m_new);
+-        const float* vr = smV[ti] + lane * pl;
+-        for (int j = 0; j < pl; ++j) o[j] = fmaf(p, vr[j], o[j] * alpha);
+-        l = l * alpha + p;
+-        m = m_new;
++__global__ void __launch_bounds__(ML5_MQA_DEC_DIMS) tf_ml5_mqa_dec_combine(
++    const float* __restrict__ scores,
++    const uint8_t* __restrict__ v_pool,
++    const float* __restrict__ vs_pool,
++    __nv_bfloat16* __restrict__ out,
++    const int32_t* __restrict__ slot_ids,
++    const int32_t* __restrict__ positions,
++    int B, int max_seq, int n_heads, int head_dim, int topk) {
++  const int parts = head_dim / ML5_MQA_DEC_DIMS;
++  const int h = blockIdx.x / parts;
++  const int d0 = (blockIdx.x - h * parts) * ML5_MQA_DEC_DIMS;
++  const int b = blockIdx.y;
++  if (b >= B || h >= n_heads) return;
++  const int seq_len = positions[b] + 1;
++  const int n = (seq_len <= topk) ? seq_len : topk;
++  const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
++  const int64_t row0 = (int64_t)slot_ids[b] * max_seq + start_pos;
++  const int tid = threadIdx.x;
++
++  extern __shared__ float sm_dec[];
++  float* s_p = sm_dec;  // scores, overwritten in place by p_t
++  float* s_alpha = sm_dec + topk;
++  __shared__ float s_part[ML5_MQA_DEC_DIMS];
++  __shared__ __align__(16) uint8_t s_v[ML5_MQA_DEC_STAGES][ML5_MQA_DEC_VCH * ML5_MQA_DEC_DIMS];
++  __shared__ __align__(16) float s_vs[ML5_MQA_DEC_STAGES][ML5_MQA_DEC_VCH];
++
++  const uint8_t* vbase = v_pool + row0 * head_dim + d0;
++  const float* vsbase = vs_pool + row0;
++  const int n_chunks = (n + ML5_MQA_DEC_VCH - 1) / ML5_MQA_DEC_VCH;
++  // Each of the 128 threads copies 16 bytes of 2 token rows (32 tokens x 128 bytes per chunk), plus one scale.
++  auto issue = [&](int c) {
++    if (c < n_chunks) {
++      const int buf = c % ML5_MQA_DEC_STAGES;
++      const int t0 = c * ML5_MQA_DEC_VCH;
++      const int nt = min(ML5_MQA_DEC_VCH, n - t0);
++      for (int i = tid; i < nt * (ML5_MQA_DEC_DIMS / 16); i += ML5_MQA_DEC_DIMS) {
++        const int ti = i >> 3;
++        const int seg = i & 7;
++        const unsigned dst = (unsigned)__cvta_generic_to_shared(&s_v[buf][ti * ML5_MQA_DEC_DIMS + seg * 16]);
++        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst),
++                     "l"(vbase + (int64_t)(t0 + ti) * head_dim + seg * 16));
++      }
++      if (tid < nt) {
++        const unsigned dst = (unsigned)__cvta_generic_to_shared(&s_vs[buf][tid]);
++        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(vsbase + t0 + tid));
+       }
+     }
++    asm volatile("cp.async.commit_group;\n" ::);
++  };
++  for (int c = 0; c < ML5_MQA_DEC_STAGES - 1; ++c) issue(c);
++
++  const float* srow = scores + ((int64_t)b * n_heads + h) * topk;
++  for (int t = tid; t < n; t += ML5_MQA_DEC_DIMS) s_p[t] = srow[t];
++  __syncthreads();
++
++  // Running max m_t = fmaxf(-1e30, s_0..s_t): each thread scans a run, then the run maxima are scanned.
++  const int run = (n + ML5_MQA_DEC_DIMS - 1) / ML5_MQA_DEC_DIMS;
++  const int r0 = tid * run;
++  const int r1 = min(r0 + run, n);
++  float local = -1e30f;
++  for (int t = r0; t < r1; ++t) local = fmaxf(local, s_p[t]);
++  s_part[tid] = local;
++  __syncthreads();
++  for (int off = 1; off < ML5_MQA_DEC_DIMS; off <<= 1) {
++    const float v = (tid >= off) ? s_part[tid - off] : -1e30f;
+     __syncthreads();
++    s_part[tid] = fmaxf(s_part[tid], v);
++    __syncthreads();
++  }
++  float m_prev = (tid == 0) ? -1e30f : s_part[tid - 1];
++  for (int t = r0; t < r1; ++t) {
++    const float score = s_p[t];
++    const float m_new = fmaxf(m_prev, score);
++    s_alpha[t] = expf(m_prev - m_new);
++    s_p[t] = expf(score - m_new);
++    m_prev = m_new;
+   }
+ 
+-  if (h < n_heads) {
+-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+-    __nv_bfloat16* op = out + ((int64_t)b * n_heads + h) * head_dim + lane * pl;
+-    for (int j = 0; j < pl; ++j) op[j] = __float2bfloat16(o[j] * inv_l);
++  float o = 0.0f;
++  float l = 0.0f;
++  for (int c = 0; c < n_chunks; ++c) {
++    asm volatile("cp.async.wait_group %0;\n" ::"n"(ML5_MQA_DEC_STAGES - 2));
++    __syncthreads();
++    issue(c + ML5_MQA_DEC_STAGES - 1);
++    const int buf = c % ML5_MQA_DEC_STAGES;
++    const int t0 = c * ML5_MQA_DEC_VCH;
++    const int nt = min(ML5_MQA_DEC_VCH, n - t0);
++    const uint8_t* vb = s_v[buf] + tid;
++    int ti = 0;
++    if (nt == ML5_MQA_DEC_VCH) {
++      // Full chunk: every operand is read up front (128-bit reads of the per-token factors), so only the dependent
++      // mul + FMA stay on the chain.
++      float v[ML5_MQA_DEC_VCH], al[ML5_MQA_DEC_VCH], pp[ML5_MQA_DEC_VCH];
++      const float4* vs4 = reinterpret_cast<const float4*>(s_vs[buf]);
++      const float4* al4 = reinterpret_cast<const float4*>(s_alpha + t0);
++      const float4* pp4 = reinterpret_cast<const float4*>(s_p + t0);
++#pragma unroll
++      for (int g = 0; g < ML5_MQA_DEC_VCH / 4; ++g) {
++        const float4 sc = vs4[g], a4 = al4[g], p4 = pp4[g];
++        const float scs[4] = {sc.x, sc.y, sc.z, sc.w};
++        al[4 * g + 0] = a4.x; al[4 * g + 1] = a4.y; al[4 * g + 2] = a4.z; al[4 * g + 3] = a4.w;
++        pp[4 * g + 0] = p4.x; pp[4 * g + 1] = p4.y; pp[4 * g + 2] = p4.z; pp[4 * g + 3] = p4.w;
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++          __nv_fp8_e4m3 qv; qv.__x = vb[(4 * g + u) * ML5_MQA_DEC_DIMS];
++          v[4 * g + u] = (float)qv * scs[u];
++        }
++      }
++#pragma unroll
++      for (int u = 0; u < ML5_MQA_DEC_VCH; ++u) {
++        o = fmaf(pp[u], v[u], o * al[u]);
++        l = l * al[u] + pp[u];
++      }
++      ti = ML5_MQA_DEC_VCH;
++    }
++    for (; ti + 8 <= nt; ti += 8) {
++      float v[8], al[8], pp[8];
++#pragma unroll
++      for (int u = 0; u < 8; ++u) {
++        __nv_fp8_e4m3 qv; qv.__x = vb[(ti + u) * ML5_MQA_DEC_DIMS];
++        v[u] = (float)qv * s_vs[buf][ti + u];
++        al[u] = s_alpha[t0 + ti + u];
++        pp[u] = s_p[t0 + ti + u];
++      }
++#pragma unroll
++      for (int u = 0; u < 8; ++u) {
++        o = fmaf(pp[u], v[u], o * al[u]);
++        l = l * al[u] + pp[u];
++      }
++    }
++    for (; ti < nt; ++ti) {
++      __nv_fp8_e4m3 qv; qv.__x = vb[ti * ML5_MQA_DEC_DIMS];
++      const float v = (float)qv * s_vs[buf][ti];
++      const float alpha = s_alpha[t0 + ti];
++      const float p = s_p[t0 + ti];
++      o = fmaf(p, v, o * alpha);
++      l = l * alpha + p;
++    }
+   }
++  asm volatile("cp.async.wait_group 0;\n" ::);
++  const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
++  out[((int64_t)b * n_heads + h) * head_dim + d0 + tid] = __float2bfloat16(o * inv_l);
+ }
+ 
+ // Exact GPU temperature + min_p + top_p sampling over BF16 logits [B, V] -> out_ids[B] (copies 4B/seq!).
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index d555a43b90..63c39caa29 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -86,6 +86,7 @@ pub const Engine = struct {
+     mqa_k: CUdeviceptr = 0,
+     mqa_v: CUdeviceptr = 0,
+     mqa_out: CUdeviceptr = 0,
++    mqa_scores: CUdeviceptr = 0,
+     router_logits: CUdeviceptr = 0,
+     top_ids: CUdeviceptr = 0,
+     top_weights: CUdeviceptr = 0,
+@@ -528,29 +529,7 @@ pub const Engine = struct {
+             var args = [_]?*anyopaque{ &pk, &pv, &pkc, &pks, &pvc, &pvs, &psl, &ppos, &pB, &pms, &phd };
+             try self.cuda.launchOn(self.stream, self.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+-        {
+-            var pq = self.mqa_q;
+-            var pkc = mp.k_pool;
+-            var pks = mp.ks_pool;
+-            var pvc = mp.v_pool;
+-            var pvs = mp.vs_pool;
+-            var po = self.mqa_out;
+-            var psl = self.d_slot_ids;
+-            var ppos = self.d_positions;
+-            var pB = B;
+-            var pms: i32 = @intCast(self.max_seq);
+-            var pnh: i32 = @intCast(self.cfg.n_heads);
+-            var phd = hd;
+-            var ptk: i32 = @intCast(self.cfg.dsa.topk);
+-            var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+-            if (B >= 32 and self.cfg.n_heads == 16 and self.cfg.head_dim == 256) {
+-                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
+-                try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+-            } else {
+-                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
+-                try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tiled, .{ (self.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+-            }
+-        }
++        try types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+         try types.gemmFp8(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
+     }
+ 
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index e5baf0438d..a173d7098f 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -397,29 +397,7 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+         var args = [_]?*anyopaque{ &pk, &pv, &pkc, &pks, &pvc, &pvs, &psl, &ppos, &pB, &pms, &phd };
+         try eng.cuda.launchOn(eng.stream, eng.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+-    {
+-        var pq = eng.mqa_q;
+-        var pkc = eng.mtp.kv.k_pool;
+-        var pks = eng.mtp.kv.ks_pool;
+-        var pvc = eng.mtp.kv.v_pool;
+-        var pvs = eng.mtp.kv.vs_pool;
+-        var po = eng.mqa_out;
+-        var psl = eng.mtp.d_mtp_slots;
+-        var ppos = eng.mtp.d_mtp_pos;
+-        var pB = B;
+-        var pms: i32 = @intCast(eng.max_seq);
+-        var pnh: i32 = @intCast(eng.cfg.n_heads);
+-        var phd = hd;
+-        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+-        var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.cfg.head_dim)));
+-        if (B >= 32 and eng.cfg.n_heads == 16 and eng.cfg.head_dim == 256) {
+-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
+-            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+-        } else {
+-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
+-            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tiled, .{ (eng.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+-        }
+-    }
++    try types.sparseMqa(eng, &eng.mtp.kv, eng.mtp.d_mtp_slots, eng.mtp.d_mtp_pos, B);
+     try types.gemmFp8(eng, w.mqa.wo, eng.mqa_out, eng.mixer_out, B, dim, q_total);
+ 
+     // 5. Fused residual add + post-attention ffn_norm: res_buf += mixer_out; ffn_in = rms_norm(res_buf)
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 1cc5f3a7db..f6299df4d5 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -93,7 +93,8 @@ pub const Kernels = struct {
+     gdp_gated_rms_norm_batch: CUfunction,
+     gdp_rollback_snap: CUfunction,
+     kv_write_fp8_batch: CUfunction,
+-    sparse_mqa_fp8_tiled: CUfunction,
++    mqa_dec_scores: CUfunction,
++    mqa_dec_combine: CUfunction,
+     sparse_mqa_fp8_tc: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+@@ -139,7 +140,8 @@ pub const Kernels = struct {
+             .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
+             .gdp_rollback_snap = try c.getFn(mod, "tf_ml5_gdp_rollback_snap"),
+             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
+-            .sparse_mqa_fp8_tiled = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tiled"),
++            .mqa_dec_scores = try c.getFn(mod, "tf_ml5_mqa_dec_scores"),
++            .mqa_dec_combine = try c.getFn(mod, "tf_ml5_mqa_dec_combine"),
+             .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tc"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+@@ -356,6 +358,7 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+     self.mqa_k = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+     self.mqa_v = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+     self.mqa_out = try self.trackAlloc(mb * @as(usize, cfg.n_heads) * cfg.head_dim * 2);
++    self.mqa_scores = try self.trackAlloc(MQA_TC_MIN_ROWS * @as(usize, cfg.n_heads) * cfg.dsa.topk * 4);
+     self.router_logits = try self.trackAlloc(mb * E * 4);
+     self.top_ids = try self.trackAlloc(mb * 16 * 4);
+     self.top_weights = try self.trackAlloc(mb * 16 * 4);
+@@ -513,6 +516,40 @@ pub fn launchSampleTopp(
+     try eng.cuda.launchOn(eng.stream, eng.k.sample_topp_bf16, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
++/// Rows at or above this go to the tensor-core MQA kernel; fewer use the two-pass decode kernels.
++const MQA_TC_MIN_ROWS = 32;
++const MQA_DEC_TOK = 32; // ML5_MQA_DEC_TOK
++const MQA_DEC_DIMS = 128; // ML5_MQA_DEC_DIMS
++
++/// Sparse MQA over the last `topk` cached positions: eng.mqa_q -> eng.mqa_out for B rows.
++pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positions: CUdeviceptr, B: i32) !void {
++    const cfg = eng.cfg;
++    var pq = eng.mqa_q;
++    var pkc = pool.k_pool;
++    var pks = pool.ks_pool;
++    var pvc = pool.v_pool;
++    var pvs = pool.vs_pool;
++    var po = eng.mqa_out;
++    var psl = slots;
++    var ppos = positions;
++    var pB = B;
++    var pms: i32 = @intCast(eng.max_seq);
++    var pnh: i32 = @intCast(cfg.n_heads);
++    var phd: i32 = @intCast(cfg.head_dim);
++    var ptk: i32 = @intCast(cfg.dsa.topk);
++    var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
++    if (B >= MQA_TC_MIN_ROWS and cfg.n_heads == 16 and cfg.head_dim == 256) {
++        var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
++        return eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++    }
++    if (cfg.head_dim != 256 or cfg.dsa.topk % MQA_DEC_TOK != 0) return error.UnsupportedMqaShape;
++    var psc = eng.mqa_scores;
++    var sargs = [_]?*anyopaque{ &pq, &pkc, &pks, &psc, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
++    try eng.cuda.launchOn(eng.stream, eng.k.mqa_dec_scores, .{ @intCast(cfg.dsa.topk / MQA_DEC_TOK), @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &sargs);
++    var cargs = [_]?*anyopaque{ &psc, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk };
++    try eng.cuda.launchOn(eng.stream, eng.k.mqa_dec_combine, .{ @intCast(cfg.n_heads * cfg.head_dim / MQA_DEC_DIMS), @intCast(B), 1 }, .{ MQA_DEC_DIMS, 1, 1 }, 2 * cfg.dsa.topk * 4, &cargs);
++}
++
+ fn bucketM(B: i32) i32 {
+     if (B <= 32) return 32;
+     if (B <= 64) return 64;

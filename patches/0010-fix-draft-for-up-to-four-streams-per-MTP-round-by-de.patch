@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:38:00 +0100
+Subject: [PATCH 10/70] fix: draft for up to four streams per MTP round by
+ default
+
+With the verify stride fixed and the draft-vocab head loaded, a shared round beats plain decode at every width up to MAX_VERIFY_SEQS: 63.8 vs 58.9 tok/s at 2 streams, 80.9 vs 76.1 at 3 and 93.1 vs 88.9 at 4 (t=1).
+---
+ zig/src/families/mistral5/cuda_engine.zig | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index a4cea907e0..d555a43b90 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -33,9 +33,9 @@ pub const Engine = struct {
+     num_slots: u32,
+     /// M5_MTP=0 turns MTP drafting off (plain decode at every batch size), for A/B runs.
+     mtp_enabled: bool = true,
+-    /// M5_MTP_SEQS: most greedy streams that draft in one round, 1 to MAX_VERIFY_SEQS. Default 2: at 2 streams a
+-    /// shared round beats plain decode by about 16%, at 4 it loses.
+-    mtp_seqs: usize = 2,
++    /// M5_MTP_SEQS: most streams that draft in one round, 1 to MAX_VERIFY_SEQS. Default 4: with the draft-vocab
++    /// head a shared round beats plain decode by about 8% at 2 streams, 6% at 3 and 4% at 4.
++    mtp_seqs: usize = 4,
+     /// M5_MTP_DEPTH: drafts per MTP round, 1 to MTP_DEPTH. Read before the verify graphs are captured. Default 1:
+     /// the head accepts about half of its first drafts and much less after that, so deeper rounds cost more than they
+     /// save on a GB10.

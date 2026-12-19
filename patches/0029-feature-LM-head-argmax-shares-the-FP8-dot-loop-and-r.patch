@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:45:00 +0100
+Subject: [PATCH 29/70] feature: LM-head argmax shares the FP8 dot loop and
+ reads the head once for up to 16 rows
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh       | 156 +++++++++++------------
+ zig/src/families/mistral5/cuda_mtp.zig   |   2 +-
+ zig/src/families/mistral5/cuda_types.zig |   2 +-
+ 3 files changed, 75 insertions(+), 85 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 03cf03ae79..d2d703f558 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -1,16 +1,14 @@
+ // Flash-Next-inspired sm_121 fast kernels: fused GDP chain, N2 FP8 GEMM, fused LM-head argmax, MTP helpers.
+ #pragma once
+ 
+-// FP8 E4M3 GEMV body for NB (compile-time) rows of X: lane i takes 16-weight chunks i, i + 32, ... in order, each
+-// FMA'd into one accumulator per row, then one warp_reduce_sum per row. NB at compile time lets the rows' FMA chains
+-// interleave; two chunk loads per lane stay in flight.
++// One warp's FP8 E4M3 dot products of weight row w_row with NB (compile-time) rows of X, before the warp reduction:
++// lane i takes 16-weight chunks i, i + 32, ... in order, FMA'd into one accumulator per row. NB at compile time lets
++// the rows' FMA chains interleave; two chunk loads per lane stay in flight.
+ template <int NB>
+-__device__ __forceinline__ void ml5_fp8_gemv_rows(const uint4* __restrict__ w_row, const float* __restrict__ row_scales,
+-                                                  const __nv_bfloat16* __restrict__ X, __nv_bfloat16* __restrict__ Y,
+-                                                  int N, int K, int row, int b0, int lane) {
++__device__ __forceinline__ void ml5_fp8_dot_rows(const uint4* __restrict__ w_row, const __nv_bfloat16* __restrict__ X,
++                                                 int K, int b0, int lane, float (&acc)[NB]) {
+   constexpr int G = 2;
+   const int k16 = K >> 4;
+-  float acc[NB];
+ #pragma unroll
+   for (int b = 0; b < NB; ++b) acc[b] = 0.f;
+   for (int i0 = lane; i0 < k16; i0 += 32 * G) {
+@@ -52,6 +50,14 @@ __device__ __forceinline__ void ml5_fp8_gemv_rows(const uint4* __restrict__ w_ro
+       }
+     }
+   }
++}
++
++template <int NB>
++__device__ __forceinline__ void ml5_fp8_gemv_rows(const uint4* __restrict__ w_row, const float* __restrict__ row_scales,
++                                                  const __nv_bfloat16* __restrict__ X, __nv_bfloat16* __restrict__ Y,
++                                                  int N, int K, int row, int b0, int lane) {
++  float acc[NB];
++  ml5_fp8_dot_rows<NB>(w_row, X, K, b0, lane, acc);
+   const float sc = __ldg(row_scales + row);
+ #pragma unroll
+   for (int bi = 0; bi < NB; ++bi) {
+@@ -60,6 +66,57 @@ __device__ __forceinline__ void ml5_fp8_gemv_rows(const uint4* __restrict__ w_ro
+   }
+ }
+ 
++// LM-head rows [r_lo, r_hi) of one part against NB rows of X: each warp keeps the first maximum of the bf16-rounded
++// logits over its rows (row order r_lo + warp, + 4, ...), then the 4 warps are folded in warp order.
++template <int NB>
++__device__ __forceinline__ void ml5_lm_head_part(const uint8_t* __restrict__ W, const float* __restrict__ row_scales,
++                                                 const __nv_bfloat16* __restrict__ X, float* __restrict__ part_vals,
++                                                 int32_t* __restrict__ part_ids, int K, int num_parts, int part,
++                                                 int r_lo, int r_hi, int b0) {
++  const int warp_id = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  float best_v[NB];
++  int32_t best_i[NB];
++#pragma unroll
++  for (int bi = 0; bi < NB; ++bi) {
++    best_v[bi] = -1e30f;
++    best_i[bi] = 0;
++  }
++  for (int row = r_lo + warp_id; row < r_hi; row += 4) {
++    float acc[NB];
++    ml5_fp8_dot_rows<NB>(reinterpret_cast<const uint4*>(W + (int64_t)row * K), X, K, b0, lane, acc);
++    const float sc = __ldg(row_scales + row);
++#pragma unroll
++    for (int bi = 0; bi < NB; ++bi) {
++      const float v = __bfloat162float(__float2bfloat16(warp_reduce_sum(acc[bi]) * sc));
++      if (lane == 0 && v > best_v[bi]) {
++        best_v[bi] = v;
++        best_i[bi] = row;
++      }
++    }
++  }
++  __shared__ float sw_v[NB][4];
++  __shared__ int32_t sw_i[NB][4];
++  if (lane == 0) {
++#pragma unroll
++    for (int bi = 0; bi < NB; ++bi) {
++      sw_v[bi][warp_id] = best_v[bi];
++      sw_i[bi][warp_id] = best_i[bi];
++    }
++  }
++  __syncthreads();
++  if (threadIdx.x < NB) {
++    const int bi = threadIdx.x;
++    float bv = sw_v[bi][0];
++    int32_t bi_id = sw_i[bi][0];
++    for (int w = 1; w < 4; ++w) {
++      if (sw_v[bi][w] > bv) { bv = sw_v[bi][w]; bi_id = sw_i[bi][w]; }
++    }
++    part_vals[(int64_t)(b0 + bi) * num_parts + part] = bv;
++    part_ids[(int64_t)(b0 + bi) * num_parts + part] = bi_id;
++  }
++}
++
+ extern "C" {
+ 
+ // FP8 E4M3 GEMV, one warp per output row, up to ML5_GEMV_ROWS rows of X per pass (grid.y covers more).
+@@ -90,7 +147,7 @@ __global__ void tf_ml5_fp8_gemm_n2(
+   }
+ }
+ 
+-// Fused FP8 LM-head + partial argmax (BT<=8 rows per block, 256 parts, zero register spill).
++// Fused FP8 LM-head + partial argmax, up to ML5_GEMV_ROWS rows of X per pass (grid = num_parts x passes).
+ __global__ void tf_ml5_fp8_lm_head_argmax_part(
+     const uint8_t* __restrict__ W,
+     const float* __restrict__ row_scales,
+@@ -100,85 +157,18 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
+     int B, int V, int K, int num_parts) {
+   ML5_PDL_ENTRY();
+   const int part = blockIdx.x;
+-  const int b0 = blockIdx.y * 8;
++  const int b0 = blockIdx.y * ML5_GEMV_ROWS;
+   if (part >= num_parts || b0 >= B) return;
+-  const int nb = (B - b0 < 8) ? (B - b0) : 8;
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+   const int rows_per_part = (V + num_parts - 1) / num_parts;
+   const int r_lo = part * rows_per_part;
+   const int r_hi = (r_lo + rows_per_part < V) ? (r_lo + rows_per_part) : V;
+-  const int k16 = K >> 4;
+-
+-  float best_v[8];
+-  int32_t best_i[8];
+-#pragma unroll
+-  for (int bi = 0; bi < 8; ++bi) {
+-    best_v[bi] = -1e30f;
+-    best_i[bi] = 0;
+-  }
+-
+-  for (int row = r_lo + warp_id; row < r_hi; row += 4) {
+-    const uint4* w_r = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-    for (int i = lane; i < k16; i += 32) {
+-      const uint4 wv = __ldg(w_r + i);
+-      const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wv);
+-      __half2 wh[8];
+-#pragma unroll
+-      for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
+-      for (int bi = 0; bi < nb; ++bi) {
+-        const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
+-        const uint4 xv0 = __ldg(x_vec + (i << 1));
+-        const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
+-        const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+-        const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+-        float a = acc[bi];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-          const float2 wf = __half22float2(wh[j]);
+-          const float2 xf = __bfloat1622float2(xp0[j]);
+-          a = fmaf(wf.x, xf.x, a);
+-          a = fmaf(wf.y, xf.y, a);
+-        }
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-          const float2 wf = __half22float2(wh[4 + j]);
+-          const float2 xf = __bfloat1622float2(xp1[j]);
+-          a = fmaf(wf.x, xf.x, a);
+-          a = fmaf(wf.y, xf.y, a);
+-        }
+-        acc[bi] = a;
+-      }
+-    }
+-    const float sc = __ldg(row_scales + row);
+-    for (int bi = 0; bi < nb; ++bi) {
+-      float v = __bfloat162float(__float2bfloat16(warp_reduce_sum(acc[bi]) * sc));
+-      if (lane == 0 && v > best_v[bi]) {
+-        best_v[bi] = v;
+-        best_i[bi] = row;
+-      }
+-    }
+-  }
+-
+-  __shared__ float sw_v[8][4];
+-  __shared__ int32_t sw_i[8][4];
+-  if (lane == 0) {
+-    for (int bi = 0; bi < nb; ++bi) {
+-      sw_v[bi][warp_id] = best_v[bi];
+-      sw_i[bi][warp_id] = best_i[bi];
+-    }
+-  }
+-  __syncthreads();
+-  if (threadIdx.x < nb) {
+-    const int bi = threadIdx.x;
+-    float bv = sw_v[bi][0];
+-    int32_t bi_id = sw_i[bi][0];
+-    for (int w = 1; w < 4; ++w) {
+-      if (sw_v[bi][w] > bv) { bv = sw_v[bi][w]; bi_id = sw_i[bi][w]; }
+-    }
+-    part_vals[(int64_t)(b0 + bi) * num_parts + part] = bv;
+-    part_ids[(int64_t)(b0 + bi) * num_parts + part] = bi_id;
++  switch (min(B - b0, ML5_GEMV_ROWS)) {
++#define ML5_GEMV_CASE(n) \
++  case n: ml5_lm_head_part<n>(W, row_scales, X, part_vals, part_ids, K, num_parts, part, r_lo, r_hi, b0); break;
++    ML5_GEMV_CASE(1) ML5_GEMV_CASE(2) ML5_GEMV_CASE(3) ML5_GEMV_CASE(4) ML5_GEMV_CASE(5) ML5_GEMV_CASE(6)
++    ML5_GEMV_CASE(7) ML5_GEMV_CASE(8) ML5_GEMV_CASE(9) ML5_GEMV_CASE(10) ML5_GEMV_CASE(11) ML5_GEMV_CASE(12)
++    ML5_GEMV_CASE(13) ML5_GEMV_CASE(14) ML5_GEMV_CASE(15) ML5_GEMV_CASE(16)
++#undef ML5_GEMV_CASE
+   }
+ }
+ 
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index a8e38d10f3..1433235140 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -320,7 +320,7 @@ fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUde
+     var pk = dim;
+     var pnp = LM_ARGMAX_PARTS;
+     var args1 = [_]?*anyopaque{ &pw, &psc, &px, &pv, &pi, &pb, &pvoc, &pk, &pnp };
+-    const gy: u32 = @intCast(@divTrunc(B + 7, 8));
++    const gy: u32 = @intCast(@divTrunc(B + types.GEMV_ROWS - 1, types.GEMV_ROWS));
+     try eng.cuda.launchOn(eng.stream, eng.k.fp8_lm_head_argmax_part, .{ @intCast(LM_ARGMAX_PARTS), gy, 1 }, .{ 128, 1, 1 }, 0, &args1);
+ 
+     var po = out_ids_ptr;
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 2643db889d..fd5655ff05 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -556,7 +556,7 @@ pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positio
+ /// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
+ pub const CUBLAS_MIN_ROWS = 16;
+ /// Rows of X per pass of the decode GEMVs (ML5_GEMV_ROWS).
+-const GEMV_ROWS = 16;
++pub const GEMV_ROWS = 16;
+ /// Output rows per warp in tf_ml5_mxfp4_moe_w1_grouped (ML5_W1_ROWS).
+ const W1_ROWS = 4;
+ /// Block size of tf_ml5_router_topk: one thread per expert.

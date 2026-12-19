@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:15:00 +0100
+Subject: [PATCH 43/70] fix: multiply BF16 GEMMs in 8192-row slices
+
+cuBLAS picks its BF16 algorithm, and so the rounding, per row count. With 16384-row prefill chunks the router logits of an 11.5K-token prompt came out in a different order than with the 8192-row chunks before, and the greedy reply changed. The BF16 GEMMs now run in 8192-row slices, which are exactly the old chunks, so every row is computed as before. The FP8 GEMMs give the same rows at every row count from 1024 to 16384.
+---
+ zig/src/families/mistral5/cuda_types.zig | 38 ++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 13 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 4edfbca7cc..663c9c7af4 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -713,22 +713,33 @@ fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y:
+ }
+ 
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (cublasRows(eng, B)) {
+-        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), false, eng.stream)) return;
+-    }
+-    var pw = w;
+-    var px = x;
+-    var py = y;
+-    var pb = B;
+-    var pn = N;
+-    var pk = K;
+-    var args = [_]?*anyopaque{ &pw, &px, &py, &pb, &pn, &pk };
+-    try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
++    try gemmBf16Rows(eng, w, x, y, B, N, K, .bf16);
+ }
+ 
++/// gemmBf16 with FP32 output.
+ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
++    try gemmBf16Rows(eng, w, x, y, B, N, K, .f32);
++}
++
++/// cuBLAS picks its BF16 algorithm, and with it the rounding, per row count. Longer chunks run in slices of the
++/// 8192-row chunks the engine prefilled in before 9edd5e1237, so every row comes out as it did then.
++const BF16_SLICE_ROWS: i32 = 8192;
++
++const Bf16Out = enum { bf16, f32 };
++
++fn gemmBf16Rows(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, out: Bf16Out) !void {
++    const out_bytes: u64 = if (out == .f32) 4 else 2;
++    var r: i32 = 0;
++    while (r < B) : (r += BF16_SLICE_ROWS) {
++        const rows = @min(BF16_SLICE_ROWS, B - r);
++        const ru: u64 = @intCast(r);
++        try gemmBf16Slice(eng, w, x + ru * @as(u64, @intCast(K)) * 2, y + ru * @as(u64, @intCast(N)) * out_bytes, rows, N, K, out);
++    }
++}
++
++fn gemmBf16Slice(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, out: Bf16Out) !void {
+     if (cublasRows(eng, B)) {
+-        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), true, eng.stream)) return;
++        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), out == .f32, eng.stream)) return;
+     }
+     var pw = w;
+     var px = x;
+@@ -737,7 +748,8 @@ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
+     var pn = N;
+     var pk = K;
+     var args = [_]?*anyopaque{ &pw, &px, &py, &pb, &pn, &pk };
+-    try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch_f32out, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
++    const f = if (out == .f32) eng.k.bf16_gemm_batch_f32out else eng.k.bf16_gemm_batch;
++    try eng.cuda.launchOn(eng.stream, f, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+ /// One normalized read of the wide streams: out = rms_norm(sigmoid(read_logit) . streams) * norm_w. With q set, the

@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:25:00 +0100
+Subject: [PATCH 39/70] feature: run the routed experts beside the mixer during
+ prefill
+
+The routed experts of a MoE layer read only the shortcut read of the wide
+streams, so in prefill chunks of 512 rows or more they now run on a second
+stream while the mixer and the shared expert run on the main one. The GDP
+recurrence uses 48 blocks and leaves most SMs free. The main stream gets
+the top priority so the mixer is not starved. M5_MOE_OVERLAP=0 turns it
+off. TTFT at 24000 words goes from 5.49 to 5.39 s.
+---
+ zig/src/families/mistral5/cuda_api.zig    | 35 +++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig | 61 ++++++++++++++++++++++-
+ zig/src/families/mistral5/cuda_types.zig  | 38 ++++++++++----
+ 3 files changed, 121 insertions(+), 13 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_api.zig b/zig/src/families/mistral5/cuda_api.zig
+index 91998b71cf..6dd10ee64d 100644
+--- a/zig/src/families/mistral5/cuda_api.zig
++++ b/zig/src/families/mistral5/cuda_api.zig
+@@ -7,6 +7,7 @@ pub const CUcontext = *anyopaque;
+ pub const CUmodule = *anyopaque;
+ pub const CUfunction = *anyopaque;
+ pub const CUstream = ?*anyopaque;
++pub const CUevent = ?*anyopaque;
+ pub const CUgraph = *anyopaque;
+ pub const CUgraphExec = *anyopaque;
+ pub const CUdeviceptr = u64;
+@@ -60,6 +61,12 @@ pub const Cuda = struct {
+     cuStreamCreate: *const fn (*CUstream, c_uint) callconv(.c) CUresult,
+     cuStreamDestroy_v2: *const fn (CUstream) callconv(.c) CUresult,
+     cuStreamSynchronize: *const fn (CUstream) callconv(.c) CUresult,
++    cuStreamWaitEvent: *const fn (CUstream, CUevent, c_uint) callconv(.c) CUresult,
++    cuStreamCreateWithPriority: *const fn (*CUstream, c_uint, c_int) callconv(.c) CUresult,
++    cuCtxGetStreamPriorityRange: *const fn (*c_int, *c_int) callconv(.c) CUresult,
++    cuEventCreate: *const fn (*CUevent, c_uint) callconv(.c) CUresult,
++    cuEventDestroy_v2: *const fn (CUevent) callconv(.c) CUresult,
++    cuEventRecord: *const fn (CUevent, CUstream) callconv(.c) CUresult,
+     cuStreamBeginCapture_v2: *const fn (CUstream, c_int) callconv(.c) CUresult,
+     cuStreamEndCapture: *const fn (CUstream, *CUgraph) callconv(.c) CUresult,
+     cuGraphInstantiateWithFlags: *const fn (*CUgraphExec, CUgraph, u64) callconv(.c) CUresult,
+@@ -109,6 +116,12 @@ pub const Cuda = struct {
+             .cuStreamCreate = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamCreate), "cuStreamCreate") orelse return error.MissingCudaSymbol,
+             .cuStreamDestroy_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamDestroy_v2), "cuStreamDestroy_v2") orelse return error.MissingCudaSymbol,
+             .cuStreamSynchronize = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamSynchronize), "cuStreamSynchronize") orelse return error.MissingCudaSymbol,
++            .cuStreamWaitEvent = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamWaitEvent), "cuStreamWaitEvent") orelse return error.MissingCudaSymbol,
++            .cuStreamCreateWithPriority = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamCreateWithPriority), "cuStreamCreateWithPriority") orelse return error.MissingCudaSymbol,
++            .cuCtxGetStreamPriorityRange = lib.lookup(@TypeOf(@as(Cuda, undefined).cuCtxGetStreamPriorityRange), "cuCtxGetStreamPriorityRange") orelse return error.MissingCudaSymbol,
++            .cuEventCreate = lib.lookup(@TypeOf(@as(Cuda, undefined).cuEventCreate), "cuEventCreate") orelse return error.MissingCudaSymbol,
++            .cuEventDestroy_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuEventDestroy_v2), "cuEventDestroy_v2") orelse return error.MissingCudaSymbol,
++            .cuEventRecord = lib.lookup(@TypeOf(@as(Cuda, undefined).cuEventRecord), "cuEventRecord") orelse return error.MissingCudaSymbol,
+             .cuStreamBeginCapture_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamBeginCapture_v2), "cuStreamBeginCapture_v2") orelse return error.MissingCudaSymbol,
+             .cuStreamEndCapture = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamEndCapture), "cuStreamEndCapture") orelse return error.MissingCudaSymbol,
+             .cuGraphInstantiateWithFlags = lib.lookup(@TypeOf(@as(Cuda, undefined).cuGraphInstantiateWithFlags), "cuGraphInstantiateWithFlags") orelse return error.MissingCudaSymbol,
+@@ -185,6 +198,28 @@ pub const Cuda = struct {
+         return s;
+     }
+ 
++    /// A stream whose blocks the scheduler places before those of default-priority streams.
++    pub fn createUrgentStream(self: *const Cuda) !CUstream {
++        var least: c_int = 0;
++        var greatest: c_int = 0;
++        try check(self.cuCtxGetStreamPriorityRange(&least, &greatest));
++        var s: CUstream = null;
++        try check(self.cuStreamCreateWithPriority(&s, 1, greatest));
++        return s;
++    }
++
++    pub fn createEvent(self: *const Cuda) !CUevent {
++        var e: CUevent = null;
++        try check(self.cuEventCreate(&e, 2)); // CU_EVENT_DISABLE_TIMING
++        return e;
++    }
++
++    /// Work queued on `waiter` from now on starts only after everything queued so far on `signaler`.
++    pub fn streamWait(self: *const Cuda, waiter: CUstream, signaler: CUstream, ev: CUevent) !void {
++        try check(self.cuEventRecord(ev, signaler));
++        try check(self.cuStreamWaitEvent(waiter, ev, 0));
++    }
++
+     pub fn syncStream(self: *const Cuda, s: CUstream) !void {
+         try check(self.cuStreamSynchronize(s));
+     }
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 491ab1af83..52ac16d0b9 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -25,6 +25,32 @@ pub const MTP_DEPTH = mtp_mod.MTP_DEPTH;
+ pub const VERIFY_K = mtp_mod.VERIFY_K;
+ pub const MAX_VERIFY_SEQS = mtp_mod.MAX_VERIFY_SEQS;
+ 
++/// Prefill chunks from this many rows run the routed experts on the side lane.
++const MOE_OVERLAP_MIN_ROWS = 512;
++
++/// A second stream for the routed experts of a MoE layer. They read only the shortcut read of the wide streams, so
++/// they run while the mixer and the shared expert run on the main stream; the GDP recurrence alone leaves most of
++/// the GPU idle. The lane has its own cuBLAS handle and quantized-input buffers.
++const SideLane = struct {
++    stream: CUstream,
++    cublas: cublas_mod.CublasLt,
++    fork: cuda_api.CUevent,
++    join: cuda_api.CUevent,
++
++    /// max_k: the widest input the routed experts quantize (the down projection's, the model dim).
++    fn init(cuda: *const Cuda, max_k: usize) !?SideLane {
++        const clt = cublas_mod.CublasLt.tryInit(cuda, MAX_PREFILL_CHUNK, max_k) orelse return null;
++        return .{ .stream = try cuda.createStream(), .cublas = clt, .fork = try cuda.createEvent(), .join = try cuda.createEvent() };
++    }
++
++    fn deinit(self: *SideLane, cuda: *const Cuda) void {
++        self.cublas.deinit(cuda);
++        _ = cuda.cuEventDestroy_v2(self.fork);
++        _ = cuda.cuEventDestroy_v2(self.join);
++        _ = cuda.cuStreamDestroy_v2(self.stream);
++    }
++};
++
+ pub const Engine = struct {
+     a: Allocator,
+     cuda: Cuda,
+@@ -56,6 +82,8 @@ pub const Engine = struct {
+     verify_sampled_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
+     mtp: mtp_mod.MtpRuntime = .{},
+     cublas: ?cublas_mod.CublasLt = null,
++    /// M5_MOE_OVERLAP=0 keeps every MoE layer on the main stream, for A/B runs.
++    side: ?SideLane = null,
+     prefix: prefix_mod.PrefixCache = .{},
+     allocs: std.ArrayList(CUdeviceptr) = .empty,
+ 
+@@ -130,7 +158,9 @@ pub const Engine = struct {
+         var cuda = try Cuda.init(0);
+         if (std.c.getenv("M5_PDL")) |v| cuda.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+         errdefer cuda.deinit();
+-        const stream = try cuda.createStream();
++        // Urgent, so the mixer kernels get SMs ahead of the routed experts on the side lane: about 2% faster
++        // prefill than the reverse or equal priorities.
++        const stream = try cuda.createUrgentStream();
+ 
+         const cubin = try std.Io.Dir.cwd().readFileAlloc(io, cubin_path, a, .limited(16 << 20));
+         defer a.free(cubin);
+@@ -194,6 +224,8 @@ pub const Engine = struct {
+         try mtp_mod.allocRuntime(&self);
+         if (std.c.getenv("M5_DRAFT_VOCAB")) |p| try mtp_mod.loadDraftVocab(&self, io, std.mem.span(p));
+         self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
++        const overlap = if (std.c.getenv("M5_MOE_OVERLAP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++        if (self.cublas != null and overlap) self.side = try SideLane.init(&self.cuda, self.cfg.dim);
+         self.prefix = try prefix_mod.PrefixCache.init(&self);
+         if (std.c.getenv("M5_MTP_DEPTH")) |v| {
+             self.mtp_max_depth = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpDepth;
+@@ -207,6 +239,7 @@ pub const Engine = struct {
+     pub fn deinit(self: *Engine) void {
+         self.prefix.deinit(self.a);
+         if (self.cublas) |*clt| clt.deinit(&self.cuda);
++        if (self.side) |*side| side.deinit(&self.cuda);
+         for (self.verify_sampled_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+@@ -337,6 +370,7 @@ pub const Engine = struct {
+         }
+ 
+         var streams = types.WideStreams{ .B = B };
++        const side: ?*SideLane = if (B >= MOE_OVERLAP_MIN_ROWS and self.side != null) &self.side.? else null;
+         for (self.layers) |*l| {
+             const has_mixer = (l.spec.mixer != null);
+             if (l.spec.ffn == .moe and has_mixer) {
+@@ -345,6 +379,9 @@ pub const Engine = struct {
+                 if (l.spec.ffn == .moe) try streams.readNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf);
+                 if (has_mixer) try streams.readNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
+             }
++            const routed_side = if (l.spec.ffn == .moe) side else null;
++            var routed_scale: ?types.PendingScale = null;
++            if (routed_side) |lane| routed_scale = try self.forkRouted(lane, &l.moe, B, dim);
+             if (l.spec.mixer) |mixer| {
+                 const scale = switch (mixer) {
+                     .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
+@@ -362,7 +399,13 @@ pub const Engine = struct {
+                         break :blk try types.gemmFp8Deferred(self, l.dense_ffn.w2, self.dense_inter, self.ffn_out, B, dim, inter);
+                     },
+                     .moe => blk: {
+-                        try self.recordMoeWeights(&l.moe, B, dim);
++                        try types.recordMoeShared(self, &l.moe, B, dim);
++                        if (routed_side) |lane| {
++                            try self.cuda.streamWait(self.stream, lane.stream, lane.join);
++                        } else {
++                            routed_scale = try types.recordMoeRouted(self, &l.moe, B, dim);
++                        }
++                        try types.combineMoe(self, routed_scale, B, dim);
+                         break :blk null;
+                     },
+                     else => null,
+@@ -545,6 +588,20 @@ pub const Engine = struct {
+         return types.gemmFp8Deferred(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
+     }
+ 
++    /// Queues the routed experts on the side lane after everything queued so far on the main stream (which produced
++    /// shortcut_buf). The main stream must wait on lane.join before it reads routed_out.
++    fn forkRouted(self: *Engine, lane: *SideLane, m: *const types.MoeWeights, B: i32, dim: i32) !?types.PendingScale {
++        try self.cuda.streamWait(lane.stream, self.stream, lane.fork);
++        const main = self.stream;
++        self.stream = lane.stream;
++        std.mem.swap(cublas_mod.CublasLt, &self.cublas.?, &lane.cublas);
++        defer {
++            std.mem.swap(cublas_mod.CublasLt, &self.cublas.?, &lane.cublas);
++            self.stream = main;
++        }
++        return types.recordMoeRouted(self, m, B, dim);
++    }
++
+     pub fn recordMoeWeights(self: *Engine, m: *const types.MoeWeights, B: i32, dim: i32) !void {
+         return types.recordMoeWeights(self, m, B, dim);
+     }
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 5ae0a9f590..5aa33032da 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -862,14 +862,38 @@ fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+     try eng.cuda.launchOn(eng.stream, eng.k.clamped_relu2, .{ @intCast(@divTrunc(n + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
++/// The whole MoE block on one stream: ffn_out = shared expert(ffn_in) + routed experts(shortcut_buf).
+ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
++    try recordMoeShared(self, m, B, dim);
++    try combineMoe(self, try recordMoeRouted(self, m, B, dim), B, dim);
++}
++
++/// shared_out = shared expert(ffn_in).
++pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
++    const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
++    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
++    try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
++}
++
++/// ffn_out = shared_out + routed_out, applying the dequant scales routed_out still needs.
++pub fn combineMoe(self: anytype, routed_scale: ?PendingScale, B: i32, dim: i32) !void {
++    var pa = self.shared_out;
++    var po = self.ffn_out;
++    if (routed_scale) |pending| return pending.launch(self, self.k.epilogue_scale_add_bf16, self.routed_out, B, dim, &.{ &pa, &po });
++    var pb = self.routed_out;
++    var pn: i64 = @as(i64, B) * dim;
++    var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
++    try self.cuda.launchOn(self.stream, self.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++}
++
++/// routed_out = routed experts(shortcut_buf). Reads nothing the mixer or the shared expert writes, so it can run
++/// beside them. Returns the dequant scales routed_out still needs (see gemmFp8Deferred).
++pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !?PendingScale {
+     const E: i32 = @intCast(self.cfg.moe.num_experts);
+     const topk: i32 = @intCast(self.cfg.moe.num_experts_per_tok);
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+     const latent: i32 = @intCast(self.cfg.moe.expert_latent_dim);
+ 
+-    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
+-    try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
+     try gemmF32(self, m.gate, self.shortcut_buf, self.router_logits, B, E, dim);
+     {
+         var pl = self.router_logits;
+@@ -1015,13 +1039,5 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+         var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
+         try self.cuda.launchOn(self.stream, self.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+-    var pa = self.shared_out;
+-    var po = self.ffn_out;
+-    if (try gemmFp8Deferred(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent)) |pending| {
+-        return pending.launch(self, self.k.epilogue_scale_add_bf16, self.routed_out, B, dim, &.{ &pa, &po });
+-    }
+-    var pb = self.routed_out;
+-    var pn: i64 = @as(i64, B) * dim;
+-    var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
+-    try self.cuda.launchOn(self.stream, self.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    return gemmFp8Deferred(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent);
+ }

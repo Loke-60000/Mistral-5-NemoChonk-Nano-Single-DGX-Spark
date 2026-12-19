@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:15:00 +0100
+Subject: [PATCH 20/70] fix: let the host start the next round while the MTP
+ catch-up runs
+
+---
+ zig/src/families/mistral5/cuda_mtp.zig | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 0da287da30..a8e38d10f3 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -574,7 +574,6 @@ pub fn forwardMtpBatch(
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
+         try writeMtpKv(self, self.mtp.h_cur, @intCast(r_cnt));
+-        try self.cuda.syncStream(self.stream);
+     }
+ }
+ 
+@@ -692,6 +691,5 @@ pub fn forwardMtpSampled(
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
+         try writeMtpKv(self, self.mtp.h_cur, @intCast(r_cnt));
+-        try self.cuda.syncStream(self.stream);
+     }
+ }

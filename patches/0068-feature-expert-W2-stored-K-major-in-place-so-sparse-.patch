@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:10:00 +0100
+Subject: [PATCH 68/70] feature: expert W2 stored K-major in place, so sparse
+ decode W2 is on by default with no extra memory
+
+Prefill reads the same copy through tf_ml5_mxfp4_moe_w2_pf_kmajor, which transposes 8x8 nibble blocks in registers
+into the smem layout gemm_pf already uses, so every MMA and output byte stays the same. Byte-identical to w2_pf on
+27 routing files and on all reply hashes. Server memory 78.9 GB as before (the copy cost 24 GB). Decode greedy x1
+49.0 -> 52.5, x4 114.3 -> 131.8, x8 173.7 -> 193.0 tok/s. Prefill 1500 words -1.8%, 6000 +0.1%, 24000 +0.6% time.
+M5_W2_SPARSE=0 keeps the N-major layout.
+---
+ zig/kernels/cuda/mistral5_moe_pf.cuh      | 150 +++++++++++++++++++---
+ zig/src/families/mistral5/cuda_engine.zig |  17 ++-
+ zig/src/families/mistral5/cuda_types.zig  |  39 +++---
+ 3 files changed, 165 insertions(+), 41 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_pf.cuh b/zig/kernels/cuda/mistral5_moe_pf.cuh
+index c8c570893e..a05bb351d4 100644
+--- a/zig/kernels/cuda/mistral5_moe_pf.cuh
++++ b/zig/kernels/cuda/mistral5_moe_pf.cuh
+@@ -103,7 +103,10 @@ __device__ __forceinline__ void band_tile(int& tile, int& n_blk) {
+ // (PFA > 0), PF stages per prefetch, PF to 2 PF stages ahead; the prefetches need no smem or registers. WQ = 2
+ // reads 64 bytes of each weight row per load (two stages) into a 3-slot ring; the next pair is loaded in the last
+ // stage of the current one. Outputs are stored with st.global.cs. K a multiple of 64 * WQ and of 128.
+-template <bool W2, int WQ, int G, int PFW, int PFA>
++// KM: W2 codes [E][K][N / 2] and scales [E][K / 32][N] (the layout tf_ml5_mxfp4_moe_w2_sparse reads). Weight blocks
++// go through registers, are transposed to the N-major bytes a stage reads and stored after the current stage's
++// MMAs, so smem, the B fragments and every MMA are the same as for N-major codes.
++template <bool W2, int WQ, int G, int PFW, int PFA, bool KM = false>
+ __device__ __forceinline__ void gemm_pf(
+     SmemPf<WQ>& sm, const __nv_bfloat16* __restrict__ A, const uint8_t* __restrict__ codes,
+     const uint8_t* __restrict__ scales, const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
+@@ -114,6 +117,7 @@ __device__ __forceinline__ void gemm_pf(
+   constexpr int BK = 64, WS = WQ + 1;
+   constexpr int MI = 8, NJ = 2, TSB = 16 * BK * 2;
+   constexpr int CH = BK / 8, ROW_STEP = THREADS / CH, A_PER = BM * CH / THREADS;
++  static_assert(!KM || (W2 && WQ == 2 && BN == 128 && THREADS == 256), "K-major loads cover 128 x 128 per group");
+ 
+   int tile_id, n_blk;
+   band_tile<G>(tile_id, n_blk);
+@@ -142,19 +146,34 @@ __device__ __forceinline__ void gemm_pf(
+   __syncthreads();
+ 
+   const int a_chunk = tid % CH;
+-  const uint8_t* w_tile = codes + ((int64_t)e * N + n_block) * (K >> 1);
+-  const uint8_t* sc_src = scales + ((int64_t)e * N + n_block + (tid & (BN - 1))) * nbk32;
++  // Bytes between consecutive weight rows: N-major rows are outputs, K-major rows are K indices.
++  const int64_t w_row = KM ? (N >> 1) : (K >> 1);
++  const uint8_t* w_tile = KM ? codes + (int64_t)e * K * (N >> 1) + (n_block >> 1) : codes + ((int64_t)e * N + n_block) * (K >> 1);
++  const uint8_t* sc_src = KM ? scales + ((int64_t)e * nbk32 + (tid >> 7) * 2) * N + n_block + (tid & (BN - 1))
++                             : scales + ((int64_t)e * N + n_block + (tid & (BN - 1))) * nbk32;
+ 
+-  // Threads 0-127 prefetch weight row tid, threads 128-255 A row tid - 128: stages [s0, min(s1, n_kb)).
++  // Threads 0-127 prefetch weight row tid (KM: thread 0 the CTA's share), threads 128-255 A row tid - 128: stages
++  // [s0, min(s1, n_kb)).
+   auto prefetch = [&](int pf, int s0, int s1) {
+     s1 = s1 < n_kb ? s1 : n_kb;
+     if (s0 >= s1) return;
+-    const bool w_row = tid < BN;
+-    if (pf == PFW && w_row) {
+-      const uint8_t* p = w_tile + (int64_t)tid * (K >> 1) + s0 * (BK / 2);
+-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"((s1 - s0) * (BK / 2)) : "memory");
++    const bool w_thread = tid < BN;
++    if (pf == PFW && w_thread) {
++      if (KM) {
++        // K rows s0 * BK .. s1 * BK of the expert are one contiguous range over all N; the N / BN CTAs of a tile
++        // each prefetch their share with one instruction (the address must be warp-uniform, so per-row prefetches
++        // are issued one lane at a time and cost more than the loads they hide).
++        if (tid == 0) {
++          const int64_t part = (int64_t)(s1 - s0) * BK * (N >> 1) / (N / BN);
++          const uint8_t* p = codes + ((int64_t)e * K + s0 * BK) * (N >> 1) + n_blk * part;
++          asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"((uint32_t)part) : "memory");
++        }
++      } else {
++        const uint8_t* p = w_tile + (int64_t)tid * w_row + s0 * (BK / 2);
++        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"((s1 - s0) * (BK / 2)) : "memory");
++      }
+     }
+-    if (pf == PFA && !w_row) {
++    if (pf == PFA && !w_thread) {
+       const int ar = sm.arow[tid - BN];
+       if (ar >= 0) {
+         const __nv_bfloat16* p = A + (int64_t)ar * K + s0 * BK;
+@@ -173,7 +192,7 @@ __device__ __forceinline__ void gemm_pf(
+       const bool ok = ar >= 0;
+       cp_async16(&sm.x[st][r][(a_chunk ^ (r & 7)) * 8], A + (int64_t)(ok ? ar : 0) * K + kb * BK + a_chunk * 8, ok);
+     }
+-    if (tid < BN) cp_async4(&sm.sc[st][tid][0], sc_src + ((kb * (BK / 32)) & ~3), true);
++    if (!KM && tid < BN) cp_async4(&sm.sc[st][tid][0], sc_src + ((kb * (BK / 32)) & ~3), true);
+   };
+   // Weight stages g * WQ .. g * WQ + WQ - 1: WQ * 32 contiguous bytes of each row, consecutive threads on
+   // consecutive 16-byte chunks (WQ = 1: one 32-byte piece per stage).
+@@ -184,10 +203,82 @@ __device__ __forceinline__ void gemm_pf(
+       const int row = c / (2 * WQ), p = c % (2 * WQ);
+       const int k = g * WQ + (p >> 1);
+       cp_async16(&sm.w[k % WS][row][((p & 1) ^ ((row >> 2) & 1)) * 16],
+-                 w_tile + (int64_t)row * (K >> 1) + g * (WQ * 32) + p * 16, true);
++                 w_tile + (int64_t)row * w_row + g * (WQ * 32) + p * 16, true);
+     }
+   };
+ 
++  // K-major group g holds K rows 128 g .. 128 g + 127. Threads 0-127 each load an 8 K x 16 output block (8-byte
++  // loads, so a warp reads 4 whole 64-byte row pieces per load) and store it as two 8 x 8 blocks; every thread
++  // loads two scale bytes, blocks 4 g + 2 (tid >> 7) and the next one of output tid & 127, kept in sc[g & 1] (stage
++  // kb reads bytes 2 (kb & 1) and 2 (kb & 1) + 1). Wider loads by fewer threads, or 4-byte loads by all, are slower.
++  const int km_ng = lane & 7, km_kg = (warp & 3) * 4 + (lane >> 3);
++  uint2 km_w[8];
++  uint32_t km_sc = 0;
++  auto km_fetch = [&](int g) {
++    if (tid < 128) {
++      const uint8_t* p = w_tile + (int64_t)(g * 128 + km_kg * 8) * w_row + km_ng * 8;
++#pragma unroll
++      for (int i = 0; i < 8; ++i) km_w[i] = __ldg(reinterpret_cast<const uint2*>(p + i * w_row));
++    }
++    const uint8_t* s = sc_src + (int64_t)g * 4 * N;
++    km_sc = s[0] | (uint32_t)s[N] << 8;
++  };
++  // One 8 K x 8 output block: row i of wv holds K 8 kg + i of outputs 8 ng .. 8 ng + 7 (low nibble the even one).
++  auto km_block = [&](int g, const uint32_t (&wv)[8], int ng, int kg) {
++    // ev / od byte b: output 2b / 2b + 1, K pair j (low nibble the even K); a 4 x 4 byte transpose then gives the
++    // N-major word of each output.
++    uint32_t ev[4], od[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const uint32_t a = wv[2 * j], b = wv[2 * j + 1];
++      ev[j] = (a & 0x0F0F0F0Fu) | ((b & 0x0F0F0F0Fu) << 4);
++      od[j] = ((a >> 4) & 0x0F0F0F0Fu) | (b & 0xF0F0F0F0u);
++    }
++    auto transpose = [](uint32_t (&v)[4]) {
++      const uint32_t t0 = ml5_prmt(v[0], v[1], 0x5140), t1 = ml5_prmt(v[0], v[1], 0x7362);
++      const uint32_t t2 = ml5_prmt(v[2], v[3], 0x5140), t3 = ml5_prmt(v[2], v[3], 0x7362);
++      v[0] = ml5_prmt(t0, t2, 0x5410);
++      v[1] = ml5_prmt(t0, t2, 0x7632);
++      v[2] = ml5_prmt(t1, t3, 0x5410);
++      v[3] = ml5_prmt(t1, t3, 0x7632);
++    };
++    transpose(ev);
++    transpose(od);
++    // Store i writes output row (i + rot) & 7, rot = ng & 7: the 8 lanes of a warp that share kg then hit 8
++    // different rows, and with the half swap the warp's 32 stores fall in 32 banks.
++    uint32_t v[8] = {ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3]};
++    const int rot = ng & 7;
++#pragma unroll
++    for (int sh = 1; sh < 8; sh <<= 1) {
++      const bool on = rot & sh;
++      uint32_t t[8];
++#pragma unroll
++      for (int i = 0; i < 8; ++i) t[i] = on ? v[(i + sh) & 7] : v[i];
++#pragma unroll
++      for (int i = 0; i < 8; ++i) v[i] = t[i];
++    }
++    const int slot = (g * WQ + (kg >> 3)) % WS, kw = kg & 7;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const int row = ng * 8 + ((i + rot) & 7);
++      const int word = (((kw >> 2) ^ ((row >> 2) & 1)) << 2) | (kw & 3);
++      *reinterpret_cast<uint32_t*>(&sm.w[slot][row][word * 4]) = v[i];
++    }
++  };
++  auto km_store = [&](int g) {
++    if (tid < 128) {
++      uint32_t lo[8], hi[8];
++#pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        lo[i] = km_w[i].x;
++        hi[i] = km_w[i].y;
++      }
++      km_block(g, lo, 2 * km_ng, km_kg);
++      km_block(g, hi, 2 * km_ng + 1, km_kg);
++    }
++    *reinterpret_cast<uint16_t*>(&sm.sc[g & 1][tid & (BN - 1)][(tid >> 7) * 2]) = (uint16_t)km_sc;
++  };
++
+   float acc[MI][NJ][4];
+ #pragma unroll
+   for (int i = 0; i < MI; ++i)
+@@ -206,7 +297,12 @@ __device__ __forceinline__ void gemm_pf(
+   const int a_lane = (lane & 15) * BK * 2 + (hi ^ (x & 1)) * 16;
+ 
+   load_a(0, 0);
+-  load_w(0);
++  if (KM) {
++    km_fetch(0);
++    km_store(0);
++  } else {
++    load_w(0);
++  }
+   cp_async_commit();
+ 
+   for (int kb = 0; kb < n_kb; ++kb) {
+@@ -216,9 +312,13 @@ __device__ __forceinline__ void gemm_pf(
+     // last stage of a group the next group's WQ slots are free.
+     if (PFW > 0 && kb > 0 && kb % PFW == 0) prefetch(PFW, kb + PFW, kb + 2 * PFW);
+     if (PFA > 0 && PFA != PFW && kb > 0 && kb % PFA == 0) prefetch(PFA, kb + PFA, kb + 2 * PFA);
+-    if (kb + 1 < n_kb) {
+-      load_a((kb + 1) & 1, kb + 1);
+-      if ((kb + 1) % WQ == 0) load_w((kb + 1) / WQ);
++    const bool next_group = kb + 1 < n_kb && (kb + 1) % WQ == 0;
++    if (kb + 1 < n_kb) load_a((kb + 1) & 1, kb + 1);
++    if (next_group) {
++      if (KM)
++        km_fetch((kb + 1) / WQ);
++      else
++        load_w((kb + 1) / WQ);
+     }
+     cp_async_commit();
+ 
+@@ -226,7 +326,8 @@ __device__ __forceinline__ void gemm_pf(
+     const uint8_t* wrow = &sm.w[kb % WS][n_warp + gid][0];
+     const uint8_t* half0 = wrow + half_swap * 16;
+     const uint8_t* half1 = wrow + (half_swap ^ 1) * 16;
+-    const uint8_t* scp = &sm.sc[kb & 1][n_warp + gid][(kb * (BK / 32)) & 3];
++    const uint8_t* scp = KM ? &sm.sc[(kb >> 1) & 1][n_warp + gid][(kb & 1) * 2]
++                            : &sm.sc[kb & 1][n_warp + gid][(kb * (BK / 32)) & 3];
+     auto stage = [&](auto mt) {
+       k64_stage_t<MI, NJ, decltype(mt)::value, TSB, 2, 4>(acc, a, ax, half0, half1, scp, sel_tg);
+     };
+@@ -241,6 +342,7 @@ __device__ __forceinline__ void gemm_pf(
+       case 8: stage(IntC<8>{}); break;
+       default: break;
+     }
++    if (KM && next_group) km_store((kb + 1) / WQ);
+   }
+ 
+ #pragma unroll
+@@ -306,4 +408,20 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_pf(
+                                         0.0f, 0.0f);
+ }
+ 
++// tf_ml5_mxfp4_moe_w2_pf on K-major codes [E][K][N / 2] and scales [E][K / 32][N], with the same output bytes.
++// Grid (N / 128, max_tiles), block 256, static smem.
++__global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_pf_kmajor(
++    const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ w2_codes_k,
++    const uint8_t* __restrict__ w2_scales_k, const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot, const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start, const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles, const float* __restrict__ top_weights, float* __restrict__ out_f32,
++    int topk, int N, int K) {
++  ML5_PDL_ENTRY();
++  __shared__ __align__(128) ml5_moe_tc::SmemPf<2> sm;
++  ml5_moe_tc::gemm_pf<true, 2, 0, 4, 4, true>(sm, inter, w2_codes_k, w2_scales_k, sorted_tok, sorted_slot, tile_expert,
++                                              tile_start, tile_cnt, d_num_tiles, top_weights, nullptr, out_f32, topk, N,
++                                              K, 0.0f, 0.0f);
++}
++
+ }  // extern "C"
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 9d946c3131..cfd9459868 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -245,14 +245,17 @@ pub const Engine = struct {
+         }
+         try mtp_mod.preallocExperts(&self);
+         try types.loadShards(&self, io, dir);
+-        // M5_W2_SPARSE=1: decode W2 skips zero activations through a K-major copy of every expert W2 (about 24 GB more;
+-        // same bytes out). The kernel is written for expert hidden 4096 and latent a multiple of 256.
+-        if (std.c.getenv("M5_W2_SPARSE")) |v| if (v[0] == '1') {
+-            if (hidden_e != 4096 or latent % 256 != 0) return error.UnsupportedSparseW2Shape;
+-            for (self.layers) |*l| if (l.spec.ffn == .moe) try l.moe.addSparseW2(&self);
+-            try self.mtp.w.moe.addSparseW2(&self);
++        // Expert W2 goes K-major in place, so decode W2 skips the weight rows of zero activations (most of them after
++        // the clamped ReLU^2) and prefill reads the same copy; same bytes out. The kernels are written for expert
++        // hidden 4096 and latent a multiple of 256. M5_W2_SPARSE=0 keeps the N-major layout.
++        const w2_sparse = if (std.c.getenv("M5_W2_SPARSE")) |v| v[0] != '0' else true;
++        if (w2_sparse and hidden_e == 4096 and latent % 256 == 0) {
++            const tmp = try self.cuda.alloc(E * latent * (hidden_e / 2 + hidden_e / 32));
++            defer self.cuda.free(tmp);
++            for (self.layers) |*l| if (l.spec.ffn == .moe) try l.moe.makeW2Kmajor(&self, tmp);
++            try self.mtp.w.moe.makeW2Kmajor(&self, tmp);
+             try self.cuda.sync();
+-        };
++        }
+         try types.allocRuntimeBuffers(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+         try mtp_mod.allocRuntime(&self);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 5283e06f5c..d4bfd47237 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -97,6 +97,7 @@ pub const Kernels = struct {
+     mxfp4_moe_w2_tc: CUfunction,
+     mxfp4_moe_w1_pf: CUfunction,
+     mxfp4_moe_w2_pf: CUfunction,
++    mxfp4_moe_w2_pf_kmajor: CUfunction,
+     gdp_chain_fused: CUfunction,
+     gdp_conv1d_silu_prefill: CUfunction,
+     gdp_conv1d_save_state: CUfunction,
+@@ -153,6 +154,7 @@ pub const Kernels = struct {
+             .mxfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc"),
+             .mxfp4_moe_w1_pf = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_pf"),
+             .mxfp4_moe_w2_pf = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_pf"),
++            .mxfp4_moe_w2_pf_kmajor = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_pf_kmajor"),
+             .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+             .gdp_conv1d_silu_prefill = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_prefill"),
+             .gdp_conv1d_save_state = try c.getFn(mod, "tf_ml5_gdp_conv1d_save_state"),
+@@ -227,27 +229,28 @@ pub const MoeWeights = struct {
+     w1_scales: CUdeviceptr = 0,
+     w2_codes: CUdeviceptr = 0,
+     w2_scales: CUdeviceptr = 0,
+-    /// W2 laid out K-major for decode (M5_W2_SPARSE): a zero activation skips a whole weight row. 0 when off.
+-    w2_codes_k: CUdeviceptr = 0,
+-    w2_scales_k: CUdeviceptr = 0,
++    /// W2 codes [E][K][N / 2] and scales [E][K / 32][N] instead of [E][N][K / 2] and [E][N][K / 32]: decode W2
++    /// then skips the weight row of every zero activation (tf_ml5_mxfp4_moe_w2_sparse), prefill reads the same copy.
++    w2_kmajor: bool = false,
+ 
+-    /// Builds the K-major W2 copy that tf_ml5_mxfp4_moe_w2_sparse reads.
+-    pub fn addSparseW2(m: *MoeWeights, eng: anytype) !void {
++    /// Re-lays W2 K-major in place; tmp holds one layer's N-major codes and scales while they are rewritten.
++    pub fn makeW2Kmajor(m: *MoeWeights, eng: anytype, tmp: CUdeviceptr) !void {
+         const E: usize = eng.cfg.moe.num_experts;
+         const N: usize = eng.cfg.moe.expert_latent_dim;
+         const K: usize = eng.cfg.moe.expert_hidden_dim;
+-        m.w2_codes_k = try eng.trackAlloc(E * K * (N / 2));
+-        m.w2_scales_k = try eng.trackAlloc(E * (K / 32) * N);
+-        var pc = m.w2_codes;
+-        var ps = m.w2_scales;
+-        var pck = m.w2_codes_k;
+-        var psk = m.w2_scales_k;
++        const n_codes = E * N * (K / 2);
++        try eng.cuda.dtodAsync(tmp, m.w2_codes, n_codes, null);
++        try eng.cuda.dtodAsync(tmp + n_codes, m.w2_scales, E * N * (K / 32), null);
++        var pc = tmp;
++        var ps = tmp + n_codes;
++        var pck = m.w2_codes;
++        var psk = m.w2_scales;
+         var pe: i32 = @intCast(E);
+         var pn: i32 = @intCast(N);
+         var pk: i32 = @intCast(K);
+         var args = [_]?*anyopaque{ &pc, &ps, &pck, &psk, &pe, &pn, &pk };
+-        const n_bytes = E * K * (N / 2);
+-        try eng.cuda.launch(eng.k.mxfp4_to_kmajor, .{ @intCast((n_bytes + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        try eng.cuda.launch(eng.k.mxfp4_to_kmajor, .{ @intCast((n_codes + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        m.w2_kmajor = true;
+     }
+ };
+ 
+@@ -1246,7 +1249,8 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var pn = latent;
+                 var pk = hidden_e;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-                try self.cuda.launchOn(self.stream, if (pf_shape) self.k.mxfp4_moe_w2_pf else self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                const w2 = if (m.w2_kmajor) self.k.mxfp4_moe_w2_pf_kmajor else if (pf_shape) self.k.mxfp4_moe_w2_pf else self.k.mxfp4_moe_w2_tc;
++                try self.cuda.launchOn(self.stream, w2, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+             if (!fused_tail) {
+                 var pin = self.moe_partials;
+@@ -1281,10 +1285,9 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_grouped, .{ @intCast(@divTrunc(hidden_e + 4 * W1_ROWS - 1, 4 * W1_ROWS)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
+             }
+             {
+-                const sparse = m.w2_codes_k != 0;
+                 var px = self.moe_inter;
+-                var pc = if (sparse) m.w2_codes_k else m.w2_codes;
+-                var ps = if (sparse) m.w2_scales_k else m.w2_scales;
++                var pc = m.w2_codes;
++                var ps = m.w2_scales;
+                 var pst = self.moe_sorted_tok;
+                 var pss = self.moe_sorted_slot;
+                 var pte = self.moe_tile_expert;
+@@ -1296,7 +1299,7 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var pn = latent;
+                 var pk = hidden_e;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk };
+-                if (sparse) {
++                if (m.w2_kmajor) {
+                     try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_sparse, .{ @intCast(@divExact(latent, 256)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+                 } else {
+                     try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_grouped, .{ @intCast(@divTrunc(latent + 3, 4)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);

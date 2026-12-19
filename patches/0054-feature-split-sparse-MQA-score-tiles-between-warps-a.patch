@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:50:00 +0100
+Subject: [PATCH 54/70] feature: split sparse MQA score tiles between warps and
+ store V row-major
+
+---
+ zig/kernels/cuda/mistral5_mqa_tc.cuh     | 75 +++++++++++++-----------
+ zig/src/families/mistral5/cuda_types.zig |  2 +-
+ 2 files changed, 41 insertions(+), 36 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+index c981c04f3f..13d7553604 100644
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -3,11 +3,12 @@
+ 
+ extern "C" {
+ 
+-// 4 query pairs per block (grid=(B+7)/8, block=512, 91488 bytes of dynamic shared memory). A warp owns one query
+-// and one half of the 256 output dims; both warps of a query compute the same 16x16 score tile over all 256 dims,
+-// so their softmax state is identical. Each pair runs 16-key tiles from its own window start; the block converts
+-// one sliding FP8 window per step that covers all four pairs' tiles. All rows of a block must belong to one slot
+-// (prefill chunks). The caller must check 16 x 256.
++// 4 query pairs per block (grid=(B+7)/8, block=512, 99008 bytes of dynamic shared memory). A warp owns one query
++// and one half of the 256 output dims. Each warp of a query computes one 8-key half of the 16x16 score tile over
++// all 256 dims and the two swap halves through shared memory, so both hold the same tile bits and run the same
++// softmax. Each pair runs 16-key tiles from its own window start; the block converts one sliding FP8 window per
++// step that covers all four pairs' tiles. K and V are both stored row-major; P.V reads V fragments with
++// ldmatrix.trans. All rows of a block must belong to one slot (prefill chunks). The caller must check 16 x 256.
+ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+     const __nv_bfloat16* __restrict__ Q,
+     const uint8_t* __restrict__ k_pool,
+@@ -24,13 +25,13 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+   constexpr int HD = 256;
+   constexpr int NH = 16;
+   constexpr int W = BKV + 2 * (NP - 1);  // window rows: pair starts differ by at most 2 per pair
+-  constexpr int WV = W + 2;
+   constexpr int NT = NP * 128;
+   extern __shared__ __align__(16) unsigned char ml5_mqa_smem[];
+-  constexpr int RS = HD + 8;  // padded Q/K row: the 8 rows of a fragment load fall on distinct banks
++  constexpr int RS = HD + 8;  // padded Q/K/V row: the 8 rows of a fragment or ldmatrix load fall on distinct banks
+   __nv_bfloat16 (*smQ)[RS] = reinterpret_cast<__nv_bfloat16 (*)[RS]>(ml5_mqa_smem);
+   __nv_bfloat16 (*smK)[RS] = reinterpret_cast<__nv_bfloat16 (*)[RS]>(ml5_mqa_smem + 2 * NP * NH * RS * 2);
+-  __nv_bfloat16 (*smVT)[WV] = reinterpret_cast<__nv_bfloat16 (*)[WV]>(ml5_mqa_smem + 2 * NP * NH * RS * 2 + W * RS * 2);
++  __nv_bfloat16 (*smV)[RS] = reinterpret_cast<__nv_bfloat16 (*)[RS]>(ml5_mqa_smem + 2 * NP * NH * RS * 2 + W * RS * 2);
++  float4 (*smX)[32] = reinterpret_cast<float4 (*)[32]>(ml5_mqa_smem + 2 * NP * NH * RS * 2 + 2 * W * RS * 2);
+ 
+   const int blk_b0 = blockIdx.x * 2 * NP;
+   if (blk_b0 >= B) return;
+@@ -122,18 +123,18 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+       const int ti = idx / (HD / 4);
+       const int d = (idx % (HD / 4)) * 4;
+       const bool ok = w0 + ti < blk_last;
++      uint32_t kw[2] = {0u, 0u}, vw[2] = {0u, 0u};
++      if (ok) {
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        if (ok) {
++        for (int j = 0; j < 4; ++j) {
+           __nv_fp8_e4m3 qk; qk.__x = (uint8_t)(rk[i] >> (8 * j));
+           __nv_fp8_e4m3 qv; qv.__x = (uint8_t)(rv[i] >> (8 * j));
+-          smK[ti][d + j] = __float2bfloat16((float)qk * rks[i]);
+-          smVT[d + j][ti] = __float2bfloat16((float)qv * rvs[i]);
+-        } else {
+-          smK[ti][d + j] = __float2bfloat16(0.0f);
+-          smVT[d + j][ti] = __float2bfloat16(0.0f);
++          kw[j >> 1] |= (uint32_t)__bfloat16_as_ushort(__float2bfloat16((float)qk * rks[i])) << (16 * (j & 1));
++          vw[j >> 1] |= (uint32_t)__bfloat16_as_ushort(__float2bfloat16((float)qv * rvs[i])) << (16 * (j & 1));
+         }
+       }
++      *reinterpret_cast<uint2*>(&smK[ti][d]) = make_uint2(kw[0], kw[1]);
++      *reinterpret_cast<uint2*>(&smV[ti][d]) = make_uint2(vw[0], vw[1]);
+     }
+   };
+   if (blk_tiles > 0) fetch(blk_start);
+@@ -148,21 +149,27 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+     const int t0 = start_min + k * BKV;
+     const int nt = (seq_last - t0 < BKV) ? (seq_last - t0) : BKV;
+ 
+-    float s[2][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
+-#pragma unroll 2
++    // This warp computes the 8 keys of n8 half d_half; the partner warp of the query computes the other half.
++    float h[4] = {0.f, 0.f, 0.f, 0.f};
++    const int kr = off + d_half * 8 + gid;
++#pragma unroll 4
+     for (int k0 = 0; k0 < HD; k0 += 16) {
+       const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smQ[q_row0][k0 + tg * 2]);
+       const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smQ[q_row1][k0 + tg * 2]);
+       const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smQ[q_row0][k0 + 8 + tg * 2]);
+       const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smQ[q_row1][k0 + 8 + tg * 2]);
+-#pragma unroll
+-      for (int nt_i = 0; nt_i < 2; ++nt_i) {
+-        const int kr = off + nt_i * 8 + gid;
+-        const uint32_t b0_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + tg * 2]);
+-        const uint32_t b1_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + 8 + tg * 2]);
+-        ml5_mma_m16n8k16_bf16(s[nt_i][0], s[nt_i][1], s[nt_i][2], s[nt_i][3], a0, a1, a2, a3, b0_r, b1_r);
+-      }
++      const uint32_t b0_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + tg * 2]);
++      const uint32_t b1_r = *reinterpret_cast<const uint32_t*>(&smK[kr][k0 + 8 + tg * 2]);
++      ml5_mma_m16n8k16_bf16(h[0], h[1], h[2], h[3], a0, a1, a2, a3, b0_r, b1_r);
+     }
++    // Swap halves with the partner warp (same lane = same fragment slot). The block barrier at the top of the next
++    // tile keeps the partner's read ahead of this warp's next write.
++    smX[warp][lane] = make_float4(h[0], h[1], h[2], h[3]);
++    asm volatile("bar.sync %0, 64;" ::"r"(1 + (warp >> 1)) : "memory");
++    const float4 x = smX[warp ^ 1][lane];
++    const float4 lo = d_half ? x : make_float4(h[0], h[1], h[2], h[3]);
++    const float4 hi = d_half ? make_float4(h[0], h[1], h[2], h[3]) : x;
++    float s[2][4] = {{lo.x, lo.y, lo.z, lo.w}, {hi.x, hi.y, hi.z, hi.w}};
+ 
+     float rmax0 = -1e30f, rmax1 = -1e30f;
+ #pragma unroll
+@@ -214,19 +221,17 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+     const uint32_t pa1 = ml5_pack_bf16x2(p02, p03);
+     const uint32_t pa2 = ml5_pack_bf16x2(p10, p11);
+     const uint32_t pa3 = ml5_pack_bf16x2(p12, p13);
++    // ldmatrix.x4.trans: lanes 0-7 / 8-15 address keys off+0..7 / off+8..15 of dim tile d, lanes 16-31 the same
++    // keys of tile d+1, giving {vb0, vb1} of both tiles.
++    const uint32_t v_addr = (uint32_t)__cvta_generic_to_shared(&smV[off + (lane & 15)][d_half * 128 + (lane >> 4) * 8]);
+ #pragma unroll
+-    for (int d = 0; d < 16; ++d) {
+-      const int dr = d_half * 128 + d * 8 + gid;
+-      uint32_t vb0, vb1;
+-      if ((off & 1) == 0) {
+-        vb0 = *reinterpret_cast<const uint32_t*>(&smVT[dr][off + tg * 2]);
+-        vb1 = *reinterpret_cast<const uint32_t*>(&smVT[dr][off + 8 + tg * 2]);
+-      } else {
+-        const unsigned short* r = reinterpret_cast<const unsigned short*>(&smVT[dr][0]);
+-        vb0 = (uint32_t)r[off + tg * 2] | ((uint32_t)r[off + tg * 2 + 1] << 16);
+-        vb1 = (uint32_t)r[off + 8 + tg * 2] | ((uint32_t)r[off + 8 + tg * 2 + 1] << 16);
+-      }
++    for (int d = 0; d < 16; d += 2) {
++      uint32_t vb0, vb1, vb2, vb3;
++      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++                   : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3)
++                   : "r"(v_addr + d * 16));
+       ml5_mma_m16n8k16_bf16(o[d][0], o[d][1], o[d][2], o[d][3], pa0, pa1, pa2, pa3, vb0, vb1);
++      ml5_mma_m16n8k16_bf16(o[d + 1][0], o[d + 1][1], o[d + 1][2], o[d + 1][3], pa0, pa1, pa2, pa3, vb2, vb3);
+     }
+   }
+ 
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index fda34ab82a..d1566194bb 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -542,7 +542,7 @@ pub fn launchSampleTopp(
+ /// Rows at or above this go to the tensor-core MQA kernel; fewer use the two-pass decode kernels.
+ const MQA_TC_MIN_ROWS = 32;
+ /// Only prefill reaches the tensor-core kernel, so every block holds rows of one slot as it requires.
+-pub const MQA_TC_SMEM = 91488; // bf16: 8 queries x 16 heads x 264 + K window 22 x 264 + V^T 256 x 24
++pub const MQA_TC_SMEM = 99008; // bf16: 8 queries x 16 heads x 264 + K and V windows 2 x 22 x 264, f32 score swap 16 warps x 32 x 4
+ const MQA_DEC_TOK = 32; // ML5_MQA_DEC_TOK
+ const MQA_DEC_DIMS = 128; // ML5_MQA_DEC_DIMS
+ 

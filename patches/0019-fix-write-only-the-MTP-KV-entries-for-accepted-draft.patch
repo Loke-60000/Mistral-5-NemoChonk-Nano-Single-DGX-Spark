@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:05:00 +0100
+Subject: [PATCH 19/70] fix: write only the MTP KV entries for accepted drafts
+ and prompt warm-up
+
+---
+ zig/src/families/mistral5/cuda_engine.zig |  4 +-
+ zig/src/families/mistral5/cuda_mtp.zig    | 51 +++++++++++++----------
+ 2 files changed, 32 insertions(+), 23 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 66feb56beb..e210d79553 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -616,7 +616,7 @@ pub const Engine = struct {
+                         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(&b_sl), self.stream);
+                         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(&b_pos), self.stream);
+                         try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.prev_chunk_h, dim_bytes, self.stream);
+-                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, 1, false);
++                        try mtp_mod.writeMtpKv(self, self.mtp.h_cur, 1);
+                     }
+                     if (n > local_start + 1) {
+                         const m_cnt = n - 1 - local_start;
+@@ -624,7 +624,7 @@ pub const Engine = struct {
+                         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(h_slots[local_start .. local_start + m_cnt]), self.stream);
+                         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(h_pos[local_start .. local_start + m_cnt]), self.stream);
+                         try self.cuda.dtodAsync(self.mtp.h_cur, self.norm_buf + local_start * dim_bytes, m_cnt * dim_bytes, self.stream);
+-                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(m_cnt), false);
++                        try mtp_mod.writeMtpKv(self, self.mtp.h_cur, @intCast(m_cnt));
+                     }
+                 }
+                 if (!is_last and off + n >= mtp_win_start) {
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 3314c6e8dd..0da287da30 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -221,7 +221,7 @@ pub fn backlogFlush(eng: anytype, slot: usize, limit: i32) !void {
+     try eng.cuda.htodAsync(eng.mtp.d_mtp_tids, std.mem.sliceAsBytes(bl.tids[base .. base + n]), eng.stream);
+     try eng.cuda.htodAsync(eng.mtp.d_mtp_slots, std.mem.sliceAsBytes(slots[0..n]), eng.stream);
+     try eng.cuda.htodAsync(eng.mtp.d_mtp_pos, std.mem.sliceAsBytes(bl.pos[base .. base + n]), eng.stream);
+-    try recordMtpLayer(eng, bl.h + base * eng.cfg.dim * 2, eng.mtp.h_next, @intCast(n), false);
++    try writeMtpKv(eng, bl.h + base * eng.cfg.dim * 2, @intCast(n));
+ }
+ 
+ /// Reads a little-endian u32 id list, gathers those rows of the FP8 LM head and fills the draft logit rows with -inf.
+@@ -342,8 +342,9 @@ pub fn launchAdvanceStep(eng: anytype, S: usize, step: usize, verify_k: usize) !
+     try eng.cuda.launchOn(eng.stream, eng.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+ }
+ 
+-/// Runs one batched MTP layer step on B rows: (d_mtp_tids, h_in_ptr) at (d_mtp_slots, d_mtp_pos) -> h_out_ptr.
+-pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdeviceptr, B: i32, compute_argmax: bool) !void {
++/// Writes the MTP KV entries for `B` rows of `h_in_ptr` at d_mtp_slots/d_mtp_pos. Leaves res_buf and norm_buf
++/// (with its FP8 copy when cuBLAS runs) for the rest of the layer.
++pub fn writeMtpKv(eng: anytype, h_in_ptr: CUdeviceptr, B: i32) !void {
+     const dim: i32 = @intCast(eng.cfg.dim);
+     const w = &eng.mtp.w;
+     // 1. concat(rms_norm(emb[tid], norm_e), rms_norm(h, norm_h)) -> concat_in [B, 2*dim]
+@@ -363,7 +364,7 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+     // 2. res_buf = mtp_linear(concat_in) [B, dim]
+     try types.gemmFp8(eng, w.linear, eng.mtp.concat_in, eng.mtp.res_buf, B, dim, 2 * dim);
+ 
+-    // 3. Pre-norms on res_buf BEFORE attention (both attn_norm and shortcut_moe_pre_norm!)
++    // 3. attn_norm(res_buf) -> norm_buf, then the K and V projections into the MTP FP8 KV cache.
+     {
+         var px = eng.mtp.res_buf;
+         var pw = w.attn_norm;
+@@ -374,22 +375,8 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+         var args = [_]?*anyopaque{ &px, &pw, &po, &pb, &pd, &peps };
+         try eng.cuda.launchOn(eng.stream, eng.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+-    {
+-        var px = eng.mtp.res_buf;
+-        var pw = w.moe.shortcut_pre_norm;
+-        var po = eng.shortcut_buf;
+-        var pb = B;
+-        var pd = dim;
+-        var peps: f32 = eng.cfg.norm_eps;
+-        var args = [_]?*anyopaque{ &px, &pw, &po, &pb, &pd, &peps };
+-        try eng.cuda.launchOn(eng.stream, eng.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+-    }
+-
+-    // 4. Sparse MQA with MTP's own FP8 KV cache
+-    const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
+     const hd: i32 = @intCast(eng.cfg.head_dim);
+-    try types.gemmFp8(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
+-    try types.gemmFp8Reuse(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
++    try types.gemmFp8(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
+     try types.gemmFp8Reuse(eng, w.mqa.wv, eng.norm_buf, eng.mqa_v, B, hd, dim);
+     {
+         var pk = eng.mqa_k;
+@@ -406,6 +393,28 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+         var args = [_]?*anyopaque{ &pk, &pv, &pkc, &pks, &pvc, &pvs, &psl, &ppos, &pB, &pms, &phd };
+         try eng.cuda.launchOn(eng.stream, eng.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
++}
++
++/// One MTP layer over `B` rows: writes their KV entries, attends, runs the MoE and leaves the normed output in
++/// `h_out_ptr`.
++pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdeviceptr, B: i32, compute_argmax: bool) !void {
++    const dim: i32 = @intCast(eng.cfg.dim);
++    const w = &eng.mtp.w;
++    try writeMtpKv(eng, h_in_ptr, B);
++    {
++        var px = eng.mtp.res_buf;
++        var pw = w.moe.shortcut_pre_norm;
++        var po = eng.shortcut_buf;
++        var pb = B;
++        var pd = dim;
++        var peps: f32 = eng.cfg.norm_eps;
++        var args = [_]?*anyopaque{ &px, &pw, &po, &pb, &pd, &peps };
++        try eng.cuda.launchOn(eng.stream, eng.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
++    }
++
++    // 4. Sparse MQA with MTP's own FP8 KV cache
++    const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
++    try types.gemmFp8Reuse(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
+     try types.sparseMqa(eng, &eng.mtp.kv, eng.mtp.d_mtp_slots, eng.mtp.d_mtp_pos, B);
+     try types.gemmFp8(eng, w.mqa.wo, eng.mqa_out, eng.mixer_out, B, dim, q_total);
+ 
+@@ -564,7 +573,7 @@ pub fn forwardMtpBatch(
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
+-        try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(r_cnt), false);
++        try writeMtpKv(self, self.mtp.h_cur, @intCast(r_cnt));
+         try self.cuda.syncStream(self.stream);
+     }
+ }
+@@ -682,7 +691,7 @@ pub fn forwardMtpSampled(
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
+-        try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(r_cnt), false);
++        try writeMtpKv(self, self.mtp.h_cur, @intCast(r_cnt));
+         try self.cuda.syncStream(self.stream);
+     }
+ }

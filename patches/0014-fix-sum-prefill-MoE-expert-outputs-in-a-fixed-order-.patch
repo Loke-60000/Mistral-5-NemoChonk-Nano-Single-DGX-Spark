@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:10:00 +0100
+Subject: [PATCH 14/70] fix: sum prefill MoE expert outputs in a fixed order
+ instead of atomics
+
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh      |  6 ++++--
+ zig/kernels/cuda/mistral5_prefill.cuh     | 16 +++++++++++++---
+ zig/src/families/mistral5/cuda_engine.zig |  2 +-
+ zig/src/families/mistral5/cuda_types.zig  | 22 +++++++++++++---------
+ 4 files changed, 31 insertions(+), 15 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 5e1b9a74d4..8331afe663 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -187,7 +187,7 @@ __device__ __forceinline__ void gemm(
+         const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+         if (W2) {
+           const float w = sm.wt[m];
+-          atomicAdd(reinterpret_cast<float2*>(out_f32 + (int64_t)tk * N + n), make_float2(w * v0, w * v1));
++          *reinterpret_cast<float2*>(out_f32 + ((int64_t)tk * topk + sm.slot[m]) * N + n) = make_float2(w * v0, w * v1);
+         } else {
+           float c0 = clamp_scale * tanhf(v0 * inv_clamp_scale), c1 = clamp_scale * tanhf(v1 * inv_clamp_scale);
+           c0 = c0 > 0.0f ? c0 : 0.0f;
+@@ -306,7 +306,9 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w1_tc(
+                           d_num_tiles, nullptr, inter, nullptr, topk, N, K, clamp_scale, inv_clamp_scale);
+ }
+ 
+-// MXFP4 MoE W2 + routing-weighted float2 atomicAdd into out_f32 (grid = (N / 128, max_tiles), block = 256).
++// MXFP4 MoE W2, routing-weighted, into out_f32[token, slot, N] (grid = (N / 128, max_tiles), block = 256).
++// Each slot gets its own row so tf_ml5_moe_sum_slots_bf16 can add them in a fixed order; atomics made prefill
++// results depend on scheduling.
+ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_tc(
+     const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+     const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 360fb2e51d..2667f1c236 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -93,10 +93,20 @@ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+   *yp = __floats2bfloat162_rn(yv.x * ws.x * xs, yv.y * ws.y * xs);
+ }
+ 
+-// Converts FP32 buffer [n] to BF16 (used after grouped MoE W2 atomic accumulation).
+-__global__ void tf_ml5_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
++// out[b, n] = bf16(sum over slots 0..topk-1 of part[b, slot, n]), skipping slots without a valid expert.
++__global__ void tf_ml5_moe_sum_slots_bf16(
++    const float* __restrict__ part, const int32_t* __restrict__ top_ids, __nv_bfloat16* __restrict__ out,
++    int B, int topk, int N, int E) {
+   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+-  if (i < n) dst[i] = __float2bfloat16(src[i]);
++  if (i >= (int64_t)B * N) return;
++  const int64_t b = i / N;
++  const int n = (int)(i - b * N);
++  float acc = 0.0f;
++  for (int s = 0; s < topk; ++s) {
++    const int e = top_ids[b * topk + s];
++    if (e >= 0 && e < E) acc += part[(b * topk + s) * N + n];
++  }
++  out[i] = __float2bfloat16(acc);
+ }
+ 
+ // Vectorized 128-bit MXFP4 MoE W1 + Clamped ReLU^2 for decode (gridDim.x=(N+3)/4, y=topk, z=B, block=128).
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 63c39caa29..710f2dae30 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -93,7 +93,7 @@ pub const Engine = struct {
+     latent_in: CUdeviceptr = 0,
+     moe_inter: CUdeviceptr = 0,
+     latent_out: CUdeviceptr = 0,
+-    latent_out_f32: CUdeviceptr = 0,
++    moe_partials: CUdeviceptr = 0,
+     latent_norm: CUdeviceptr = 0,
+     moe_offsets: CUdeviceptr = 0,
+     moe_sorted_tok: CUdeviceptr = 0,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index f6299df4d5..f59ee54aee 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -73,7 +73,7 @@ pub const Kernels = struct {
+     quantize_bf16_to_fp8: CUfunction,
+     quant_x_fp8_row: CUfunction,
+     epilogue_scale_bf16_inplace: CUfunction,
+-    f32_to_bf16: CUfunction,
++    moe_sum_slots_bf16: CUfunction,
+     fp8_gemm_n2: CUfunction,
+     fp8_lm_head_argmax_part: CUfunction,
+     argmax_reduce: CUfunction,
+@@ -120,7 +120,7 @@ pub const Kernels = struct {
+             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
+             .quant_x_fp8_row = try c.getFn(mod, "tf_ml5_quant_x_fp8_row"),
+             .epilogue_scale_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_bf16_inplace"),
+-            .f32_to_bf16 = try c.getFn(mod, "tf_ml5_f32_to_bf16"),
++            .moe_sum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_sum_slots_bf16"),
+             .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
+             .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
+             .argmax_reduce = try c.getFn(mod, "tf_ml5_argmax_reduce"),
+@@ -365,7 +365,7 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+     self.latent_in = try self.trackAlloc(mb * latent * 2);
+     self.moe_inter = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+     self.latent_out = try self.trackAlloc(mb * latent * 2);
+-    self.latent_out_f32 = try self.trackAlloc(mb * latent * 4);
++    self.moe_partials = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * latent * 4);
+     self.latent_norm = try self.trackAlloc(mb * latent * 2);
+     self.moe_offsets = try self.trackAlloc((E + 1) * 4);
+     self.moe_sorted_tok = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * 4);
+@@ -781,7 +781,6 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+             try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+-        try self.cuda.zeroAsync(self.latent_out_f32, @as(usize, @intCast(B)) * @as(usize, @intCast(latent)) * 4, self.stream);
+         {
+             var px = self.moe_inter;
+             var pc = m.w2_codes;
+@@ -793,7 +792,7 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var ptc = self.moe_tile_cnt;
+             var pnt = self.moe_num_tiles;
+             var pwts = self.top_weights;
+-            var po = self.latent_out_f32;
++            var po = self.moe_partials;
+             var ptk = topk;
+             var pn = latent;
+             var pk = hidden_e;
+@@ -801,11 +800,16 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+         {
+-            var pin = self.latent_out_f32;
++            var pin = self.moe_partials;
++            var pids = self.top_ids;
+             var po = self.latent_out;
+-            var pn: i64 = @as(i64, B) * latent;
+-            var args = [_]?*anyopaque{ &pin, &po, &pn };
+-            try self.cuda.launchOn(self.stream, self.k.f32_to_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            var pB = B;
++            var ptk = topk;
++            var pn = latent;
++            var pE = E;
++            var args = [_]?*anyopaque{ &pin, &pids, &po, &pB, &ptk, &pn, &pE };
++            const tot: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(latent)));
++            try self.cuda.launchOn(self.stream, self.k.moe_sum_slots_bf16, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+     } else {
+         {

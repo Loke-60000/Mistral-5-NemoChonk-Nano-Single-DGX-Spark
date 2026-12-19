@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:00:00 +0100
+Subject: [PATCH 55/70] feature: convert each sparse MQA FP8 window row once
+ through a ring buffer
+
+---
+ zig/kernels/cuda/mistral5_mqa_tc.cuh | 100 ++++++++++++++++-----------
+ 1 file changed, 59 insertions(+), 41 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+index 13d7553604..3abea97dcd 100644
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -6,9 +6,10 @@ extern "C" {
+ // 4 query pairs per block (grid=(B+7)/8, block=512, 99008 bytes of dynamic shared memory). A warp owns one query
+ // and one half of the 256 output dims. Each warp of a query computes one 8-key half of the 16x16 score tile over
+ // all 256 dims and the two swap halves through shared memory, so both hold the same tile bits and run the same
+-// softmax. Each pair runs 16-key tiles from its own window start; the block converts one sliding FP8 window per
+-// step that covers all four pairs' tiles. K and V are both stored row-major; P.V reads V fragments with
+-// ldmatrix.trans. All rows of a block must belong to one slot (prefill chunks). The caller must check 16 x 256.
++// softmax. Each pair runs 16-key tiles from its own window start; per step the block holds one sliding 22-row
++// window that covers all four pairs' tiles, in a ring that converts only the 16 rows new to the step. K and V are
++// both stored row-major; P.V reads V fragments with ldmatrix.trans. All rows of a block must belong to one slot
++// (prefill chunks). The caller must check 16 x 256.
+ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+     const __nv_bfloat16* __restrict__ Q,
+     const uint8_t* __restrict__ k_pool,
+@@ -95,63 +96,79 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+   const int q_row0 = (2 * pair + qi) * NH + gid;
+   const int q_row1 = q_row0 + 8;
+ 
+-  // The next window's raw FP8 words and row scales are fetched into registers while this one is in use.
+-  constexpr int WORDS = W * HD / 4;
+-  constexpr int PER = (WORDS + NT - 1) / NT;
++  // K/V ring: window row r (counted from blk_start) lives in slot r % W. Step k reads rows 16k..16k+21, of which
++  // the first LAG were converted by step k-1 (or the prologue), so a step converts only rows 16k+LAG..16k+21. Their
++  // raw FP8 words and row scales are fetched into registers one step ahead. Rows from blk_last on are zero.
++  constexpr int LAG = W - BKV;
++  constexpr int PER = BKV * (HD / 4) / NT;
++  static_assert(PER * NT == BKV * (HD / 4), "one step's new rows must split evenly over the block");
+   uint32_t rk[PER], rv[PER];
+   float rks[PER], rvs[PER];
+-  auto fetch = [&](int w0) {
++  auto load = [&](int r, int d, uint32_t& wk, uint32_t& wv, float& ks, float& vs) {
++    const int64_t row = sl_base + blk_start + r;
++    wk = __ldg(reinterpret_cast<const uint32_t*>(k_pool + row * HD + d));
++    wv = __ldg(reinterpret_cast<const uint32_t*>(v_pool + row * HD + d));
++    ks = __ldg(ks_pool + row);
++    vs = __ldg(vs_pool + row);
++  };
++  auto put = [&](int r, int d, uint32_t wk, uint32_t wv, float ks, float vs) {
++    uint32_t kw[2] = {0u, 0u}, vw[2] = {0u, 0u};
++    if (blk_start + r < blk_last) {
++      float fk[4], fv[4];
+ #pragma unroll
+-    for (int i = 0; i < PER; ++i) {
+-      const int idx = tid + i * NT;
+-      const int ti = idx / (HD / 4);
+-      if (idx < WORDS && w0 + ti < blk_last) {
+-        const int64_t row = sl_base + w0 + ti;
+-        const int d = (idx % (HD / 4)) * 4;
+-        rk[i] = __ldg(reinterpret_cast<const uint32_t*>(k_pool + row * HD + d));
+-        rv[i] = __ldg(reinterpret_cast<const uint32_t*>(v_pool + row * HD + d));
+-        rks[i] = __ldg(ks_pool + row);
+-        rvs[i] = __ldg(vs_pool + row);
++      for (int j = 0; j < 4; ++j) {
++        __nv_fp8_e4m3 qk; qk.__x = (uint8_t)(wk >> (8 * j));
++        __nv_fp8_e4m3 qv; qv.__x = (uint8_t)(wv >> (8 * j));
++        fk[j] = (float)qk * ks;
++        fv[j] = (float)qv * vs;
+       }
++      kw[0] = ml5_pack_bf16x2(fk[0], fk[1]); kw[1] = ml5_pack_bf16x2(fk[2], fk[3]);
++      vw[0] = ml5_pack_bf16x2(fv[0], fv[1]); vw[1] = ml5_pack_bf16x2(fv[2], fv[3]);
+     }
++    *reinterpret_cast<uint2*>(&smK[r % W][d]) = make_uint2(kw[0], kw[1]);
++    *reinterpret_cast<uint2*>(&smV[r % W][d]) = make_uint2(vw[0], vw[1]);
+   };
+-  auto store = [&](int w0) {
++  auto fetch = [&](int r0) {
+ #pragma unroll
+     for (int i = 0; i < PER; ++i) {
+       const int idx = tid + i * NT;
+-      if (idx >= WORDS) break;
+-      const int ti = idx / (HD / 4);
+-      const int d = (idx % (HD / 4)) * 4;
+-      const bool ok = w0 + ti < blk_last;
+-      uint32_t kw[2] = {0u, 0u}, vw[2] = {0u, 0u};
+-      if (ok) {
++      const int r = r0 + idx / (HD / 4);
++      if (blk_start + r < blk_last) load(r, (idx % (HD / 4)) * 4, rk[i], rv[i], rks[i], rvs[i]);
++    }
++  };
++  auto store = [&](int r0) {
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-          __nv_fp8_e4m3 qk; qk.__x = (uint8_t)(rk[i] >> (8 * j));
+-          __nv_fp8_e4m3 qv; qv.__x = (uint8_t)(rv[i] >> (8 * j));
+-          kw[j >> 1] |= (uint32_t)__bfloat16_as_ushort(__float2bfloat16((float)qk * rks[i])) << (16 * (j & 1));
+-          vw[j >> 1] |= (uint32_t)__bfloat16_as_ushort(__float2bfloat16((float)qv * rvs[i])) << (16 * (j & 1));
+-        }
+-      }
+-      *reinterpret_cast<uint2*>(&smK[ti][d]) = make_uint2(kw[0], kw[1]);
+-      *reinterpret_cast<uint2*>(&smV[ti][d]) = make_uint2(vw[0], vw[1]);
++    for (int i = 0; i < PER; ++i) {
++      const int idx = tid + i * NT;
++      put(r0 + idx / (HD / 4), (idx % (HD / 4)) * 4, rk[i], rv[i], rks[i], rvs[i]);
+     }
+   };
+-  if (blk_tiles > 0) fetch(blk_start);
++  if (blk_tiles > 0) {
++    if (tid < LAG * (HD / 4)) {
++      const int r = tid / (HD / 4);
++      const int d = (tid % (HD / 4)) * 4;
++      uint32_t wk = 0u, wv = 0u;
++      float ks = 0.0f, vs = 0.0f;
++      if (blk_start + r < blk_last) load(r, d, wk, wv, ks, vs);
++      put(r, d, wk, wv, ks, vs);
++    }
++    fetch(LAG);
++  }
+ 
+   for (int k = 0; k < blk_tiles; ++k) {
+-    const int w0 = blk_start + k * BKV;
+     __syncthreads();
+-    store(w0);
++    store(k * BKV + LAG);
+     __syncthreads();
+-    if (k + 1 < blk_tiles) fetch(w0 + BKV);
++    if (k + 1 < blk_tiles) fetch((k + 1) * BKV + LAG);
+     if (!active || k >= n_tiles) continue;
++    // Ring slot of this pair's tile row 0; tile row j is at (slot0 + j) % W.
++    const int slot0 = (k * BKV + off) % W;
+     const int t0 = start_min + k * BKV;
+     const int nt = (seq_last - t0 < BKV) ? (seq_last - t0) : BKV;
+ 
+     // This warp computes the 8 keys of n8 half d_half; the partner warp of the query computes the other half.
+     float h[4] = {0.f, 0.f, 0.f, 0.f};
+-    const int kr = off + d_half * 8 + gid;
++    const int kr = (slot0 + d_half * 8 + gid) % W;
+ #pragma unroll 4
+     for (int k0 = 0; k0 < HD; k0 += 16) {
+       const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smQ[q_row0][k0 + tg * 2]);
+@@ -221,9 +238,10 @@ __global__ void __launch_bounds__(512) tf_ml5_sparse_mqa_fp8_tc(
+     const uint32_t pa1 = ml5_pack_bf16x2(p02, p03);
+     const uint32_t pa2 = ml5_pack_bf16x2(p10, p11);
+     const uint32_t pa3 = ml5_pack_bf16x2(p12, p13);
+-    // ldmatrix.x4.trans: lanes 0-7 / 8-15 address keys off+0..7 / off+8..15 of dim tile d, lanes 16-31 the same
+-    // keys of tile d+1, giving {vb0, vb1} of both tiles.
+-    const uint32_t v_addr = (uint32_t)__cvta_generic_to_shared(&smV[off + (lane & 15)][d_half * 128 + (lane >> 4) * 8]);
++    // ldmatrix.x4.trans: lanes 0-7 / 8-15 address tile keys 0..7 / 8..15 of dim tile d, lanes 16-31 the same keys
++    // of tile d+1, giving {vb0, vb1} of both tiles.
++    const uint32_t v_addr =
++        (uint32_t)__cvta_generic_to_shared(&smV[(slot0 + (lane & 15)) % W][d_half * 128 + (lane >> 4) * 8]);
+ #pragma unroll
+     for (int d = 0; d < 16; d += 2) {
+       uint32_t vb0, vb1, vb2, vb3;

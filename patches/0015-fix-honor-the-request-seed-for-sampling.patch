@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:20:00 +0100
+Subject: [PATCH 15/70] fix: honor the request seed for sampling
+
+---
+ zig/src/families/mistral5/server.zig | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index e5536dcbcb..dd9aa35689 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -387,6 +387,8 @@ fn handleCompletions(
+     const top_p = getJsonF32(o, "top_p", 0.95);
+     const min_p = getJsonF32(o, "min_p", 0.0);
+     const stream = getJsonBool(o, "stream", false);
++    // A request seed makes sampling repeatable; without one each request draws from its own connection stream.
++    const req_rng = if (o.get("seed")) |v| (if (v == .integer) std.Random.DefaultPrng.init(@bitCast(v.integer)) else rng.*) else rng.*;
+ 
+     // Encode prompt / messages into Tekken v15 token IDs
+     var request_arena = std.heap.ArenaAllocator.init(a);
+@@ -430,7 +432,7 @@ fn handleCompletions(
+         .temperature = temperature,
+         .top_p = top_p,
+         .min_p = min_p,
+-        .rng = rng.*,
++        .rng = req_rng,
+     };
+     defer {
+         req_state.cancel();

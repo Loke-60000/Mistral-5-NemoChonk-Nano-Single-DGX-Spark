@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:25:00 +0100
+Subject: [PATCH 27/70] feature: FP8 GEMV with a compile-time row count and one
+ pass for up to 16 rows
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh       | 87 ++++++++++++++----------
+ zig/src/families/mistral5/cuda_types.zig |  4 +-
+ 2 files changed, 55 insertions(+), 36 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index e03d280a6a..ba8bdda798 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -1,48 +1,33 @@
+ // Flash-Next-inspired sm_121 fast kernels: fused GDP chain, N2 FP8 GEMM, fused LM-head argmax, MTP helpers.
+ #pragma once
+ 
+-extern "C" {
+-
+-// Zero-spill FP8 E4M3 GEMM (BT<=8 rows per warp, pre-decoding 16 FP8 weights once into 8 half2 regs).
+-__global__ void tf_ml5_fp8_gemm_n2(
+-    const uint8_t* __restrict__ W,
+-    const float* __restrict__ row_scales,
+-    const __nv_bfloat16* __restrict__ X,
+-    __nv_bfloat16* __restrict__ Y,
+-    int B, int N, int K) {
+-  ML5_PDL_LAUNCH_NEXT();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  const int b0 = blockIdx.y * 8;
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
++// FP8 E4M3 GEMV body for NB (compile-time) rows of X: lane i takes 16-weight chunks i, i + 32, ... in order, each
++// FMA'd into one accumulator per row, then one warp_reduce_sum per row. NB at compile time lets the rows' FMA chains
++// interleave; two chunk loads per lane stay in flight.
++template <int NB>
++__device__ __forceinline__ void ml5_fp8_gemv_rows(const uint4* __restrict__ w_row, const float* __restrict__ row_scales,
++                                                  const __nv_bfloat16* __restrict__ X, __nv_bfloat16* __restrict__ Y,
++                                                  int N, int K, int row, int b0, int lane) {
++  constexpr int G = 2;
+   const int k16 = K >> 4;
+-  // The weights don't depend on the previous kernel: start pulling this warp's row into L2 while it finishes.
+-  if (row < N)
+-    for (int i = lane; i < k16; i += 32) asm volatile("prefetch.global.L2 [%0];" ::"l"(w_row + i));
+-  ML5_PDL_WAIT();
+-  if (row >= N || b0 >= B) return;
+-  const int nb = (B - b0 < 8) ? (B - b0) : 8;
+-
+-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-
+-  // Issue the next GEMV_BATCH weight loads together; each lane still adds its i in ascending order.
+-  for (int i0 = lane; i0 < k16; i0 += 32 * GEMV_BATCH) {
+-    uint4 wq[GEMV_BATCH];
++  float acc[NB];
+ #pragma unroll
+-    for (int u = 0; u < GEMV_BATCH; ++u) {
+-      const int i = i0 + 32 * u;
+-      if (i < k16) wq[u] = __ldg(w_row + i);
+-    }
++  for (int b = 0; b < NB; ++b) acc[b] = 0.f;
++  for (int i0 = lane; i0 < k16; i0 += 32 * G) {
++    uint4 wq[G];
++#pragma unroll
++    for (int u = 0; u < G; ++u)
++      if (i0 + 32 * u < k16) wq[u] = __ldg(w_row + i0 + 32 * u);
+ #pragma unroll
+-    for (int u = 0; u < GEMV_BATCH; ++u) {
++    for (int u = 0; u < G; ++u) {
+       const int i = i0 + 32 * u;
+       if (i >= k16) break;
+       const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wq[u]);
+       __half2 wh[8];
+ #pragma unroll
+       for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
+-      for (int bi = 0; bi < nb; ++bi) {
++#pragma unroll
++      for (int bi = 0; bi < NB; ++bi) {
+         const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
+         const uint4 xv0 = __ldg(x_vec + (i << 1));
+         const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
+@@ -68,12 +53,44 @@ __global__ void tf_ml5_fp8_gemm_n2(
+     }
+   }
+   const float sc = __ldg(row_scales + row);
+-  for (int bi = 0; bi < nb; ++bi) {
+-    float s = warp_reduce_sum(acc[bi]);
++#pragma unroll
++  for (int bi = 0; bi < NB; ++bi) {
++    const float s = warp_reduce_sum(acc[bi]);
+     if (lane == 0) Y[(int64_t)(b0 + bi) * N + row] = __float2bfloat16(s * sc);
+   }
+ }
+ 
++extern "C" {
++
++// FP8 E4M3 GEMV, one warp per output row, up to ML5_GEMV_ROWS rows of X per pass (grid.y covers more).
++#define ML5_GEMV_ROWS 16
++__global__ void tf_ml5_fp8_gemm_n2(
++    const uint8_t* __restrict__ W,
++    const float* __restrict__ row_scales,
++    const __nv_bfloat16* __restrict__ X,
++    __nv_bfloat16* __restrict__ Y,
++    int B, int N, int K) {
++  ML5_PDL_LAUNCH_NEXT();
++  const int warp_id = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int row = blockIdx.x * 4 + warp_id;
++  const int b0 = blockIdx.y * ML5_GEMV_ROWS;
++  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
++  // The weights don't depend on the previous kernel: start pulling this warp's row into L2 while it finishes.
++  if (row < N)
++    for (int i = lane; i < (K >> 4); i += 32) asm volatile("prefetch.global.L2 [%0];" ::"l"(w_row + i));
++  ML5_PDL_WAIT();
++  if (row >= N || b0 >= B) return;
++  switch (min(B - b0, ML5_GEMV_ROWS)) {
++#define ML5_GEMV_CASE(n) \
++  case n: ml5_fp8_gemv_rows<n>(w_row, row_scales, X, Y, N, K, row, b0, lane); break;
++    ML5_GEMV_CASE(1) ML5_GEMV_CASE(2) ML5_GEMV_CASE(3) ML5_GEMV_CASE(4) ML5_GEMV_CASE(5) ML5_GEMV_CASE(6)
++    ML5_GEMV_CASE(7) ML5_GEMV_CASE(8) ML5_GEMV_CASE(9) ML5_GEMV_CASE(10) ML5_GEMV_CASE(11) ML5_GEMV_CASE(12)
++    ML5_GEMV_CASE(13) ML5_GEMV_CASE(14) ML5_GEMV_CASE(15) ML5_GEMV_CASE(16)
++#undef ML5_GEMV_CASE
++  }
++}
++
+ // Fused FP8 LM-head + partial argmax (BT<=8 rows per block, 256 parts, zero register spill).
+ __global__ void tf_ml5_fp8_lm_head_argmax_part(
+     const uint8_t* __restrict__ W,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index d995155d67..616c0c4cec 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -555,6 +555,8 @@ pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positio
+ /// From this many rows the dense GEMMs run on cuBLAS with FP8 activations instead of the per-row GEMV kernels, so
+ /// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
+ pub const CUBLAS_MIN_ROWS = 16;
++/// Rows of X per pass of tf_ml5_fp8_gemm_n2 (ML5_GEMV_ROWS).
++const GEMV_ROWS = 16;
+ /// Output rows per warp in tf_ml5_mxfp4_moe_w1_grouped (ML5_W1_ROWS).
+ const W1_ROWS = 4;
+ /// Block size of tf_ml5_router_topk: one thread per expert.
+@@ -615,7 +617,7 @@ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+     var pn = N;
+     var pk = K;
+     var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pb, &pn, &pk };
+-    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
++    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {

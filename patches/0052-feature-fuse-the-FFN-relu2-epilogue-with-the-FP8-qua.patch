@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:30:00 +0100
+Subject: [PATCH 52/70] feature: fuse the FFN relu2 epilogue with the FP8
+ quantize of its activation
+
+---
+ zig/kernels/cuda/mistral5_prefill.cuh     | 91 ++++++++++++++++++++---
+ zig/src/families/mistral5/cuda_engine.zig |  3 +-
+ zig/src/families/mistral5/cuda_types.zig  | 40 ++++++++--
+ 3 files changed, 114 insertions(+), 20 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index be3f4fc4f8..70802e79a5 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -36,6 +36,26 @@ __device__ __forceinline__ float ml5_dot_mxfp4_blk(
+   return acc * sc;
+ }
+ 
++// One output of tf_ml5_epilogue_scale_relu2_bf16_inplace before its BF16 store: the dequant epilogue rounded to BF16,
++// then the clamped ReLU^2.
++__device__ __forceinline__ float ml5_scale_relu2(float y, float ws, float xs, float scale, float inv_scale) {
++  const float v = __bfloat162float(__float2bfloat16(y * ws * xs));
++  const float c = scale * tanhf(v * inv_scale);
++  const float r = c > 0.0f ? c : 0.0f;
++  return r * r;
++}
++
++// The FP8 scale of a row with absolute maximum amax, as tf_ml5_quant_x_fp8_row computes it.
++__device__ __forceinline__ float ml5_fp8_row_scale(float amax) {
++  return amax > 0.0f ? amax / 448.0f : 1.0f;
++}
++
++// v quantized to FP8 E4M3 with the inverse of its row's scale.
++__device__ __forceinline__ uint8_t ml5_fp8_e4m3(float v, float inv) {
++  const __nv_fp8_e4m3 q(fminf(fmaxf(v * inv, -448.0f), 448.0f));
++  return q.__x;
++}
++
+ extern "C" {
+ 
+ // Per-row BF16 -> FP8 E4M3 quantization with zero-padding of rows [M..M_pad) for cuBLASLt alignment.
+@@ -65,14 +85,10 @@ __global__ void tf_ml5_quant_x_fp8_row(
+     if (threadIdx.x < s) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
+     __syncthreads();
+   }
+-  const float scale = (smax[0] > 0.0f) ? (smax[0] / 448.0f) : 1.0f;
++  const float scale = ml5_fp8_row_scale(smax[0]);
+   const float inv = 1.0f / scale;
+   if (threadIdx.x == 0) x_scales[row] = scale;
+-  for (int k = threadIdx.x; k < K; k += blockDim.x) {
+-    float v = fminf(fmaxf(__bfloat162float(src[k]) * inv, -448.0f), 448.0f);
+-    __nv_fp8_e4m3 q(v);
+-    dst[k] = q.__x;
+-  }
++  for (int k = threadIdx.x; k < K; k += blockDim.x) dst[k] = ml5_fp8_e4m3(__bfloat162float(src[k]), inv);
+ }
+ 
+ // tf_ml5_moe_sum_slots_bf16, tf_ml5_rms_norm and tf_ml5_quant_x_fp8_row in one pass per row (block = 256 threads,
+@@ -176,14 +192,65 @@ __global__ void tf_ml5_epilogue_scale_relu2_bf16_inplace(
+   const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scales) + c2);
+   __nv_bfloat162* yp = reinterpret_cast<__nv_bfloat162*>(Y) + idx;
+   const float2 yv = __bfloat1622float2(*yp);
+-  float v[2] = {__bfloat162float(__float2bfloat16(yv.x * ws.x * xs)), __bfloat162float(__float2bfloat16(yv.y * ws.y * xs))};
++  *yp = __floats2bfloat162_rn(ml5_scale_relu2(yv.x, ws.x, xs, scale, inv_scale), ml5_scale_relu2(yv.y, ws.y, xs, scale, inv_scale));
++}
++
++// Row elements per thread of tf_ml5_epilogue_relu2_quant_fp8, in groups of 4: N <= 4 * 256 * ML5_RELU2_QUANT_ITERS.
++#define ML5_RELU2_QUANT_ITERS 16
++
++// tf_ml5_epilogue_scale_relu2_bf16_inplace followed by tf_ml5_quant_x_fp8_row on its output, in one pass per row
++// (block = 256 threads, grid = M_pad, N % 4 == 0): writes only the FP8 copy and scales, every value rounded as the
++// two kernels round it, and Y keeps the raw GEMM output. x_scales may alias xs (each row reads its xs before it
++// writes its scale), so neither is __restrict__.
++__global__ void __launch_bounds__(256) tf_ml5_epilogue_relu2_quant_fp8(
++    const __nv_bfloat16* __restrict__ Y, const float* __restrict__ w_scales, const float* xs_in,
++    uint8_t* __restrict__ X_fp8, float* x_scales, int M, int M_pad, int N, float scale, float inv_scale) {
++  ML5_PDL_ENTRY();
++  const int row = blockIdx.x;
++  if (row >= M_pad) return;
++  uint8_t* dst = X_fp8 + (int64_t)row * N;
++  if (row >= M) {
++    if (threadIdx.x == 0) x_scales[row] = 1.0f;
++    for (int k = threadIdx.x; k < N; k += blockDim.x) dst[k] = 0;
++    return;
++  }
++  __shared__ float smax[256];
++  const float xs = xs_in[row];
++  const uint2* src4 = reinterpret_cast<const uint2*>(Y + (int64_t)row * N);
++  const float4* ws4 = reinterpret_cast<const float4*>(w_scales);
++  const int n4 = N >> 2;
++  // The activation as tf_ml5_epilogue_scale_relu2_bf16_inplace stores it, kept as BF16 pairs.
++  __nv_bfloat162 act[ML5_RELU2_QUANT_ITERS][2];
++  float amax = 0.0f;
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < ML5_RELU2_QUANT_ITERS; ++it, c4 += 256) {
++    if (c4 >= n4) break;
++    const uint2 raw = __ldg(src4 + c4);
++    const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&raw);
++    const float2 y0 = __bfloat1622float2(yp[0]), y1 = __bfloat1622float2(yp[1]);
++    const float4 w = __ldg(ws4 + c4);
++    act[it][0] = __floats2bfloat162_rn(ml5_scale_relu2(y0.x, w.x, xs, scale, inv_scale), ml5_scale_relu2(y0.y, w.y, xs, scale, inv_scale));
++    act[it][1] = __floats2bfloat162_rn(ml5_scale_relu2(y1.x, w.z, xs, scale, inv_scale), ml5_scale_relu2(y1.y, w.w, xs, scale, inv_scale));
++    const float2 a0 = __bfloat1622float2(act[it][0]), a1 = __bfloat1622float2(act[it][1]);
++    amax = fmaxf(fmaxf(amax, fmaxf(fabsf(a0.x), fabsf(a0.y))), fmaxf(fabsf(a1.x), fabsf(a1.y)));
++  }
++  smax[threadIdx.x] = amax;
++  __syncthreads();
++  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
++    if (threadIdx.x < s) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
++    __syncthreads();
++  }
++  const float qscale = ml5_fp8_row_scale(smax[0]);
++  const float inv = 1.0f / qscale;
++  if (threadIdx.x == 0) x_scales[row] = qscale;
++  uint32_t* dst4 = reinterpret_cast<uint32_t*>(dst);
+ #pragma unroll
+-  for (int i = 0; i < 2; ++i) {
+-    const float c = scale * tanhf(v[i] * inv_scale);
+-    const float r = c > 0.0f ? c : 0.0f;
+-    v[i] = r * r;
++  for (int it = 0, c4 = threadIdx.x; it < ML5_RELU2_QUANT_ITERS; ++it, c4 += 256) {
++    if (c4 >= n4) break;
++    const float2 a0 = __bfloat1622float2(act[it][0]), a1 = __bfloat1622float2(act[it][1]);
++    dst4[c4] = (uint32_t)ml5_fp8_e4m3(a0.x, inv) | ((uint32_t)ml5_fp8_e4m3(a0.y, inv) << 8) |
++               ((uint32_t)ml5_fp8_e4m3(a1.x, inv) << 16) | ((uint32_t)ml5_fp8_e4m3(a1.y, inv) << 24);
+   }
+-  *yp = __floats2bfloat162_rn(v[0], v[1]);
+ }
+ 
+ // out = bf16(a + epilogue(Y)): tf_ml5_epilogue_scale_bf16_inplace on Y followed by tf_ml5_add_bf16(a, Y), in one pass.
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index c0c9c2ecc8..844a59e59e 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -449,8 +449,7 @@ pub const Engine = struct {
+                 const scale = switch (ffn) {
+                     .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+-                        try types.gemmFp8Relu2(self, l.dense_ffn.w1, self.ffn_in, types.Fp8Input.of(pq.ffn), self.dense_inter, B, inter, dim);
+-                        break :blk try types.gemmFp8Deferred(self, l.dense_ffn.w2, self.dense_inter, .quantize, self.ffn_out, B, dim, inter);
++                        break :blk try types.reluFfn(self, l.dense_ffn.w1, l.dense_ffn.w2, self.ffn_in, types.Fp8Input.of(pq.ffn), self.dense_inter, self.ffn_out, B, inter, dim);
+                     },
+                     .moe => blk: {
+                         try types.recordMoeShared(self, &l.moe, B, dim, pq.ffn);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index f3edbe760c..d107577292 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -80,6 +80,7 @@ pub const Kernels = struct {
+     quant_x_fp8_row: CUfunction,
+     epilogue_scale_bf16_inplace: CUfunction,
+     epilogue_scale_relu2_bf16_inplace: CUfunction,
++    epilogue_relu2_quant_fp8: CUfunction,
+     epilogue_scale_add_bf16: CUfunction,
+     moe_sum_slots_bf16: CUfunction,
+     moe_sum_norm_quant: CUfunction,
+@@ -134,6 +135,7 @@ pub const Kernels = struct {
+             .quant_x_fp8_row = try c.getFn(mod, "tf_ml5_quant_x_fp8_row"),
+             .epilogue_scale_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_bf16_inplace"),
+             .epilogue_scale_relu2_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_relu2_bf16_inplace"),
++            .epilogue_relu2_quant_fp8 = try c.getFn(mod, "tf_ml5_epilogue_relu2_quant_fp8"),
+             .epilogue_scale_add_bf16 = try c.getFn(mod, "tf_ml5_epilogue_scale_add_bf16"),
+             .moe_sum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_sum_slots_bf16"),
+             .moe_sum_norm_quant = try c.getFn(mod, "tf_ml5_moe_sum_norm_quant"),
+@@ -672,12 +674,38 @@ pub fn gemmFp8Deferred(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8I
+     return gemmFp8Raw(eng, lin, x, input, y, B, N, K);
+ }
+ 
+-/// y = clamped_relu2(x . W), with the dequant epilogue and the activation in one pass when cuBLAS runs the GEMM.
+-pub fn gemmFp8Relu2(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    const pending = try gemmFp8Deferred(eng, lin, x, input, y, B, N, K) orelse return clampedRelu2(eng, y, y, @as(i64, B) * N);
++/// Widest activation tf_ml5_epilogue_relu2_quant_fp8 keeps in registers (4 * 256 * ML5_RELU2_QUANT_ITERS).
++const RELU2_QUANT_MAX_N = 4 * 256 * 16;
++
++/// out = w2 . clamped_relu2(w1 . x), the dense FFN and the shared expert, with the [B, N] activation in inter.
++/// Returns the dequant scales out still needs (see gemmFp8Deferred).
++pub fn reluFfn(eng: anytype, w1: Fp8Linear, w2: Fp8Linear, x: CUdeviceptr, input: Fp8Input, inter: CUdeviceptr, out: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
++    const pending = try gemmFp8Deferred(eng, w1, x, input, inter, B, N, K) orelse {
++        try clampedRelu2(eng, inter, inter, @as(i64, B) * N);
++        return gemmFp8Deferred(eng, w2, inter, .quantize, out, B, K, N);
++    };
+     var sc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
+     var inv: f32 = 1.0 / sc;
+-    try pending.launch(eng, eng.k.epilogue_scale_relu2_bf16_inplace, y, B, N, &.{ &sc, &inv });
++    // When cuBLAS also runs w2 it reads only the FP8 copy, so one pass applies the epilogue and the activation and
++    // quantizes straight into the shared buffer; inter keeps the raw w1 output. fp8Plan rules out the GEMV fallback,
++    // which would read inter, as it does for moe_sum_norm_quant.
++    const m_pad = bucketM(B);
++    const clt = &eng.cublas.?;
++    if (w2.bf16 == 0 and @rem(N, 4) == 0 and N <= RELU2_QUANT_MAX_N and clt.fp8Plan(@intCast(m_pad), @intCast(K), @intCast(N)) != null) {
++        var py = inter;
++        var pws = pending.ws;
++        var pxs = pending.xs;
++        var pq = clt.fp8_x;
++        var pqs = clt.fp8_x_scale;
++        var pm = B;
++        var pmp = m_pad;
++        var pn = N;
++        var args = [_]?*anyopaque{ &py, &pws, &pxs, &pq, &pqs, &pm, &pmp, &pn, &sc, &inv };
++        try eng.cuda.launchOn(eng.stream, eng.k.epilogue_relu2_quant_fp8, .{ @intCast(m_pad), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        return gemmFp8Deferred(eng, w2, inter, .reuse, out, B, K, N);
++    }
++    try pending.launch(eng, eng.k.epilogue_scale_relu2_bf16_inplace, inter, B, N, &.{ &sc, &inv });
++    return gemmFp8Deferred(eng, w2, inter, .quantize, out, B, K, N);
+ }
+ 
+ /// True when gemmFp8 on B rows takes the cuBLAS path, which reads quantized input.
+@@ -930,8 +958,8 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+ /// shared_out = shared expert(ffn_in). ffn_q: ffn_in's FP8 copy, if its norm wrote one.
+ pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32, ffn_q: ?QuantX) !void {
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+-    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, Fp8Input.of(ffn_q), self.dense_inter, B, hidden_e, dim);
+-    try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
++    const pending = try reluFfn(self, m.shared_w1, m.shared_w2, self.ffn_in, Fp8Input.of(ffn_q), self.dense_inter, self.shared_out, B, hidden_e, dim);
++    if (pending) |s| try s.apply(self, self.shared_out, B, dim);
+ }
+ 
+ /// ffn_out = shared_out + routed_out, applying the dequant scales routed_out still needs.

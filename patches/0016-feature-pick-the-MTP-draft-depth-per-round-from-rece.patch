@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:35:00 +0100
+Subject: [PATCH 16/70] feature: pick the MTP draft depth per round from recent
+ acceptance
+
+---
+ zig/src/families/mistral5/cuda_engine.zig |  49 +++++----
+ zig/src/families/mistral5/cuda_mtp.zig    |  18 ++--
+ zig/src/families/mistral5/cuda_types.zig  |  10 +-
+ zig/src/families/mistral5/draft_depth.zig | 126 ++++++++++++++++++++++
+ zig/src/families/mistral5/scheduler.zig   |  12 ++-
+ 5 files changed, 180 insertions(+), 35 deletions(-)
+ create mode 100644 zig/src/families/mistral5/draft_depth.zig
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 710f2dae30..d53ac818b2 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -36,10 +36,9 @@ pub const Engine = struct {
+     /// M5_MTP_SEQS: most streams that draft in one round, 1 to MAX_VERIFY_SEQS. Default 4: with the draft-vocab
+     /// head a shared round beats plain decode by about 8% at 2 streams, 6% at 3 and 4% at 4.
+     mtp_seqs: usize = 4,
+-    /// M5_MTP_DEPTH: drafts per MTP round, 1 to MTP_DEPTH. Read before the verify graphs are captured. Default 1:
+-    /// the head accepts about half of its first drafts and much less after that, so deeper rounds cost more than they
+-    /// save on a GB10.
+-    mtp_depth: usize = 1,
++    /// M5_MTP_DEPTH: the most drafts per MTP round, 1 to MTP_DEPTH. Each round picks its depth up to this from the
++    /// streams' recent acceptance (draft_depth.zig); 1 turns that off. Read before the verify graphs are captured.
++    mtp_max_depth: usize = MTP_DEPTH,
+ 
+     tok_embeddings: CUdeviceptr = 0,
+     readout_logit: CUdeviceptr = 0,
+@@ -50,8 +49,9 @@ pub const Engine = struct {
+     gdp_pools: []GdpPool,
+     mqa_pools: []MqaPool,
+     decode_graphs: []?cuda_api.CUgraphExec,
+-    verify_graphs: [MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(null),
+-    verify_sampled_graphs: [MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(null),
++    /// [depth - 1][streams - 1]
++    verify_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
++    verify_sampled_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
+     mtp: mtp_mod.MtpRuntime = .{},
+     cublas: ?cublas_mod.CublasLt = null,
+     prefix: prefix_mod.PrefixCache = .{},
+@@ -191,8 +191,8 @@ pub const Engine = struct {
+         self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
+         self.prefix = try prefix_mod.PrefixCache.init(&self);
+         if (std.c.getenv("M5_MTP_DEPTH")) |v| {
+-            self.mtp_depth = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpDepth;
+-            if (self.mtp_depth < 1 or self.mtp_depth > MTP_DEPTH) return error.InvalidMtpDepth;
++            self.mtp_max_depth = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpDepth;
++            if (self.mtp_max_depth < 1 or self.mtp_max_depth > MTP_DEPTH) return error.InvalidMtpDepth;
+         }
+         try self.resetState();
+         try self.captureGraphs();
+@@ -202,13 +202,13 @@ pub const Engine = struct {
+     pub fn deinit(self: *Engine) void {
+         self.prefix.deinit(self.a);
+         if (self.cublas) |*clt| clt.deinit(&self.cuda);
+-        for (self.verify_sampled_graphs) |mg| if (mg) |g| {
++        for (self.verify_sampled_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+         for (self.decode_graphs) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+-        for (self.verify_graphs) |mg| if (mg) |g| {
++        for (self.verify_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+         if (self.mtp.snaps.len > 0) self.a.free(self.mtp.snaps);
+@@ -247,6 +247,13 @@ pub const Engine = struct {
+         self.mtp.backlog.count[slot] = 0;
+     }
+ 
++    /// The deepest MTP round `streams` streams can share: up to M5_MTP_DEPTH, with every verify row below
++    /// CUBLAS_MIN_ROWS so verified tokens match plain one-token decode.
++    pub fn maxMtpDepth(self: *const Engine, streams: usize) usize {
++        comptime std.debug.assert((types.CUBLAS_MIN_ROWS - 1) / MAX_VERIFY_SEQS >= 2);
++        return @min(self.mtp_max_depth, (types.CUBLAS_MIN_ROWS - 1) / streams - 1);
++    }
++
+     fn captureGraphs(self: *Engine) !void {
+         for (1..self.num_slots + 1) |bs| {
+             try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+@@ -259,33 +266,33 @@ pub const Engine = struct {
+             self.decode_graphs[bs - 1] = exec;
+         }
+         const max_vs = @min(@as(usize, self.num_slots), MAX_VERIFY_SEQS);
+-        for (1..max_vs + 1) |ns| {
++        for (1..max_vs + 1) |ns| for (1..self.maxMtpDepth(ns) + 1) |depth| {
+             try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+             // The MTP draft steps, the on-GPU advance and the (depth+1)-token base verify in one graph.
+-            for (0..self.mtp_depth) |d| {
++            for (0..depth) |d| {
+                 const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+                 const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+                 try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
+-                try mtp_mod.launchAdvanceStep(self, ns, d);
++                try mtp_mod.launchAdvanceStep(self, ns, d, depth + 1);
+             }
+-            try self.recordBatch(@intCast(ns), @intCast(self.mtp_depth + 1), true, true, true);
++            try self.recordBatch(@intCast(ns), @intCast(depth + 1), true, true, true);
+             var graph: cuda_api.CUgraph = undefined;
+             try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
+             defer _ = self.cuda.cuGraphDestroy(graph);
+             var exec: cuda_api.CUgraphExec = undefined;
+             try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
+-            self.verify_graphs[ns - 1] = exec;
++            self.verify_graphs[depth - 1][ns - 1] = exec;
+ 
+             // Sampled verify: the same base forward, writing full logits_buf rows for rejection sampling.
+             try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-            try self.recordBatch(@intCast(ns), @intCast(self.mtp_depth + 1), true, true, false);
++            try self.recordBatch(@intCast(ns), @intCast(depth + 1), true, true, false);
+             var sgraph: cuda_api.CUgraph = undefined;
+             try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &sgraph));
+             defer _ = self.cuda.cuGraphDestroy(sgraph);
+             var sexec: cuda_api.CUgraphExec = undefined;
+             try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&sexec, sgraph, 0));
+-            self.verify_sampled_graphs[ns - 1] = sexec;
+-        }
++            self.verify_sampled_graphs[depth - 1][ns - 1] = sexec;
++        };
+     }
+ 
+     fn findLayerByCkpt(self: *Engine, ckpt_idx: usize) ?*LayerWeights {
+@@ -654,11 +661,12 @@ pub const Engine = struct {
+         slots: []const i32,
+         cur_tokens: []const i32,
+         positions: []const i32,
++        depth: usize,
+         out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
+         out_counts: *[MAX_VERIFY_SEQS]usize,
+     ) !void {
+         for (slots) |sl| try mtp_mod.backlogFlush(self, @intCast(sl), std.math.maxInt(i32));
+-        try mtp_mod.forwardMtpBatch(self, slots, cur_tokens, positions, out_tokens, out_counts);
++        try mtp_mod.forwardMtpBatch(self, slots, cur_tokens, positions, depth, out_tokens, out_counts);
+         self.appendRoundTokens(slots, cur_tokens, out_tokens, out_counts);
+     }
+ 
+@@ -671,11 +679,12 @@ pub const Engine = struct {
+         top_ps: []const f32,
+         min_ps: []const f32,
+         rngs: []*std.Random.DefaultPrng,
++        depth: usize,
+         out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
+         out_counts: *[MAX_VERIFY_SEQS]usize,
+     ) !void {
+         for (slots) |sl| try mtp_mod.backlogFlush(self, @intCast(sl), std.math.maxInt(i32));
+-        try mtp_mod.forwardMtpSampled(self, slots, cur_tokens, positions, temps, top_ps, min_ps, rngs, out_tokens, out_counts);
++        try mtp_mod.forwardMtpSampled(self, slots, cur_tokens, positions, temps, top_ps, min_ps, rngs, depth, out_tokens, out_counts);
+         self.appendRoundTokens(slots, cur_tokens, out_tokens, out_counts);
+     }
+ 
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index a173d7098f..86c445dc17 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -319,8 +319,8 @@ fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUde
+     try eng.cuda.launchOn(eng.stream, eng.k.argmax_reduce, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args2);
+ }
+ 
+-/// Feeds draft `step` of each of the S sequences into its (mtp_depth+1)-token verify row and advances the MTP inputs.
+-pub fn launchAdvanceStep(eng: anytype, S: usize, step: usize) !void {
++/// Feeds draft `step` of each of the S sequences into its `verify_k`-token verify row and advances the MTP inputs.
++pub fn launchAdvanceStep(eng: anytype, S: usize, step: usize, verify_k: usize) !void {
+     var pdo = eng.mtp.d_mtp_out_ids;
+     var pmt = eng.mtp.d_mtp_tids;
+     var pmp = eng.mtp.d_mtp_pos;
+@@ -328,7 +328,7 @@ pub fn launchAdvanceStep(eng: anytype, S: usize, step: usize) !void {
+     var pad = eng.mtp.d_all_drafts;
+     var pS: i32 = @intCast(S);
+     var pst: i32 = @intCast(step);
+-    var pk: i32 = @intCast(eng.mtp_depth + 1);
++    var pk: i32 = @intCast(verify_k);
+     var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst, &pk };
+     try eng.cuda.launchOn(eng.stream, eng.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+ }
+@@ -459,17 +459,17 @@ pub fn rollbackSlot(eng: anytype, slot: usize, seq_idx: usize, accept_idx: usize
+     }
+ }
+ 
+-/// Runs fused 3-step MTP draft + 4-token base verify in one CUDA Graph launch for S<=4 greedy slots.
++/// Runs `depth` MTP draft steps and the (depth+1)-token base verify in one CUDA Graph launch for S<=4 greedy slots.
+ pub fn forwardMtpBatch(
+     self: anytype,
+     slots: []const i32,
+     cur_tokens: []const i32,
+     positions: []const i32,
++    depth: usize,
+     out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
+     out_counts: *[MAX_VERIFY_SEQS]usize,
+ ) !void {
+     const S = slots.len;
+-    const depth = self.mtp_depth;
+     const K = depth + 1;
+     const dim_bytes: usize = self.cfg.dim * 2;
+     var step_pos: [MAX_VERIFY_SEQS]i32 = undefined;
+@@ -496,7 +496,7 @@ pub fn forwardMtpBatch(
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(v_slots[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(v_pos[0..total]), self.stream);
+ 
+-    try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_graphs[S - 1].?, self.stream));
++    try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_graphs[depth - 1][S - 1].?, self.stream));
+ 
+     var all_drafts: [MTP_DEPTH * MAX_VERIFY_SEQS]i32 = undefined;
+     var preds: [MAX_VERIFY_SEQS * VERIFY_K]i32 = undefined;
+@@ -558,11 +558,11 @@ pub fn forwardMtpSampled(
+     top_ps: []const f32,
+     min_ps: []const f32,
+     rngs: []*std.Random.DefaultPrng,
++    depth: usize,
+     out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
+     out_counts: *[MAX_VERIFY_SEQS]usize,
+ ) !void {
+     const S = slots.len;
+-    const depth = self.mtp_depth;
+     const K = depth + 1;
+     const dim_bytes: usize = self.cfg.dim * 2;
+     const vocab: usize = self.cfg.vocab_size;
+@@ -603,11 +603,11 @@ pub fn forwardMtpSampled(
+         const dl_ptr = self.mtp.draft_logits + d * S * vocab_bytes;
+         try draftLogits(self, h_out, dl_ptr, @intCast(S));
+         try types.launchSampleTopp(self, dl_ptr, temps, top_ps, min_ps, seeds[d][0..S], self.mtp.d_mtp_out_ids, @intCast(S));
+-        try launchAdvanceStep(self, S, d);
++        try launchAdvanceStep(self, S, d, K);
+     }
+ 
+     // 2. One (depth+1)-token base forward per stream, writing logits_buf rows [i * K + k].
+-    try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_sampled_graphs[S - 1].?, self.stream));
++    try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_sampled_graphs[depth - 1][S - 1].?, self.stream));
+ 
+     // 3. Exact rejection sampling per stream.
+     for (0..S) |i| {
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index f59ee54aee..53ea8e4b5b 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -550,6 +550,10 @@ pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positio
+     try eng.cuda.launchOn(eng.stream, eng.k.mqa_dec_combine, .{ @intCast(cfg.n_heads * cfg.head_dim / MQA_DEC_DIMS), @intCast(B), 1 }, .{ MQA_DEC_DIMS, 1, 1 }, 2 * cfg.dsa.topk * 4, &cargs);
+ }
+ 
++/// From this many rows the dense GEMMs run on cuBLAS with FP8 activations instead of the per-row GEMV kernels, so
++/// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
++pub const CUBLAS_MIN_ROWS = 16;
++
+ fn bucketM(B: i32) i32 {
+     if (B <= 32) return 32;
+     if (B <= 64) return 64;
+@@ -571,7 +575,7 @@ pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr
+ 
+ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !void {
+     if (lin.bf16 != 0) return gemmBf16(eng, lin.bf16, x, y, B, N, K);
+-    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+         const m_pad: i32 = bucketM(B);
+         var clt = &eng.cublas.?;
+         if (!reuse_x) {
+@@ -609,7 +613,7 @@ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+ }
+ 
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+         if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), false, eng.stream)) return;
+     }
+     var pw = w;
+@@ -623,7 +627,7 @@ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
+ }
+ 
+ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+         if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), true, eng.stream)) return;
+     }
+     var pw = w;
+diff --git a/zig/src/families/mistral5/draft_depth.zig b/zig/src/families/mistral5/draft_depth.zig
+new file mode 100644
+index 0000000000..afb2a8b74d
+--- /dev/null
++++ b/zig/src/families/mistral5/draft_depth.zig
+@@ -0,0 +1,126 @@
++//! Per-round MTP draft depth from each stream's recent acceptance. Depth never changes the output, only how many
++//! tokens a round verifies, so this only trades round time against expected accepted tokens.
++const std = @import("std");
++const mtp = @import("cuda_mtp.zig");
++
++const MAX_DEPTH = mtp.MTP_DEPTH;
++
++/// Extra round time per extra draft, relative to a depth-1 round, by streams in the round. Measured on a GB10
++/// (2026-12-18, greedy decode, ~600-token context): each extra verified token pulls about ten more distinct experts
++/// per MoE layer, which costs more as more streams share the round.
++const DEPTH_COST = [mtp.MAX_VERIFY_SEQS]f32{ 0.176, 0.238, 0.28, 0.324 };
++
++/// A deeper round must promise this much more throughput. It keeps noisy prose streams from paying for exploratory
++/// rounds (simulated: prose -0.1% instead of -0.7%) while counting and copying keep their +34% and +10%.
++const DEEPER_MARGIN: f32 = 1.04;
++
++/// How often a stream's drafts are accepted at each position, as running averages.
++pub const DraftStats = struct {
++    /// accept[k]: chance draft k is accepted given drafts 0..k-1 were. The priors sit near the measured prose
++    /// rates, so a new stream starts at depth 1 and moves deeper once its first drafts keep landing.
++    accept: [MAX_DEPTH]f32 = .{ 0.5, 0.45, 0.45 },
++
++    const RATE = 0.1;
++    /// Unjudged positions drift toward the one before them. Later drafts land about as often as the first one
++    /// (copy 73/71/67%, prose 47/36/36%), and without the drift one early rejection would pin a stream at
++    /// depth 1 for good, since a depth-1 round never judges a second draft.
++    const DRIFT = 0.05;
++
++    /// Records a round that drafted `depth` tokens and accepted the first `n_acc` of them.
++    pub fn record(self: *DraftStats, depth: usize, n_acc: usize) void {
++        // Draft k was judged only if every earlier draft was accepted.
++        const judged = @min(depth, n_acc + 1);
++        for (0..judged) |k| {
++            const hit: f32 = if (k < n_acc) 1.0 else 0.0;
++            self.accept[k] += RATE * (hit - self.accept[k]);
++        }
++        for (@max(judged, 1)..MAX_DEPTH) |k| self.accept[k] += DRIFT * (self.accept[k - 1] - self.accept[k]);
++    }
++
++    /// Expected tokens a round of `depth` drafts emits: the verified token plus each accepted draft.
++    pub fn expectedTokens(self: *const DraftStats, depth: usize) f32 {
++        var total: f32 = 1.0;
++        var reach: f32 = 1.0;
++        for (self.accept[0..depth]) |a| {
++            reach *= a;
++            total += reach;
++        }
++        return total;
++    }
++};
++
++/// The depth up to `max_depth` with the most expected tokens per unit of round time for these streams.
++pub fn choose(streams: []const *const DraftStats, max_depth: usize) usize {
++    const cost = DEPTH_COST[streams.len - 1];
++    var best: usize = 1;
++    var best_rate: f32 = 0.0;
++    for (1..max_depth + 1) |d| {
++        var tokens: f32 = 0.0;
++        for (streams) |s| tokens += s.expectedTokens(d);
++        const time = (1.0 + cost * @as(f32, @floatFromInt(d - 1))) * (if (d > 1) DEEPER_MARGIN else 1.0);
++        const rate = tokens / time;
++        if (rate > best_rate) {
++            best = d;
++            best_rate = rate;
++        }
++    }
++    return best;
++}
++
++test "a new stream drafts one token; a stream whose drafts keep landing goes deeper" {
++    var s = DraftStats{};
++    try std.testing.expectEqual(@as(usize, 1), choose(&.{&s}, MAX_DEPTH));
++    for (0..20) |_| s.record(3, 3);
++    try std.testing.expectEqual(@as(usize, 3), choose(&.{&s}, MAX_DEPTH));
++    try std.testing.expectEqual(@as(usize, 2), choose(&.{&s}, 2));
++}
++
++test "rejections pull the depth back down" {
++    var s = DraftStats{ .accept = .{ 0.9, 0.9, 0.9 } };
++    for (0..20) |_| s.record(1, 0);
++    try std.testing.expectEqual(@as(usize, 1), choose(&.{&s}, MAX_DEPTH));
++}
++
++test "one early second-draft miss does not pin a stream whose first drafts keep landing" {
++    var s = DraftStats{};
++    s.record(2, 1);
++    s.record(2, 1);
++    var deepest: usize = 1;
++    for (0..40) |_| {
++        const d = choose(&.{&s}, MAX_DEPTH);
++        deepest = @max(deepest, d);
++        s.record(d, 1); // the first draft always lands
++    }
++    try std.testing.expect(deepest >= 2);
++}
++
++/// Tokens per unit of one-stream round time over `rounds` rounds whose drafts land at the rates in `land`.
++fn simulate(land: [MAX_DEPTH]f32, fixed_depth: ?usize, rounds: usize) f32 {
++    var s = DraftStats{};
++    var prng = std.Random.DefaultPrng.init(3);
++    const r = prng.random();
++    var tokens: f32 = 0.0;
++    var time: f32 = 0.0;
++    for (0..rounds) |_| {
++        const d = fixed_depth orelse choose(&.{&s}, MAX_DEPTH);
++        var n: usize = 0;
++        while (n < d and r.float(f32) < land[n]) n += 1;
++        s.record(d, n);
++        tokens += @floatFromInt(n + 1);
++        time += 1.0 + DEPTH_COST[0] * @as(f32, @floatFromInt(d - 1));
++    }
++    return tokens / time;
++}
++
++test "prose loses under 1% to depth 1; a counting stream gains over 25%" {
++    const prose = [_]f32{ 0.47, 0.36, 0.36 };
++    try std.testing.expect(simulate(prose, null, 4000) > 0.99 * simulate(prose, 1, 4000));
++    const count = [_]f32{ 0.95, 0.89, 0.89 };
++    try std.testing.expect(simulate(count, null, 4000) > 1.25 * simulate(count, 1, 4000));
++}
++
++test "more streams need higher acceptance before a deeper round pays" {
++    const s = DraftStats{ .accept = .{ 0.7, 0.6, 0.5 } };
++    try std.testing.expectEqual(@as(usize, 2), choose(&.{&s}, MAX_DEPTH));
++    try std.testing.expectEqual(@as(usize, 1), choose(&.{ &s, &s, &s, &s }, MAX_DEPTH));
++}
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index aa734358d3..6dd7918431 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const engine_mod = @import("cuda_engine.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const chat_mod = @import("chat.zig");
++const draft_depth = @import("draft_depth.zig");
+ const Allocator = std.mem.Allocator;
+ 
+ pub const ReqState = struct {
+@@ -32,6 +33,7 @@ pub const ReqState = struct {
+     pos: u32 = 0,
+     next_tok: u32 = 0,
+     generated: u32 = 0,
++    drafts: draft_depth.DraftStats = .{},
+ 
+     pub fn pushToken(self: *ReqState, tok: u32) !void {
+         self.mu.lockUncancelable(self.io);
+@@ -332,11 +334,14 @@ pub const Scheduler = struct {
+             if (use_greedy_mtp or use_sampled_mtp) {
+                 var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
+                 var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
++                var stats: [engine_mod.MAX_VERIFY_SEQS]*const draft_depth.DraftStats = undefined;
++                for (0..B) |i| stats[i] = &reqs[i].drafts;
++                const depth = draft_depth.choose(stats[0..B], self.eng.maxMtpDepth(B));
+                 const td_s = std.Io.Clock.awake.now(self.io);
+                 const mtp_res = if (use_greedy_mtp)
+-                    self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], &spec_toks, &spec_cnts)
++                    self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], depth, &spec_toks, &spec_cnts)
+                 else
+-                    self.eng.forwardMtpSampled(slots[0..B], tids[0..B], pos_arr[0..B], temps[0..B], top_ps[0..B], min_ps[0..B], rngs[0..B], &spec_toks, &spec_cnts);
++                    self.eng.forwardMtpSampled(slots[0..B], tids[0..B], pos_arr[0..B], temps[0..B], top_ps[0..B], min_ps[0..B], rngs[0..B], depth, &spec_toks, &spec_cnts);
+                 mtp_res catch {
+                     for (0..B) |i| {
+                         reqs[i].markDone("error", true);
+@@ -352,6 +357,7 @@ pub const Scheduler = struct {
+                 for (0..B) |i| {
+                     round_toks += spec_cnts[i];
+                     round_acc += spec_cnts[i] - 1;
++                    reqs[i].drafts.record(depth, spec_cnts[i] - 1);
+                 }
+                 var hist: [engine_mod.MTP_DEPTH + 1]u64 = @splat(0);
+                 for (0..B) |i| hist[spec_cnts[i] - 1] += 1;
+@@ -360,7 +366,7 @@ pub const Scheduler = struct {
+                     defer self.mu.unlock(self.io);
+                     self.completion_tokens_total += round_toks;
+                     self.decode_ns_total += round_ns;
+-                    self.drafted_total += @as(u64, B) * self.eng.mtp_depth;
++                    self.drafted_total += @as(u64, B) * depth;
+                     self.accepted_total += round_acc;
+                     for (&self.accept_hist, hist) |*h, n| h.* += n;
+                     self.markDecode(td_e.nanoseconds, round_toks);

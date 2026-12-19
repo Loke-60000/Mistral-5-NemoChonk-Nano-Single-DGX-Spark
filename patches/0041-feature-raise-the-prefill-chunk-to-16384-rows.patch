@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:55:00 +0100
+Subject: [PATCH 41/70] feature: raise the prefill chunk to 16384 rows
+
+Each chunk reads all routed expert weights once, so a bigger chunk spreads that read over more tokens. MoE GEMM time per token drops 18% (2.95 to 2.41 us), and a 24000-word prompt prefills in 5.15 s instead of 5.34 s. Greedy replies are unchanged, including a 21K-token prompt that crosses chunk boundaries. 32768 rows gave no gain and changed that reply. Costs about 3 GB more memory.
+---
+ zig/src/families/mistral5/cuda_types.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 135aac739f..513c310d6f 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -7,7 +7,7 @@ const Cuda = cuda_api.Cuda;
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ const CUfunction = cuda_api.CUfunction;
+ 
+-pub const MAX_PREFILL_CHUNK: usize = 8192;
++pub const MAX_PREFILL_CHUNK: usize = 16384;
+ /// Output rows per block of the MoE prefill kernels (ml5_moe_tc::BN); expert hidden and latent dims are multiples.
+ const MOE_TC_BN: i32 = 128;
+ /// Largest W1 (expert latent) and W2 (expert hidden) reduction dims the MoE TC kernels hold scales for.

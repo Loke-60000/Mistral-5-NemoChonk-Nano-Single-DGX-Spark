@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:05:00 +0100
+Subject: [PATCH 37/70] feature: fuse FP8 GEMM dequant epilogues into relu2,
+ the FFN add and the wide write
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          |  65 +++++++-----
+ zig/kernels/cuda/mistral5_prefill.cuh     |  49 +++++++++
+ zig/src/families/mistral5/cuda_engine.zig |  38 +++----
+ zig/src/families/mistral5/cuda_types.zig  | 115 ++++++++++++++++------
+ 4 files changed, 195 insertions(+), 72 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 1e7da9e809..891a739a13 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -86,6 +86,24 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
+   return __uint_as_float(bits);
+ }
+ 
++// update[row, 4*c4 .. 4*c4+3] as floats. ws/xs set: the output of a cuBLAS FP8 GEMM whose dequant epilogue
++// (tf_ml5_epilogue_scale_bf16_inplace) is still pending, applied here with the same rounding.
++__device__ __forceinline__ float4 ml5_load_update4(const __nv_bfloat16* __restrict__ update, const float* __restrict__ ws,
++                                                   float xs, int64_t row, int dim, int c4) {
++  const uint2 uv = __ldg(reinterpret_cast<const uint2*>(update + row * dim) + c4);
++  const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
++  const float2 a = __bfloat1622float2(up[0]), b = __bfloat1622float2(up[1]);
++  float4 u = make_float4(a.x, a.y, b.x, b.y);
++  if (ws != nullptr) {
++    const float4 w = __ldg(reinterpret_cast<const float4*>(ws) + c4);
++    u.x = __bfloat162float(__float2bfloat16(u.x * w.x * xs));
++    u.y = __bfloat162float(__float2bfloat16(u.y * w.y * xs));
++    u.z = __bfloat162float(__float2bfloat16(u.z * w.z * xs));
++    u.w = __bfloat162float(__float2bfloat16(u.w * w.w * xs));
++  }
++  return u;
++}
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -160,6 +178,8 @@ __global__ void tf_ml5_wide_read_rms_norm(
+ __global__ void tf_ml5_wide_write(
+     float* __restrict__ streams,
+     const __nv_bfloat16* __restrict__ update,
++    const float* __restrict__ up_ws,
++    const float* __restrict__ up_xs,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     int rows, int num_res, int dim, float max_forget) {
+@@ -179,20 +199,17 @@ __global__ void tf_ml5_wide_write(
+   const int row = (int)(gidx / d4);
+   const int c4 = (int)(gidx - (int64_t)row * d4);
+ 
+-  const uint2 uv = __ldg(reinterpret_cast<const uint2*>(update) + gidx);
+-  const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+-  const float2 u0 = __bfloat1622float2(up[0]);
+-  const float2 u1 = __bfloat1622float2(up[1]);
++  const float4 u = ml5_load_update4(update, up_ws, up_ws ? up_xs[row] : 0.0f, row, dim, c4);
+ 
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim) + c4;
+   for (int r = 0; r < num_res; ++r) {
+     const float w = sw[r];
+     const float ret = sr[r];
+     float4 s = base4[(int64_t)r * d4];
+-    s.x = fmaf(s.x, ret, u0.x * w);
+-    s.y = fmaf(s.y, ret, u0.y * w);
+-    s.z = fmaf(s.z, ret, u1.x * w);
+-    s.w = fmaf(s.w, ret, u1.y * w);
++    s.x = fmaf(s.x, ret, u.x * w);
++    s.y = fmaf(s.y, ret, u.y * w);
++    s.z = fmaf(s.z, ret, u.z * w);
++    s.w = fmaf(s.w, ret, u.w * w);
+     base4[(int64_t)r * d4] = s;
+   }
+ }
+@@ -287,6 +304,8 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+     float* __restrict__ streams,
+     const __nv_bfloat16* __restrict__ update,
++    const float* __restrict__ up_ws,
++    const float* __restrict__ up_xs,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     const __nv_bfloat16* __restrict__ read_logit0,
+@@ -312,25 +331,23 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+ 
+   const int d4 = dim >> 2;
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+-  const uint2* up4 = reinterpret_cast<const uint2*>(update + (int64_t)row * dim);
++  const float up_x = up_ws ? up_xs[row] : 0.0f;
+   float4 loc0[4], loc1[4];
+   float sq0 = 0.0f, sq1 = 0.0f;
+   // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+ #pragma unroll
+   for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+     if (c4 >= d4) break;
+-    const uint2 uv = __ldg(up4 + c4);
+-    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+-    const float2 u0 = __bfloat1622float2(up[0]), u1 = __bfloat1622float2(up[1]);
++    const float4 u = ml5_load_update4(update, up_ws, up_x, row, dim, c4);
+     float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+     float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+       float4 s = base4[(int64_t)r * d4 + c4];
+       const float w = sw[r], ret = sr[r];
+-      s.x = fmaf(s.x, ret, u0.x * w);
+-      s.y = fmaf(s.y, ret, u0.y * w);
+-      s.z = fmaf(s.z, ret, u1.x * w);
+-      s.w = fmaf(s.w, ret, u1.y * w);
++      s.x = fmaf(s.x, ret, u.x * w);
++      s.y = fmaf(s.y, ret, u.y * w);
++      s.z = fmaf(s.z, ret, u.z * w);
++      s.w = fmaf(s.w, ret, u.w * w);
+       base4[(int64_t)r * d4 + c4] = s;
+       const float k0 = f0[r], k1 = f1[r];
+       a0.x = fmaf(k0, s.x, a0.x); a0.y = fmaf(k0, s.y, a0.y); a0.z = fmaf(k0, s.z, a0.z); a0.w = fmaf(k0, s.w, a0.w);
+@@ -387,6 +404,8 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+ __global__ void tf_ml5_wide_write_read_rms_norm(
+     float* __restrict__ streams,
+     const __nv_bfloat16* __restrict__ update,
++    const float* __restrict__ up_ws,
++    const float* __restrict__ up_xs,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     const __nv_bfloat16* __restrict__ read_logit,
+@@ -407,24 +426,22 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+ 
+   const int d4 = dim >> 2;
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+-  const uint2* up4 = reinterpret_cast<const uint2*>(update + (int64_t)row * dim);
++  const float up_x = up_ws ? up_xs[row] : 0.0f;
+   float4 loc[4];
+   float sum_sq = 0.0f;
+   // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+ #pragma unroll
+   for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+     if (c4 >= d4) break;
+-    const uint2 uv = __ldg(up4 + c4);
+-    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+-    const float2 u0 = __bfloat1622float2(up[0]), u1 = __bfloat1622float2(up[1]);
++    const float4 u = ml5_load_update4(update, up_ws, up_x, row, dim, c4);
+     float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+       float4 s = base4[(int64_t)r * d4 + c4];
+       const float w = sw[r], ret = sr[r], f = sf[r];
+-      s.x = fmaf(s.x, ret, u0.x * w);
+-      s.y = fmaf(s.y, ret, u0.y * w);
+-      s.z = fmaf(s.z, ret, u1.x * w);
+-      s.w = fmaf(s.w, ret, u1.y * w);
++      s.x = fmaf(s.x, ret, u.x * w);
++      s.y = fmaf(s.y, ret, u.y * w);
++      s.z = fmaf(s.z, ret, u.z * w);
++      s.w = fmaf(s.w, ret, u.w * w);
+       base4[(int64_t)r * d4 + c4] = s;
+       a.x = fmaf(f, s.x, a.x); a.y = fmaf(f, s.y, a.y); a.z = fmaf(f, s.z, a.z); a.w = fmaf(f, s.w, a.w);
+     }
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index fe85134bf7..942f0bec2a 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -95,6 +95,55 @@ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+   *yp = __floats2bfloat162_rn(yv.x * ws.x * xs, yv.y * ws.y * xs);
+ }
+ 
++// tf_ml5_epilogue_scale_bf16_inplace followed by tf_ml5_clamped_relu2, in one pass.
++__global__ void tf_ml5_epilogue_scale_relu2_bf16_inplace(
++    __nv_bfloat16* __restrict__ Y,
++    const float* __restrict__ w_scales,
++    const float* __restrict__ x_scales,
++    int M, int N, float scale, float inv_scale) {
++  ML5_PDL_ENTRY();
++  const int n2 = N >> 1;
++  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  if (idx >= (int64_t)M * n2) return;
++  const int m = (int)(idx / n2);
++  const int c2 = (int)(idx - (int64_t)m * n2);
++  const float xs = __ldg(x_scales + m);
++  const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scales) + c2);
++  __nv_bfloat162* yp = reinterpret_cast<__nv_bfloat162*>(Y) + idx;
++  const float2 yv = __bfloat1622float2(*yp);
++  float v[2] = {__bfloat162float(__float2bfloat16(yv.x * ws.x * xs)), __bfloat162float(__float2bfloat16(yv.y * ws.y * xs))};
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    const float c = scale * tanhf(v[i] * inv_scale);
++    const float r = c > 0.0f ? c : 0.0f;
++    v[i] = r * r;
++  }
++  *yp = __floats2bfloat162_rn(v[0], v[1]);
++}
++
++// out = bf16(a + epilogue(Y)): tf_ml5_epilogue_scale_bf16_inplace on Y followed by tf_ml5_add_bf16(a, Y), in one pass.
++__global__ void tf_ml5_epilogue_scale_add_bf16(
++    const __nv_bfloat16* __restrict__ Y,
++    const float* __restrict__ w_scales,
++    const float* __restrict__ x_scales,
++    int M, int N,
++    const __nv_bfloat16* __restrict__ a,
++    __nv_bfloat16* __restrict__ out) {
++  ML5_PDL_ENTRY();
++  const int n2 = N >> 1;
++  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  if (idx >= (int64_t)M * n2) return;
++  const int m = (int)(idx / n2);
++  const int c2 = (int)(idx - (int64_t)m * n2);
++  const float xs = __ldg(x_scales + m);
++  const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scales) + c2);
++  const float2 yv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(Y)[idx]);
++  const float2 av = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(a)[idx]);
++  const float y0 = __bfloat162float(__float2bfloat16(yv.x * ws.x * xs));
++  const float y1 = __bfloat162float(__float2bfloat16(yv.y * ws.y * xs));
++  reinterpret_cast<__nv_bfloat162*>(out)[idx] = __floats2bfloat162_rn(av.x + y0, av.y + y1);
++}
++
+ // out[b, n] = bf16(sum over slots 0..topk-1 of part[b, slot, n]), skipping slots without a valid expert.
+ __global__ void tf_ml5_moe_sum_slots_bf16(
+     const float* __restrict__ part, const int32_t* __restrict__ top_ids, __nv_bfloat16* __restrict__ out,
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index ab3aac808c..491ab1af83 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -346,26 +346,28 @@ pub const Engine = struct {
+                 if (has_mixer) try streams.readNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
+             }
+             if (l.spec.mixer) |mixer| {
+-                switch (mixer) {
++                const scale = switch (mixer) {
+                     .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
+                     .sparse_mqa => try self.recordSparseMqa(l, B, dim),
+-                    else => {},
+-                }
+-                try streams.write(self, self.mixer_out, l.attn_conn);
++                    else => null,
++                };
++                try streams.write(self, .{ .y = self.mixer_out, .scale = scale }, l.attn_conn);
+             }
+             if (l.spec.ffn) |ffn| {
+                 try streams.readNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in);
+-                switch (ffn) {
+-                    .dense_ffn => {
++                const scale = switch (ffn) {
++                    .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+-                        try types.gemmFp8(self, l.dense_ffn.w1, self.ffn_in, self.dense_inter, B, inter, dim);
+-                        try types.clampedRelu2(self, self.dense_inter, self.dense_inter, @as(i64, B) * inter);
+-                        try types.gemmFp8(self, l.dense_ffn.w2, self.dense_inter, self.ffn_out, B, dim, inter);
++                        try types.gemmFp8Relu2(self, l.dense_ffn.w1, self.ffn_in, self.dense_inter, B, inter, dim);
++                        break :blk try types.gemmFp8Deferred(self, l.dense_ffn.w2, self.dense_inter, self.ffn_out, B, dim, inter);
+                     },
+-                    .moe => try self.recordMoeWeights(&l.moe, B, dim),
+-                    else => {},
+-                }
+-                try streams.write(self, self.ffn_out, l.ffn_conn);
++                    .moe => blk: {
++                        try self.recordMoeWeights(&l.moe, B, dim);
++                        break :blk null;
++                    },
++                    else => null,
++                };
++                try streams.write(self, .{ .y = self.ffn_out, .scale = scale }, l.ffn_conn);
+             }
+         }
+ 
+@@ -385,7 +387,8 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool) !void {
++    /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
++    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool) !?types.PendingScale {
+         const B: i32 = n_seqs * steps_per_seq;
+         const g = &l.gdp;
+         const gp = &self.gdp_pools[l.gdp_pool_idx];
+@@ -511,10 +514,11 @@ pub const Engine = struct {
+             var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &pss, &pqs, &pks, &pvs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
+             try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        try types.gemmFp8(self, g.wo, self.gdp_norm_out, self.mixer_out, B, dim, o_dim);
++        return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, self.mixer_out, B, dim, o_dim);
+     }
+ 
+-    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32) !void {
++    /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
++    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32) !?types.PendingScale {
+         const m = &l.mqa;
+         const mp = &self.mqa_pools[l.mqa_pool_idx];
+         const q_total: i32 = @intCast(self.cfg.n_heads * self.cfg.head_dim);
+@@ -538,7 +542,7 @@ pub const Engine = struct {
+             try self.cuda.launchOn(self.stream, self.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+         try types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+-        try types.gemmFp8(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
++        return types.gemmFp8Deferred(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
+     }
+ 
+     pub fn recordMoeWeights(self: *Engine, m: *const types.MoeWeights, B: i32, dim: i32) !void {
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index e5d78a4091..136e916acf 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -77,6 +77,8 @@ pub const Kernels = struct {
+     quantize_bf16_to_fp8: CUfunction,
+     quant_x_fp8_row: CUfunction,
+     epilogue_scale_bf16_inplace: CUfunction,
++    epilogue_scale_relu2_bf16_inplace: CUfunction,
++    epilogue_scale_add_bf16: CUfunction,
+     moe_sum_slots_bf16: CUfunction,
+     fp8_gemm_n2: CUfunction,
+     fp8_lm_head_argmax_part: CUfunction,
+@@ -126,6 +128,8 @@ pub const Kernels = struct {
+             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
+             .quant_x_fp8_row = try c.getFn(mod, "tf_ml5_quant_x_fp8_row"),
+             .epilogue_scale_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_bf16_inplace"),
++            .epilogue_scale_relu2_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_relu2_bf16_inplace"),
++            .epilogue_scale_add_bf16 = try c.getFn(mod, "tf_ml5_epilogue_scale_add_bf16"),
+             .moe_sum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_sum_slots_bf16"),
+             .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
+             .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
+@@ -582,16 +586,52 @@ fn bucketM(B: i32) i32 {
+     return 4096;
+ }
+ 
++/// The dequant scales a cuBLAS FP8 GEMM output still needs: y[m, n] = bf16(y[m, n] * ws[n] * xs[m]).
++/// xs lives in the shared quantized-input buffer, so it is only valid until the next GEMM quantizes its input.
++pub const PendingScale = struct {
++    ws: CUdeviceptr,
++    xs: CUdeviceptr,
++
++    /// Runs an epilogue kernel f(Y, ws, xs, M, N, extra...) with one thread per output pair.
++    fn launch(self: PendingScale, eng: anytype, f: CUfunction, y: CUdeviceptr, B: i32, N: i32, extra: []const ?*anyopaque) !void {
++        var py = y;
++        var pws = self.ws;
++        var pxs = self.xs;
++        var pm = B;
++        var pn = N;
++        var args: [7]?*anyopaque = .{ &py, &pws, &pxs, &pm, &pn, null, null };
++        @memcpy(args[5 .. 5 + extra.len], extra);
++        const tot2: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(@divTrunc(N, 2))));
++        try eng.cuda.launchOn(eng.stream, f, .{ (tot2 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, args[0 .. 5 + extra.len]);
++    }
++};
++
+ pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    return gemmFp8Opt(eng, lin, x, y, B, N, K, false);
++    if (try gemmFp8Deferred(eng, lin, x, y, B, N, K)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
+ }
+ 
+ pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    return gemmFp8Opt(eng, lin, x, y, B, N, K, true);
++    if (try gemmFp8Raw(eng, lin, x, y, B, N, K, true)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
++}
++
++/// gemmFp8 that leaves the dequant epilogue to the consumer: returns its scales when y still needs them.
++pub fn gemmFp8Deferred(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
++    return gemmFp8Raw(eng, lin, x, y, B, N, K, false);
+ }
+ 
+-fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !void {
+-    if (lin.bf16 != 0) return gemmBf16(eng, lin.bf16, x, y, B, N, K);
++/// y = clamped_relu2(x . W), with the dequant epilogue and the activation in one pass when cuBLAS runs the GEMM.
++pub fn gemmFp8Relu2(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
++    const pending = try gemmFp8Deferred(eng, lin, x, y, B, N, K) orelse return clampedRelu2(eng, y, y, @as(i64, B) * N);
++    var sc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
++    var inv: f32 = 1.0 / sc;
++    try pending.launch(eng, eng.k.epilogue_scale_relu2_bf16_inplace, y, B, N, &.{ &sc, &inv });
++}
++
++fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !?PendingScale {
++    if (lin.bf16 != 0) {
++        try gemmBf16(eng, lin.bf16, x, y, B, N, K);
++        return null;
++    }
+     if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+         const m_pad: i32 = bucketM(B);
+         var clt = &eng.cublas.?;
+@@ -606,17 +646,7 @@ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+             try eng.cuda.launchOn(eng.stream, eng.k.quant_x_fp8_row, .{ @intCast(m_pad), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+         const rc = clt.runFp8(lin.w, lin.scale, y, @intCast(m_pad), @intCast(N), @intCast(K), eng.stream);
+-        if (rc == 1) {
+-            var py = y;
+-            var pws = lin.scale;
+-            var pxs = clt.fp8_x_scale;
+-            var pm = B;
+-            var pn = N;
+-            var args = [_]?*anyopaque{ &py, &pws, &pxs, &pm, &pn };
+-            const tot2: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(@divTrunc(N, 2))));
+-            try eng.cuda.launchOn(eng.stream, eng.k.epilogue_scale_bf16_inplace, .{ (tot2 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-            return;
+-        }
++        if (rc == 1) return .{ .ws = lin.scale, .xs = clt.fp8_x_scale };
+     }
+     var pw = lin.w;
+     var psc = lin.scale;
+@@ -627,6 +657,7 @@ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+     var pk = K;
+     var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pb, &pn, &pk };
+     try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
++    return null;
+ }
+ 
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+@@ -697,7 +728,7 @@ fn wideReadDualNorm(
+ 
+ fn wideWriteReadNorm(
+     eng: anytype,
+-    update: CUdeviceptr,
++    update: Update,
+     conn: WideConnWeights,
+     read_logit: CUdeviceptr,
+     norm_w: CUdeviceptr,
+@@ -705,7 +736,9 @@ fn wideWriteReadNorm(
+     B: i32,
+ ) !void {
+     var p_st = eng.streams;
+-    var p_up = update;
++    var p_up = update.y;
++    var p_ws = update.ws();
++    var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var p_rd = read_logit;
+@@ -716,27 +749,29 @@ fn wideWriteReadNorm(
+     var dim: i32 = @intCast(eng.cfg.dim);
+     var mf: f32 = eng.cfg.wide_residual.max_forget;
+     var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &p_rd, &p_nw, &p_out, &rows, &num_res, &dim, &mf, &eps };
++    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &p_rd, &p_nw, &p_out, &rows, &num_res, &dim, &mf, &eps };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i32) !void {
++fn wideWrite(eng: anytype, update: Update, conn: WideConnWeights, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_up = update;
++    var p_up = update.y;
++    var p_ws = update.ws();
++    var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var rows = B;
+     var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+     var dim: i32 = @intCast(eng.cfg.dim);
+     var mf: f32 = eng.cfg.wide_residual.max_forget;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &rows, &num_res, &dim, &mf };
++    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &rows, &num_res, &dim, &mf };
+     const total4: u32 = @intCast(@as(usize, @intCast(B)) * (eng.cfg.dim / 4));
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+ fn wideWriteReadDualNorm(
+     eng: anytype,
+-    update: CUdeviceptr,
++    update: Update,
+     conn: WideConnWeights,
+     rl0: CUdeviceptr,
+     nw0: CUdeviceptr,
+@@ -747,7 +782,9 @@ fn wideWriteReadDualNorm(
+     B: i32,
+ ) !void {
+     var p_st = eng.streams;
+-    var p_up = update;
++    var p_up = update.y;
++    var p_ws = update.ws();
++    var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var p_rl0 = rl0;
+@@ -761,10 +798,24 @@ fn wideWriteReadDualNorm(
+     var dim: i32 = @intCast(eng.cfg.dim);
+     var mf: f32 = eng.cfg.wide_residual.max_forget;
+     var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &mf, &eps };
++    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &mf, &eps };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
++/// A sublayer output written into the wide residual streams, with the dequant scales its GEMM left pending.
++pub const Update = struct {
++    y: CUdeviceptr,
++    scale: ?PendingScale = null,
++
++    fn ws(self: Update) CUdeviceptr {
++        return if (self.scale) |s| s.ws else 0;
++    }
++
++    fn xs(self: Update) CUdeviceptr {
++        return if (self.scale) |s| s.xs else 0;
++    }
++};
++
+ /// The wide residual streams of one forward. A write is held back and fused into the next read, so the streams
+ /// are read once per write instead of twice. Nothing may read eng.streams or overwrite the held update buffer
+ /// between a write and the next read.
+@@ -772,9 +823,10 @@ pub const WideStreams = struct {
+     held: ?Write = null,
+     B: i32,
+ 
+-    const Write = struct { update: CUdeviceptr, conn: WideConnWeights };
++    const Write = struct { update: Update, conn: WideConnWeights };
+ 
+-    pub fn write(self: *WideStreams, eng: anytype, update: CUdeviceptr, conn: WideConnWeights) !void {
++    /// A pending scale in update must survive until the next read, so no GEMM may quantize an input in between.
++    pub fn write(self: *WideStreams, eng: anytype, update: Update, conn: WideConnWeights) !void {
+         if (self.held) |w| try wideWrite(eng, w.update, w.conn, self.B);
+         self.held = .{ .update = update, .conn = conn };
+     }
+@@ -801,7 +853,7 @@ pub const WideStreams = struct {
+     }
+ };
+ 
+-pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
++fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+     var px = x;
+     var po = out;
+     var pn = n;
+@@ -817,8 +869,7 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+     const latent: i32 = @intCast(self.cfg.moe.expert_latent_dim);
+ 
+-    try gemmFp8(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
+-    try clampedRelu2(self, self.dense_inter, self.dense_inter, @as(i64, B) * hidden_e);
++    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
+     try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
+     try gemmF32(self, m.gate, self.shortcut_buf, self.router_logits, B, E, dim);
+     {
+@@ -965,10 +1016,12 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+         var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
+         try self.cuda.launchOn(self.stream, self.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+-    try gemmFp8(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent);
+     var pa = self.shared_out;
+-    var pb = self.routed_out;
+     var po = self.ffn_out;
++    if (try gemmFp8Deferred(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent)) |pending| {
++        return pending.launch(self, self.k.epilogue_scale_add_bf16, self.routed_out, B, dim, &.{ &pa, &po });
++    }
++    var pb = self.routed_out;
+     var pn: i64 = @as(i64, B) * dim;
+     var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
+     try self.cuda.launchOn(self.stream, self.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);

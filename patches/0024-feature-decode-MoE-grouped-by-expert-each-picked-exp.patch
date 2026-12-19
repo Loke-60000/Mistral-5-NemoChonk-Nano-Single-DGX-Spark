@@ -1,0 +1,426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:55:00 +0100
+Subject: [PATCH 24/70] feature: decode MoE grouped by expert, each picked
+ expert read once per batch
+
+---
+ zig/kernels/cuda/mistral5_prefill.cuh    | 140 +++++++++++-----
+ zig/src/families/mistral5/cuda_types.zig | 197 +++++++++++++----------
+ 2 files changed, 210 insertions(+), 127 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index c73564f2d5..fe85134bf7 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -112,77 +112,131 @@ __global__ void tf_ml5_moe_sum_slots_bf16(
+   out[i] = __float2bfloat16(acc);
+ }
+ 
+-// Vectorized 128-bit MXFP4 MoE W1 + Clamped ReLU^2 for decode (gridDim.x=(N+3)/4, y=topk, z=B, block=128).
+-__global__ void tf_ml5_mxfp4_moe_w1_vec(
++// Decode MoE (B < 32) grouped by expert. blockIdx.y walks the expert tiles of tf_ml5_moe_build_tiles (one per picked
++// expert below 32 rows), so an expert picked by several rows is read from memory once and its later rows hit L1.
++// Each (row, slot) dot product: lane i takes MXFP4 blocks i, i + 32, ..., then one warp_reduce_sum.
++// W1 rows per warp: with K = 768 a row is one 16-byte load per lane, so a warp loads several rows before using any.
++#define ML5_W1_ROWS 4
++__global__ void tf_ml5_mxfp4_moe_w1_grouped(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ w1_codes,
+     const uint8_t* __restrict__ w1_scales,
+-    const int32_t* __restrict__ top_ids,
++    const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles,
+     __nv_bfloat16* __restrict__ inter,
+-    int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
+   ML5_PDL_ENTRY();
+-  const int b = blockIdx.z;
+-  const int slot = blockIdx.y;
+-  if (b >= B || slot >= topk) return;
+-  const int e = top_ids[(int64_t)b * topk + slot];
+-  if (e < 0) return;
++  const int tile = blockIdx.y;
++  if (tile >= d_num_tiles[0]) return;
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
++  const int row0 = (blockIdx.x * 4 + warp_id) * ML5_W1_ROWS;
++  if (row0 >= N) return;
++  const int e = tile_expert[tile];
++  const int start = tile_start[tile];
++  const int cnt = tile_cnt[tile];
+ 
+   const int n_blocks = K >> 5;
+-  const int64_t row_idx = (int64_t)e * N + row;
+-  const uint4* codes16 = reinterpret_cast<const uint4*>(w1_codes + row_idx * (K >> 1));
+-  const uint8_t* scales = w1_scales + row_idx * n_blocks;
+-  const __nv_bfloat16* x_row = X + (int64_t)b * K;
+-
+-  float acc = 0.0f;
+-  for (int blk = lane; blk < n_blocks; blk += 32) {
+-    acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), x_row + blk * 32);
++  const uint4* codes16[ML5_W1_ROWS];
++  const uint8_t* scales[ML5_W1_ROWS];
++#pragma unroll
++  for (int r = 0; r < ML5_W1_ROWS; ++r) {
++    const int64_t row_idx = (int64_t)e * N + min(row0 + r, N - 1);
++    codes16[r] = reinterpret_cast<const uint4*>(w1_codes + row_idx * (K >> 1));
++    scales[r] = w1_scales + row_idx * n_blocks;
+   }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) {
+-    float c = clamp_scale * tanhf(acc * inv_clamp_scale);
+-    float r = c > 0.0f ? c : 0.0f;
+-    inter[((int64_t)b * topk + slot) * N + row] = __float2bfloat16(r * r);
++  for (int m = 0; m < cnt; ++m) {
++    const int b = sorted_tok[start + m];
++    const int slot = sorted_slot[start + m];
++    const __nv_bfloat16* x_row = X + (int64_t)b * K;
++    float acc[ML5_W1_ROWS];
++#pragma unroll
++    for (int r = 0; r < ML5_W1_ROWS; ++r) acc[r] = 0.0f;
++    for (int blk = lane; blk < n_blocks; blk += 32) {
++      uint4 c[ML5_W1_ROWS];
++      uint8_t sc[ML5_W1_ROWS];
++#pragma unroll
++      for (int r = 0; r < ML5_W1_ROWS; ++r) {
++        c[r] = __ldg(codes16[r] + blk);
++        sc[r] = __ldg(scales[r] + blk);
++      }
++#pragma unroll
++      for (int r = 0; r < ML5_W1_ROWS; ++r) acc[r] += ml5_dot_mxfp4_blk(c[r], e8m0_to_f32(sc[r]), x_row + blk * 32);
++    }
++#pragma unroll
++    for (int r = 0; r < ML5_W1_ROWS; ++r) acc[r] = warp_reduce_sum(acc[r]);
++    if (lane == 0) {
++#pragma unroll
++      for (int r = 0; r < ML5_W1_ROWS; ++r) {
++        if (row0 + r >= N) break;
++        float c = clamp_scale * tanhf(acc[r] * inv_clamp_scale);
++        float v = c > 0.0f ? c : 0.0f;
++        inter[((int64_t)b * topk + slot) * N + row0 + r] = __float2bfloat16(v * v);
++      }
++    }
+   }
+ }
+ 
+-// Vectorized 128-bit MXFP4 MoE W2 + weighted accum for decode (gridDim.x=(N+3)/4, y=B, block=128).
+-__global__ void tf_ml5_mxfp4_moe_w2_vec(
++// W2 counterpart: writes each (row, slot) dot product to part[row * topk + slot][n]; tf_ml5_moe_wsum_slots_bf16 then
++// folds the slots in order.
++__global__ void tf_ml5_mxfp4_moe_w2_grouped(
+     const __nv_bfloat16* __restrict__ inter,
+     const uint8_t* __restrict__ w2_codes,
+     const uint8_t* __restrict__ w2_scales,
+-    const int32_t* __restrict__ top_ids,
+-    const float* __restrict__ top_weights,
+-    __nv_bfloat16* __restrict__ out,
+-    int B, int N, int K, int topk) {
++    const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles,
++    float* __restrict__ part,
++    int topk, int N, int K) {
+   ML5_PDL_ENTRY();
+-  const int b = blockIdx.y;
++  const int tile = blockIdx.y;
++  if (tile >= d_num_tiles[0]) return;
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+-  if (b >= B || row >= N) return;
++  if (row >= N) return;
++  const int e = tile_expert[tile];
++  const int start = tile_start[tile];
++  const int cnt = tile_cnt[tile];
+ 
+   const int n_blocks = K >> 5;
+-  float total = 0.0f;
+-  for (int slot = 0; slot < topk; ++slot) {
+-    const int e = top_ids[(int64_t)b * topk + slot];
+-    if (e < 0) continue;
+-    const float wt = top_weights[(int64_t)b * topk + slot];
+-    const int64_t row_idx = (int64_t)e * N + row;
+-    const uint4* codes16 = reinterpret_cast<const uint4*>(w2_codes + row_idx * (K >> 1));
+-    const uint8_t* scales = w2_scales + row_idx * n_blocks;
+-    const __nv_bfloat16* xs = inter + ((int64_t)b * topk + slot) * K;
++  const int64_t row_idx = (int64_t)e * N + row;
++  const uint4* codes16 = reinterpret_cast<const uint4*>(w2_codes + row_idx * (K >> 1));
++  const uint8_t* scales = w2_scales + row_idx * n_blocks;
++  for (int m = 0; m < cnt; ++m) {
++    const int pair = sorted_tok[start + m] * topk + sorted_slot[start + m];
++    const __nv_bfloat16* xs = inter + (int64_t)pair * K;
+     float acc = 0.0f;
+     for (int blk = lane; blk < n_blocks; blk += 32) {
+       acc += ml5_dot_mxfp4_blk(__ldg(codes16 + blk), e8m0_to_f32(__ldg(scales + blk)), xs + blk * 32);
+     }
+     acc = warp_reduce_sum(acc);
+-    if (lane == 0) total = fmaf(wt, acc, total);
++    if (lane == 0) part[(int64_t)pair * N + row] = acc;
++  }
++}
++
++// out[b, n] = bf16(fma over slots 0..topk-1 of weight * part[b, slot, n]), skipping slots without an expert.
++__global__ void tf_ml5_moe_wsum_slots_bf16(
++    const float* __restrict__ part, const int32_t* __restrict__ top_ids, const float* __restrict__ top_weights,
++    __nv_bfloat16* __restrict__ out, int B, int topk, int N) {
++  ML5_PDL_ENTRY();
++  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= (int64_t)B * N) return;
++  const int64_t b = i / N;
++  const int n = (int)(i - b * N);
++  float total = 0.0f;
++  for (int s = 0; s < topk; ++s) {
++    if (top_ids[b * topk + s] < 0) continue;
++    total = fmaf(top_weights[b * topk + s], part[(b * topk + s) * N + n], total);
+   }
+-  if (lane == 0) out[(int64_t)b * N + row] = __float2bfloat16(total);
++  out[i] = __float2bfloat16(total);
+ }
+ 
+ // Decode sparse MQA in two passes that reproduce the earlier tiled online-softmax kernel bit for bit. That kernel
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 3be0cac67b..d995155d67 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -80,8 +80,9 @@ pub const Kernels = struct {
+     bf16_gemm_batch: CUfunction,
+     bf16_gemm_batch_f32out: CUfunction,
+     router_topk: CUfunction,
+-    mxfp4_moe_w1_vec: CUfunction,
+-    mxfp4_moe_w2_vec: CUfunction,
++    mxfp4_moe_w1_grouped: CUfunction,
++    mxfp4_moe_w2_grouped: CUfunction,
++    moe_wsum_slots_bf16: CUfunction,
+     moe_build_tiles: CUfunction,
+     mxfp4_moe_w1_tc: CUfunction,
+     mxfp4_moe_w2_tc: CUfunction,
+@@ -127,8 +128,9 @@ pub const Kernels = struct {
+             .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
+             .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
+             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
+-            .mxfp4_moe_w1_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_vec"),
+-            .mxfp4_moe_w2_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_vec"),
++            .mxfp4_moe_w1_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_grouped"),
++            .mxfp4_moe_w2_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_grouped"),
++            .moe_wsum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_wsum_slots_bf16"),
+             .moe_build_tiles = try c.getFn(mod, "tf_ml5_moe_build_tiles"),
+             .mxfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_tc"),
+             .mxfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc"),
+@@ -553,6 +555,8 @@ pub fn sparseMqa(eng: anytype, pool: *const MqaPool, slots: CUdeviceptr, positio
+ /// From this many rows the dense GEMMs run on cuBLAS with FP8 activations instead of the per-row GEMV kernels, so
+ /// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
+ pub const CUBLAS_MIN_ROWS = 16;
++/// Output rows per warp in tf_ml5_mxfp4_moe_w1_grouped (ML5_W1_ROWS).
++const W1_ROWS = 4;
+ /// Block size of tf_ml5_router_topk: one thread per expert.
+ pub const ROUTER_THREADS = 512;
+ 
+@@ -752,8 +756,12 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+         try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ ROUTER_THREADS, 1, 1 }, 0, &args);
+     }
+     try gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
+-    if (B >= 32) {
+-        const max_t: u32 = @intCast(@as(usize, @intCast(E)) + (@as(usize, @intCast(B)) * @as(usize, @intCast(topk))) / 128 + 16);
++    {
++        // Expert tiles hold up to 128 rows, so below 32 rows (B * topk < 128 per expert) each picked expert is one tile.
++        const max_t: u32 = if (B >= 32)
++            @intCast(@as(usize, @intCast(E)) + (@as(usize, @intCast(B)) * @as(usize, @intCast(topk))) / 128 + 16)
++        else
++            @intCast(@min(B * topk, E));
+         {
+             var pids = self.top_ids;
+             var pst = self.moe_sorted_tok;
+@@ -768,84 +776,105 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
+             var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pB, &ptk, &pe };
+             try self.cuda.launchOn(self.stream, self.k.moe_build_tiles, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        {
+-            var px = self.latent_in;
+-            var pc = m.w1_codes;
+-            var ps = m.w1_scales;
+-            var pst = self.moe_sorted_tok;
+-            var pss = self.moe_sorted_slot;
+-            var pte = self.moe_tile_expert;
+-            var pts = self.moe_tile_start;
+-            var ptc = self.moe_tile_cnt;
+-            var pnt = self.moe_num_tiles;
+-            var po = self.moe_inter;
+-            var ptk = topk;
+-            var pn = hidden_e;
+-            var pk = latent;
+-            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+-            var pinv: f32 = 1.0 / psc;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+-        }
+-        {
+-            var px = self.moe_inter;
+-            var pc = m.w2_codes;
+-            var ps = m.w2_scales;
+-            var pst = self.moe_sorted_tok;
+-            var pss = self.moe_sorted_slot;
+-            var pte = self.moe_tile_expert;
+-            var pts = self.moe_tile_start;
+-            var ptc = self.moe_tile_cnt;
+-            var pnt = self.moe_num_tiles;
+-            var pwts = self.top_weights;
+-            var po = self.moe_partials;
+-            var ptk = topk;
+-            var pn = latent;
+-            var pk = hidden_e;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+-        }
+-        {
+-            var pin = self.moe_partials;
+-            var pids = self.top_ids;
+-            var po = self.latent_out;
+-            var pB = B;
+-            var ptk = topk;
+-            var pn = latent;
+-            var pE = E;
+-            var args = [_]?*anyopaque{ &pin, &pids, &po, &pB, &ptk, &pn, &pE };
+-            const tot: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(latent)));
+-            try self.cuda.launchOn(self.stream, self.k.moe_sum_slots_bf16, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-        }
+-    } else {
+-        {
+-            var px = self.latent_in;
+-            var pc = m.w1_codes;
+-            var ps = m.w1_scales;
+-            var pids = self.top_ids;
+-            var po = self.moe_inter;
+-            var pB = B;
+-            var ptk = topk;
+-            var pn = hidden_e;
+-            var pk = latent;
+-            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+-            var pinv: f32 = 1.0 / psc;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_vec, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
+-        }
+-        {
+-            var px = self.moe_inter;
+-            var pc = m.w2_codes;
+-            var ps = m.w2_scales;
+-            var pids = self.top_ids;
+-            var pwts = self.top_weights;
+-            var po = self.latent_out;
+-            var pB = B;
+-            var pn = latent;
+-            var pk = hidden_e;
+-            var ptk = topk;
+-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
+-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_vec, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
++        if (B >= 32) {
++            {
++                var px = self.latent_in;
++                var pc = m.w1_codes;
++                var ps = m.w1_scales;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var po = self.moe_inter;
++                var ptk = topk;
++                var pn = hidden_e;
++                var pk = latent;
++                var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
++                var pinv: f32 = 1.0 / psc;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
++                try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++            }
++            {
++                var px = self.moe_inter;
++                var pc = m.w2_codes;
++                var ps = m.w2_scales;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var pwts = self.top_weights;
++                var po = self.moe_partials;
++                var ptk = topk;
++                var pn = latent;
++                var pk = hidden_e;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
++                try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++            }
++            {
++                var pin = self.moe_partials;
++                var pids = self.top_ids;
++                var po = self.latent_out;
++                var pB = B;
++                var ptk = topk;
++                var pn = latent;
++                var pE = E;
++                var args = [_]?*anyopaque{ &pin, &pids, &po, &pB, &ptk, &pn, &pE };
++                const tot: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(latent)));
++                try self.cuda.launchOn(self.stream, self.k.moe_sum_slots_bf16, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            }
++        } else {
++            {
++                var px = self.latent_in;
++                var pc = m.w1_codes;
++                var ps = m.w1_scales;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var po = self.moe_inter;
++                var ptk = topk;
++                var pn = hidden_e;
++                var pk = latent;
++                var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
++                var pinv: f32 = 1.0 / psc;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
++                try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_grouped, .{ @intCast(@divTrunc(hidden_e + 4 * W1_ROWS - 1, 4 * W1_ROWS)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
++            }
++            {
++                var px = self.moe_inter;
++                var pc = m.w2_codes;
++                var ps = m.w2_scales;
++                var pst = self.moe_sorted_tok;
++                var pss = self.moe_sorted_slot;
++                var pte = self.moe_tile_expert;
++                var pts = self.moe_tile_start;
++                var ptc = self.moe_tile_cnt;
++                var pnt = self.moe_num_tiles;
++                var po = self.moe_partials;
++                var ptk = topk;
++                var pn = latent;
++                var pk = hidden_e;
++                var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk };
++                try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_grouped, .{ @intCast(@divTrunc(latent + 3, 4)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
++            }
++            {
++                var pin = self.moe_partials;
++                var pids = self.top_ids;
++                var pwts = self.top_weights;
++                var po = self.latent_out;
++                var pB = B;
++                var ptk = topk;
++                var pn = latent;
++                var args = [_]?*anyopaque{ &pin, &pids, &pwts, &po, &pB, &ptk, &pn };
++                const tot: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(latent)));
++                try self.cuda.launchOn(self.stream, self.k.moe_wsum_slots_bf16, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++            }
+         }
+     }
+     {

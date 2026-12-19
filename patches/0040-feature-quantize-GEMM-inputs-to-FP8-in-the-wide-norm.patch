@@ -1,0 +1,830 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:35:00 +0100
+Subject: [PATCH 40/70] feature: quantize GEMM inputs to FP8 in the wide norm
+ kernels
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          | 151 ++++++-------
+ zig/src/families/mistral5/cuda_cublas.zig |   5 +-
+ zig/src/families/mistral5/cuda_engine.zig |  73 +++---
+ zig/src/families/mistral5/cuda_types.zig  | 256 ++++++++++++----------
+ 4 files changed, 265 insertions(+), 220 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 891a739a13..d1326d492c 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -104,6 +104,60 @@ __device__ __forceinline__ float4 ml5_load_update4(const __nv_bfloat16* __restri
+   return u;
+ }
+ 
++// Writes this thread's part of one rms-normalized row, out = bf16(a * inv_rms * w). With q set, also the row's FP8
++// copy and scale exactly as tf_ml5_quant_x_fp8_row computes them from out. red: 256 floats of shared scratch whose
++// last reads came before this call.
++__device__ __forceinline__ void ml5_store_norm_row(const float4 (&loc)[4], float inv_rms,
++                                                   const __nv_bfloat16* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
++                                                   uint8_t* __restrict__ q, float* __restrict__ q_scale, int64_t row,
++                                                   int dim, float* red) {
++  const int d4 = dim >> 2;
++  const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
++  uint2* dst4 = reinterpret_cast<uint2*>(out + row * dim);
++  float4 v[4];
++  float amax = 0.0f;
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float4 a = loc[it];
++    const uint2 nw = __ldg(nw4 + c4);
++    const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nw);
++    const float2 w0 = __bfloat1622float2(nwp[0]), w1 = __bfloat1622float2(nwp[1]);
++    uint2 ov;
++    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
++    op[0] = __floats2bfloat162_rn(a.x * inv_rms * w0.x, a.y * inv_rms * w0.y);
++    op[1] = __floats2bfloat162_rn(a.z * inv_rms * w1.x, a.w * inv_rms * w1.y);
++    dst4[c4] = ov;
++    const float2 b0 = __bfloat1622float2(op[0]), b1 = __bfloat1622float2(op[1]);
++    v[it] = make_float4(b0.x, b0.y, b1.x, b1.y);
++    amax = fmaxf(fmaxf(amax, fmaxf(fabsf(b0.x), fabsf(b0.y))), fmaxf(fabsf(b1.x), fabsf(b1.y)));
++  }
++  if (q == nullptr) return;
++  __syncthreads();
++  red[threadIdx.x] = amax;
++  __syncthreads();
++  for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
++    if (threadIdx.x < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
++    __syncthreads();
++  }
++  const float scale = (red[0] > 0.0f) ? (red[0] / 448.0f) : 1.0f;
++  const float inv = 1.0f / scale;
++  if (threadIdx.x == 0) q_scale[row] = scale;
++  uint32_t* q4 = reinterpret_cast<uint32_t*>(q + row * dim);
++#pragma unroll
++  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
++    if (c4 >= d4) break;
++    const float e[4] = {v[it].x, v[it].y, v[it].z, v[it].w};
++    uint32_t word = 0;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const __nv_fp8_e4m3 f8(fminf(fmaxf(e[j] * inv, -448.0f), 448.0f));
++      word |= static_cast<uint32_t>(f8.__x) << (8 * j);
++    }
++    q4[c4] = word;
++  }
++}
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -114,6 +168,8 @@ __global__ void tf_ml5_wide_read_rms_norm(
+     const __nv_bfloat16* __restrict__ read_logit,
+     const __nv_bfloat16* __restrict__ norm_w,
+     __nv_bfloat16* __restrict__ out,
++    uint8_t* __restrict__ q,
++    float* __restrict__ q_scale,
+     int rows, int num_res, int dim, float eps) {
+   ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+@@ -156,22 +212,7 @@ __global__ void tf_ml5_wide_read_rms_norm(
+     __syncthreads();
+   }
+   const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+-  const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+-  uint2* dst4 = reinterpret_cast<uint2*>(out + (int64_t)row * dim);
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 a = loc[it];
+-    const uint2 nw = __ldg(nw4 + c4);
+-    const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nw);
+-    const float2 w0 = __bfloat1622float2(nwp[0]);
+-    const float2 w1 = __bfloat1622float2(nwp[1]);
+-    uint2 out_v;
+-    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+-    op[0] = __floats2bfloat162_rn(a.x * inv_rms * w0.x, a.y * inv_rms * w0.y);
+-    op[1] = __floats2bfloat162_rn(a.z * inv_rms * w1.x, a.w * inv_rms * w1.y);
+-    dst4[c4] = out_v;
+-  }
++  ml5_store_norm_row(loc, inv_rms, norm_w, out, q, q_scale, row, dim, red);
+ }
+ 
+ // Wide Residual in-place write on FP32 streams - vectorized float4, cached sigmoid factors!
+@@ -220,9 +261,13 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+     const __nv_bfloat16* __restrict__ read_logit0,
+     const __nv_bfloat16* __restrict__ norm_w0,
+     __nv_bfloat16* __restrict__ out0,
++    uint8_t* __restrict__ q0,
++    float* __restrict__ q_scale0,
+     const __nv_bfloat16* __restrict__ read_logit1,
+     const __nv_bfloat16* __restrict__ norm_w1,
+     __nv_bfloat16* __restrict__ out1,
++    uint8_t* __restrict__ q1,
++    float* __restrict__ q_scale1,
+     int rows, int num_res, int dim, float eps) {
+   ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+@@ -273,30 +318,8 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+   }
+   const float inv0 = rsqrtf(red0[0] / (float)dim + eps);
+   const float inv1 = rsqrtf(red1[0] / (float)dim + eps);
+-  const uint2* nw0_4 = reinterpret_cast<const uint2*>(norm_w0);
+-  const uint2* nw1_4 = reinterpret_cast<const uint2*>(norm_w1);
+-  uint2* dst0_4 = reinterpret_cast<uint2*>(out0 + (int64_t)row * dim);
+-  uint2* dst1_4 = reinterpret_cast<uint2*>(out1 + (int64_t)row * dim);
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 a0 = loc0[it];
+-    const float4 a1 = loc1[it];
+-    const uint2 n0 = __ldg(nw0_4 + c4), n1 = __ldg(nw1_4 + c4);
+-    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&n0);
+-    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&n1);
+-    const float2 w0a = __bfloat1622float2(p0[0]), w0b = __bfloat1622float2(p0[1]);
+-    const float2 w1a = __bfloat1622float2(p1[0]), w1b = __bfloat1622float2(p1[1]);
+-    uint2 ov0, ov1;
+-    __nv_bfloat162* op0 = reinterpret_cast<__nv_bfloat162*>(&ov0);
+-    __nv_bfloat162* op1 = reinterpret_cast<__nv_bfloat162*>(&ov1);
+-    op0[0] = __floats2bfloat162_rn(a0.x * inv0 * w0a.x, a0.y * inv0 * w0a.y);
+-    op0[1] = __floats2bfloat162_rn(a0.z * inv0 * w0b.x, a0.w * inv0 * w0b.y);
+-    op1[0] = __floats2bfloat162_rn(a1.x * inv1 * w1a.x, a1.y * inv1 * w1a.y);
+-    op1[1] = __floats2bfloat162_rn(a1.z * inv1 * w1b.x, a1.w * inv1 * w1b.y);
+-    dst0_4[c4] = ov0;
+-    dst1_4[c4] = ov1;
+-  }
++  ml5_store_norm_row(loc0, inv0, norm_w0, out0, q0, q_scale0, row, dim, red0);
++  ml5_store_norm_row(loc1, inv1, norm_w1, out1, q1, q_scale1, row, dim, red1);
+ }
+ 
+ // tf_ml5_wide_write followed by tf_ml5_wide_read_dual_rms_norm in one pass: each written value feeds both reads
+@@ -311,9 +334,13 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+     const __nv_bfloat16* __restrict__ read_logit0,
+     const __nv_bfloat16* __restrict__ norm_w0,
+     __nv_bfloat16* __restrict__ out0,
++    uint8_t* __restrict__ q0,
++    float* __restrict__ q_scale0,
+     const __nv_bfloat16* __restrict__ read_logit1,
+     const __nv_bfloat16* __restrict__ norm_w1,
+     __nv_bfloat16* __restrict__ out1,
++    uint8_t* __restrict__ q1,
++    float* __restrict__ q_scale1,
+     int rows, int num_res, int dim, float max_forget, float eps) {
+   ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+@@ -374,30 +401,8 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+   }
+   const float inv0 = rsqrtf(red0[0] / (float)dim + eps);
+   const float inv1 = rsqrtf(red1[0] / (float)dim + eps);
+-  const uint2* nw0_4 = reinterpret_cast<const uint2*>(norm_w0);
+-  const uint2* nw1_4 = reinterpret_cast<const uint2*>(norm_w1);
+-  uint2* dst0_4 = reinterpret_cast<uint2*>(out0 + (int64_t)row * dim);
+-  uint2* dst1_4 = reinterpret_cast<uint2*>(out1 + (int64_t)row * dim);
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 a0 = loc0[it];
+-    const float4 a1 = loc1[it];
+-    const uint2 n0 = __ldg(nw0_4 + c4), n1 = __ldg(nw1_4 + c4);
+-    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&n0);
+-    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&n1);
+-    const float2 w0a = __bfloat1622float2(p0[0]), w0b = __bfloat1622float2(p0[1]);
+-    const float2 w1a = __bfloat1622float2(p1[0]), w1b = __bfloat1622float2(p1[1]);
+-    uint2 ov0, ov1;
+-    __nv_bfloat162* op0 = reinterpret_cast<__nv_bfloat162*>(&ov0);
+-    __nv_bfloat162* op1 = reinterpret_cast<__nv_bfloat162*>(&ov1);
+-    op0[0] = __floats2bfloat162_rn(a0.x * inv0 * w0a.x, a0.y * inv0 * w0a.y);
+-    op0[1] = __floats2bfloat162_rn(a0.z * inv0 * w0b.x, a0.w * inv0 * w0b.y);
+-    op1[0] = __floats2bfloat162_rn(a1.x * inv1 * w1a.x, a1.y * inv1 * w1a.y);
+-    op1[1] = __floats2bfloat162_rn(a1.z * inv1 * w1b.x, a1.w * inv1 * w1b.y);
+-    dst0_4[c4] = ov0;
+-    dst1_4[c4] = ov1;
+-  }
++  ml5_store_norm_row(loc0, inv0, norm_w0, out0, q0, q_scale0, row, dim, red0);
++  ml5_store_norm_row(loc1, inv1, norm_w1, out1, q1, q_scale1, row, dim, red1);
+ }
+ 
+ // Fused Wide Residual write + immediate next sub-layer read & RMSNorm in ONE pass over streams!
+@@ -411,6 +416,8 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+     const __nv_bfloat16* __restrict__ read_logit,
+     const __nv_bfloat16* __restrict__ norm_w,
+     __nv_bfloat16* __restrict__ out,
++    uint8_t* __restrict__ q,
++    float* __restrict__ q_scale,
+     int rows, int num_res, int dim, float max_forget, float eps) {
+   ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+@@ -457,21 +464,7 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+     __syncthreads();
+   }
+   const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+-  const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+-  uint2* dst4 = reinterpret_cast<uint2*>(out + (int64_t)row * dim);
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 a = loc[it];
+-    const uint2 nw = __ldg(nw4 + c4);
+-    const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nw);
+-    const float2 w0 = __bfloat1622float2(nwp[0]), w1 = __bfloat1622float2(nwp[1]);
+-    uint2 ov;
+-    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+-    op[0] = __floats2bfloat162_rn(a.x * inv_rms * w0.x, a.y * inv_rms * w0.y);
+-    op[1] = __floats2bfloat162_rn(a.z * inv_rms * w1.x, a.w * inv_rms * w1.y);
+-    dst4[c4] = ov;
+-  }
++  ml5_store_norm_row(loc, inv_rms, norm_w, out, q, q_scale, row, dim, red);
+ }
+ 
+ // Standalone BF16 RMSNorm (used for routed_expert_norm).
+diff --git a/zig/src/families/mistral5/cuda_cublas.zig b/zig/src/families/mistral5/cuda_cublas.zig
+index 76f653767e..76f5897c9f 100644
+--- a/zig/src/families/mistral5/cuda_cublas.zig
++++ b/zig/src/families/mistral5/cuda_cublas.zig
+@@ -264,10 +264,11 @@ pub const CublasLt = struct {
+         return null;
+     }
+ 
+-    /// Runs FP8 Tensor Core GEMM (X_fp8 already quantized in self.fp8_x with scales in self.fp8_x_scale).
++    /// Runs FP8 Tensor Core GEMM on x_fp8, rows already quantized (self.fp8_x or a norm kernel's copy).
+     /// Returns 1 if FP8 wrote unscaled BF16 directly into y_bf16, 0 on fallback.
+     pub fn runFp8(
+         self: *CublasLt,
++        x_fp8: CUdeviceptr,
+         w_fp8: CUdeviceptr,
+         w_scale: CUdeviceptr,
+         y_bf16: CUdeviceptr,
+@@ -287,7 +288,7 @@ pub const CublasLt = struct {
+                 &one,
+                 w_fp8,
+                 p.a_lay,
+-                self.fp8_x,
++                x_fp8,
+                 p.b_lay,
+                 &zero,
+                 y_bf16,
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 52ac16d0b9..4a3a714540 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -51,6 +51,14 @@ const SideLane = struct {
+     }
+ };
+ 
++/// FP8 copies of the norm outputs that feed cuBLAS GEMMs. The norm kernels write them, so those GEMMs skip their
++/// own quantization pass. All null when cuBLAS is unavailable.
++const Prequant = struct {
++    norm: ?types.QuantX = null,
++    shortcut: ?types.QuantX = null,
++    ffn: ?types.QuantX = null,
++};
++
+ pub const Engine = struct {
+     a: Allocator,
+     cuda: Cuda,
+@@ -84,6 +92,7 @@ pub const Engine = struct {
+     cublas: ?cublas_mod.CublasLt = null,
+     /// M5_MOE_OVERLAP=0 keeps every MoE layer on the main stream, for A/B runs.
+     side: ?SideLane = null,
++    prequant: Prequant = .{},
+     prefix: prefix_mod.PrefixCache = .{},
+     allocs: std.ArrayList(CUdeviceptr) = .empty,
+ 
+@@ -226,6 +235,13 @@ pub const Engine = struct {
+         self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
+         const overlap = if (std.c.getenv("M5_MOE_OVERLAP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+         if (self.cublas != null and overlap) self.side = try SideLane.init(&self.cuda, self.cfg.dim);
++        if (self.cublas != null) {
++            self.prequant = .{
++                .norm = try types.QuantX.alloc(&self, MAX_PREFILL_CHUNK, self.cfg.dim),
++                .shortcut = try types.QuantX.alloc(&self, MAX_PREFILL_CHUNK, self.cfg.dim),
++                .ffn = try types.QuantX.alloc(&self, MAX_PREFILL_CHUNK, self.cfg.dim),
++            };
++        }
+         self.prefix = try prefix_mod.PrefixCache.init(&self);
+         if (std.c.getenv("M5_MTP_DEPTH")) |v| {
+             self.mtp_max_depth = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpDepth;
+@@ -371,39 +387,42 @@ pub const Engine = struct {
+ 
+         var streams = types.WideStreams{ .B = B };
+         const side: ?*SideLane = if (B >= MOE_OVERLAP_MIN_ROWS and self.side != null) &self.side.? else null;
++        const pq: Prequant = if (types.cublasRows(self, B)) self.prequant else .{};
+         for (self.layers) |*l| {
+             const has_mixer = (l.spec.mixer != null);
++            const shortcut_read: types.NormRead = .{ .read_logit = l.moe.shortcut_read_logit, .norm_w = l.moe.shortcut_pre_norm, .out = self.shortcut_buf, .q = pq.shortcut };
++            const attn_read: types.NormRead = .{ .read_logit = l.attn_conn.read_logit, .norm_w = l.attn_norm, .out = self.norm_buf, .q = pq.norm };
+             if (l.spec.ffn == .moe and has_mixer) {
+-                try streams.readDualNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
++                try streams.readDualNorm(self, shortcut_read, attn_read);
+             } else {
+-                if (l.spec.ffn == .moe) try streams.readNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf);
+-                if (has_mixer) try streams.readNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf);
++                if (l.spec.ffn == .moe) try streams.readNorm(self, shortcut_read);
++                if (has_mixer) try streams.readNorm(self, attn_read);
+             }
+             const routed_side = if (l.spec.ffn == .moe) side else null;
+             var routed_scale: ?types.PendingScale = null;
+-            if (routed_side) |lane| routed_scale = try self.forkRouted(lane, &l.moe, B, dim);
++            if (routed_side) |lane| routed_scale = try self.forkRouted(lane, &l.moe, B, dim, pq.shortcut);
+             if (l.spec.mixer) |mixer| {
+                 const scale = switch (mixer) {
+-                    .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
+-                    .sparse_mqa => try self.recordSparseMqa(l, B, dim),
++                    .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps, pq.norm),
++                    .sparse_mqa => try self.recordSparseMqa(l, B, dim, pq.norm),
+                     else => null,
+                 };
+                 try streams.write(self, .{ .y = self.mixer_out, .scale = scale }, l.attn_conn);
+             }
+             if (l.spec.ffn) |ffn| {
+-                try streams.readNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in);
++                try streams.readNorm(self, .{ .read_logit = l.ffn_conn.read_logit, .norm_w = l.ffn_norm, .out = self.ffn_in, .q = pq.ffn });
+                 const scale = switch (ffn) {
+                     .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+-                        try types.gemmFp8Relu2(self, l.dense_ffn.w1, self.ffn_in, self.dense_inter, B, inter, dim);
+-                        break :blk try types.gemmFp8Deferred(self, l.dense_ffn.w2, self.dense_inter, self.ffn_out, B, dim, inter);
++                        try types.gemmFp8Relu2(self, l.dense_ffn.w1, self.ffn_in, types.Fp8Input.of(pq.ffn), self.dense_inter, B, inter, dim);
++                        break :blk try types.gemmFp8Deferred(self, l.dense_ffn.w2, self.dense_inter, .quantize, self.ffn_out, B, dim, inter);
+                     },
+                     .moe => blk: {
+-                        try types.recordMoeShared(self, &l.moe, B, dim);
++                        try types.recordMoeShared(self, &l.moe, B, dim, pq.ffn);
+                         if (routed_side) |lane| {
+                             try self.cuda.streamWait(self.stream, lane.stream, lane.join);
+                         } else {
+-                            routed_scale = try types.recordMoeRouted(self, &l.moe, B, dim);
++                            routed_scale = try types.recordMoeRouted(self, &l.moe, B, dim, pq.shortcut);
+                         }
+                         try types.combineMoe(self, routed_scale, B, dim);
+                         break :blk null;
+@@ -415,7 +434,7 @@ pub const Engine = struct {
+         }
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+-        try streams.readNorm(self, self.readout_logit, self.final_norm, self.norm_buf);
++        try streams.readNorm(self, .{ .read_logit = self.readout_logit, .norm_w = self.final_norm, .out = self.norm_buf });
+         if (write_snaps) {
+             try self.cuda.dtodAsync(self.mtp.verify_base_h, self.norm_buf, @as(usize, @intCast(B)) * self.cfg.dim * 2, self.stream);
+         }
+@@ -431,7 +450,8 @@ pub const Engine = struct {
+     }
+ 
+     /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
+-    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool) !?types.PendingScale {
++    /// norm_q: norm_buf's FP8 copy, if its norm wrote one.
++    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool, norm_q: ?types.QuantX) !?types.PendingScale {
+         const B: i32 = n_seqs * steps_per_seq;
+         const g = &l.gdp;
+         const gp = &self.gdp_pools[l.gdp_pool_idx];
+@@ -443,10 +463,11 @@ pub const Engine = struct {
+         const nh: i32 = @intCast(self.cfg.gdp.n_v_heads);
+         const nb: i32 = nh * @as(i32, @intCast(self.cfg.gdp.num_householder));
+ 
+-        try types.gemmFp8(self, g.wq, self.norm_buf, self.gdp_q, B, q_dim, dim);
+-        try types.gemmFp8Reuse(self, g.wk, self.norm_buf, self.gdp_k, B, k_dim, dim);
+-        try types.gemmFp8Reuse(self, g.wv, self.norm_buf, self.gdp_v, B, v_dim, dim);
+-        try types.gemmFp8Reuse(self, g.wo_gate, self.norm_buf, self.gdp_gate, B, o_dim, dim);
++        const x_in = types.Fp8Input.of(norm_q);
++        try types.gemmFp8From(self, g.wq, self.norm_buf, x_in, self.gdp_q, B, q_dim, dim);
++        try types.gemmFp8From(self, g.wk, self.norm_buf, x_in.again(), self.gdp_k, B, k_dim, dim);
++        try types.gemmFp8From(self, g.wv, self.norm_buf, x_in.again(), self.gdp_v, B, v_dim, dim);
++        try types.gemmFp8From(self, g.wo_gate, self.norm_buf, x_in.again(), self.gdp_gate, B, o_dim, dim);
+         try types.gemmBf16(self, g.w_decay, self.norm_buf, self.gdp_decay_logit, B, nh, dim);
+         try types.gemmBf16(self, g.w_beta, self.norm_buf, self.gdp_beta_logit, B, nb, dim);
+         if (n_seqs == 1 and steps_per_seq >= 32 and !write_snaps) {
+@@ -557,18 +578,20 @@ pub const Engine = struct {
+             var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &pss, &pqs, &pks, &pvs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
+             try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, self.mixer_out, B, dim, o_dim);
++        return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, .quantize, self.mixer_out, B, dim, o_dim);
+     }
+ 
+     /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
+-    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32) !?types.PendingScale {
++    /// norm_q: norm_buf's FP8 copy, if its norm wrote one.
++    fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32, norm_q: ?types.QuantX) !?types.PendingScale {
+         const m = &l.mqa;
+         const mp = &self.mqa_pools[l.mqa_pool_idx];
+         const q_total: i32 = @intCast(self.cfg.n_heads * self.cfg.head_dim);
+         const hd: i32 = @intCast(self.cfg.head_dim);
+-        try types.gemmFp8(self, m.wq, self.norm_buf, self.mqa_q, B, q_total, dim);
+-        try types.gemmFp8Reuse(self, m.wk, self.norm_buf, self.mqa_k, B, hd, dim);
+-        try types.gemmFp8Reuse(self, m.wv, self.norm_buf, self.mqa_v, B, hd, dim);
++        const x_in = types.Fp8Input.of(norm_q);
++        try types.gemmFp8From(self, m.wq, self.norm_buf, x_in, self.mqa_q, B, q_total, dim);
++        try types.gemmFp8From(self, m.wk, self.norm_buf, x_in.again(), self.mqa_k, B, hd, dim);
++        try types.gemmFp8From(self, m.wv, self.norm_buf, x_in.again(), self.mqa_v, B, hd, dim);
+         {
+             var pk = self.mqa_k;
+             var pv = self.mqa_v;
+@@ -585,12 +608,12 @@ pub const Engine = struct {
+             try self.cuda.launchOn(self.stream, self.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+         try types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+-        return types.gemmFp8Deferred(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
++        return types.gemmFp8Deferred(self, m.wo, self.mqa_out, .quantize, self.mixer_out, B, dim, q_total);
+     }
+ 
+     /// Queues the routed experts on the side lane after everything queued so far on the main stream (which produced
+     /// shortcut_buf). The main stream must wait on lane.join before it reads routed_out.
+-    fn forkRouted(self: *Engine, lane: *SideLane, m: *const types.MoeWeights, B: i32, dim: i32) !?types.PendingScale {
++    fn forkRouted(self: *Engine, lane: *SideLane, m: *const types.MoeWeights, B: i32, dim: i32, shortcut_q: ?types.QuantX) !?types.PendingScale {
+         try self.cuda.streamWait(lane.stream, self.stream, lane.fork);
+         const main = self.stream;
+         self.stream = lane.stream;
+@@ -599,7 +622,7 @@ pub const Engine = struct {
+             std.mem.swap(cublas_mod.CublasLt, &self.cublas.?, &lane.cublas);
+             self.stream = main;
+         }
+-        return types.recordMoeRouted(self, m, B, dim);
++        return types.recordMoeRouted(self, m, B, dim, shortcut_q);
+     }
+ 
+     pub fn recordMoeWeights(self: *Engine, m: *const types.MoeWeights, B: i32, dim: i32) !void {
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 5aa33032da..135aac739f 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -605,36 +605,79 @@ pub const PendingScale = struct {
+     }
+ };
+ 
++/// Rows quantized to FP8 for the cuBLAS path: fp8[row, k] with per-row scales, as tf_ml5_quant_x_fp8_row writes them.
++pub const QuantX = struct {
++    fp8: CUdeviceptr,
++    scale: CUdeviceptr,
++
++    /// Buffers for up to rows x cols.
++    pub fn alloc(eng: anytype, rows: usize, cols: usize) !QuantX {
++        return .{ .fp8 = try eng.trackAlloc(rows * cols), .scale = try eng.trackAlloc(rows * 4) };
++    }
++};
++
++/// Where the cuBLAS path of an FP8 GEMM takes its quantized input from. Other paths read the BF16 x.
++pub const Fp8Input = union(enum) {
++    /// Quantize x into the shared buffer first.
++    quantize,
++    /// The shared buffer already holds x, quantized by the previous GEMM.
++    reuse,
++    /// x quantized by the norm kernel that wrote it.
++    pre: QuantX,
++
++    pub fn of(pre: ?QuantX) Fp8Input {
++        return if (pre) |q| .{ .pre = q } else .quantize;
++    }
++
++    /// The input of a further GEMM on the same x.
++    pub fn again(self: Fp8Input) Fp8Input {
++        return if (self == .quantize) .reuse else self;
++    }
++};
++
+ pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (try gemmFp8Deferred(eng, lin, x, y, B, N, K)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
++    try gemmFp8From(eng, lin, x, .quantize, y, B, N, K);
+ }
+ 
+ pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (try gemmFp8Raw(eng, lin, x, y, B, N, K, true)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
++    try gemmFp8From(eng, lin, x, .reuse, y, B, N, K);
++}
++
++pub fn gemmFp8From(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
++    if (try gemmFp8Raw(eng, lin, x, input, y, B, N, K)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
+ }
+ 
+ /// gemmFp8 that leaves the dequant epilogue to the consumer: returns its scales when y still needs them.
+-pub fn gemmFp8Deferred(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
+-    return gemmFp8Raw(eng, lin, x, y, B, N, K, false);
++pub fn gemmFp8Deferred(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
++    return gemmFp8Raw(eng, lin, x, input, y, B, N, K);
+ }
+ 
+ /// y = clamped_relu2(x . W), with the dequant epilogue and the activation in one pass when cuBLAS runs the GEMM.
+-pub fn gemmFp8Relu2(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    const pending = try gemmFp8Deferred(eng, lin, x, y, B, N, K) orelse return clampedRelu2(eng, y, y, @as(i64, B) * N);
++pub fn gemmFp8Relu2(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
++    const pending = try gemmFp8Deferred(eng, lin, x, input, y, B, N, K) orelse return clampedRelu2(eng, y, y, @as(i64, B) * N);
+     var sc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
+     var inv: f32 = 1.0 / sc;
+     try pending.launch(eng, eng.k.epilogue_scale_relu2_bf16_inplace, y, B, N, &.{ &sc, &inv });
+ }
+ 
+-fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !?PendingScale {
++/// True when gemmFp8 on B rows takes the cuBLAS path, which reads quantized input.
++pub fn cublasRows(eng: anytype, B: i32) bool {
++    return B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null;
++}
++
++fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
+     if (lin.bf16 != 0) {
+         try gemmBf16(eng, lin.bf16, x, y, B, N, K);
+         return null;
+     }
+-    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (cublasRows(eng, B)) {
+         const m_pad: i32 = bucketM(B);
+         var clt = &eng.cublas.?;
+-        if (!reuse_x) {
++        const q: QuantX = switch (input) {
++            .pre => |pre| pre,
++            else => .{ .fp8 = clt.fp8_x, .scale = clt.fp8_x_scale },
++        };
++        if (input == .quantize) {
+             var px = x;
+             var pdst = clt.fp8_x;
+             var psc = clt.fp8_x_scale;
+@@ -644,8 +687,8 @@ fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+             var args = [_]?*anyopaque{ &px, &pdst, &psc, &pm, &pmp, &pk };
+             try eng.cuda.launchOn(eng.stream, eng.k.quant_x_fp8_row, .{ @intCast(m_pad), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+-        const rc = clt.runFp8(lin.w, lin.scale, y, @intCast(m_pad), @intCast(N), @intCast(K), eng.stream);
+-        if (rc == 1) return .{ .ws = lin.scale, .xs = clt.fp8_x_scale };
++        const rc = clt.runFp8(q.fp8, lin.w, lin.scale, y, @intCast(m_pad), @intCast(N), @intCast(K), eng.stream);
++        if (rc == 1) return .{ .ws = lin.scale, .xs = q.scale };
+     }
+     var pw = lin.w;
+     var psc = lin.scale;
+@@ -660,7 +703,7 @@ fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i
+ }
+ 
+ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (cublasRows(eng, B)) {
+         if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), false, eng.stream)) return;
+     }
+     var pw = w;
+@@ -674,7 +717,7 @@ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
+ }
+ 
+ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
++    if (cublasRows(eng, B)) {
+         if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), true, eng.stream)) return;
+     }
+     var pw = w;
+@@ -687,68 +730,80 @@ pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
+     try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch_f32out, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + GEMV_ROWS - 1, GEMV_ROWS)), 1 }, .{ 128, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
++/// One normalized read of the wide streams: out = rms_norm(sigmoid(read_logit) . streams) * norm_w. With q set, the
++/// kernel also writes out's FP8 copy for the cuBLAS GEMMs that read it (see Fp8Input.pre).
++pub const NormRead = struct {
++    read_logit: CUdeviceptr,
++    norm_w: CUdeviceptr,
++    out: CUdeviceptr,
++    q: ?QuantX = null,
++};
++
++/// A NormRead as kernel arguments, in the kernels' order.
++const NormArgs = struct {
++    rl: CUdeviceptr,
++    nw: CUdeviceptr,
++    out: CUdeviceptr,
++    q: CUdeviceptr,
++    qs: CUdeviceptr,
++
++    fn of(r: NormRead) NormArgs {
++        return .{ .rl = r.read_logit, .nw = r.norm_w, .out = r.out, .q = if (r.q) |q| q.fp8 else 0, .qs = if (r.q) |q| q.scale else 0 };
++    }
++};
++
++/// The trailing scalar arguments of the wide kernels.
++const WideShape = struct {
++    rows: i32,
++    num_res: i32,
++    dim: i32,
++    max_forget: f32,
++    eps: f32,
++
++    fn of(eng: anytype, B: i32) WideShape {
++        return .{
++            .rows = B,
++            .num_res = @intCast(eng.cfg.wide_residual.num_residuals),
++            .dim = @intCast(eng.cfg.dim),
++            .max_forget = eng.cfg.wide_residual.max_forget,
++            .eps = eng.cfg.norm_eps,
++        };
++    }
++};
++
++fn wideReadNorm(eng: anytype, r: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_rl = read_logit;
+-    var p_nw = norm_w;
+-    var p_out = out;
+-    var rows = B;
+-    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+-    var dim: i32 = @intCast(eng.cfg.dim);
+-    var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_rl, &p_nw, &p_out, &rows, &num_res, &dim, &eps };
++    var n = NormArgs.of(r);
++    var sh = WideShape.of(eng, B);
++    var args = [_]?*anyopaque{ &p_st, &n.rl, &n.nw, &n.out, &n.q, &n.qs, &sh.rows, &sh.num_res, &sh.dim, &sh.eps };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideReadDualNorm(
+-    eng: anytype,
+-    rl0: CUdeviceptr,
+-    nw0: CUdeviceptr,
+-    out0: CUdeviceptr,
+-    rl1: CUdeviceptr,
+-    nw1: CUdeviceptr,
+-    out1: CUdeviceptr,
+-    B: i32,
+-) !void {
++fn wideReadDualNorm(eng: anytype, r0: NormRead, r1: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_rl0 = rl0;
+-    var p_nw0 = nw0;
+-    var p_o0 = out0;
+-    var p_rl1 = rl1;
+-    var p_nw1 = nw1;
+-    var p_o1 = out1;
+-    var rows = B;
+-    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+-    var dim: i32 = @intCast(eng.cfg.dim);
+-    var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &eps };
++    var n0 = NormArgs.of(r0);
++    var n1 = NormArgs.of(r1);
++    var sh = WideShape.of(eng, B);
++    var args = [_]?*anyopaque{
++        &p_st, &n0.rl, &n0.nw, &n0.out, &n0.q, &n0.qs, &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs,
++        &sh.rows, &sh.num_res, &sh.dim, &sh.eps,
++    };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideWriteReadNorm(
+-    eng: anytype,
+-    update: Update,
+-    conn: WideConnWeights,
+-    read_logit: CUdeviceptr,
+-    norm_w: CUdeviceptr,
+-    out: CUdeviceptr,
+-    B: i32,
+-) !void {
++fn wideWriteReadNorm(eng: anytype, update: Update, conn: WideConnWeights, r: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+     var p_up = update.y;
+     var p_ws = update.ws();
+     var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+-    var p_rd = read_logit;
+-    var p_nw = norm_w;
+-    var p_out = out;
+-    var rows = B;
+-    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+-    var dim: i32 = @intCast(eng.cfg.dim);
+-    var mf: f32 = eng.cfg.wide_residual.max_forget;
+-    var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &p_rd, &p_nw, &p_out, &rows, &num_res, &dim, &mf, &eps };
++    var n = NormArgs.of(r);
++    var sh = WideShape.of(eng, B);
++    var args = [_]?*anyopaque{
++        &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &n.rl, &n.nw, &n.out, &n.q, &n.qs,
++        &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
++    };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+@@ -759,45 +814,26 @@ fn wideWrite(eng: anytype, update: Update, conn: WideConnWeights, B: i32) !void
+     var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+-    var rows = B;
+-    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+-    var dim: i32 = @intCast(eng.cfg.dim);
+-    var mf: f32 = eng.cfg.wide_residual.max_forget;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &rows, &num_res, &dim, &mf };
++    var sh = WideShape.of(eng, B);
++    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget };
+     const total4: u32 = @intCast(@as(usize, @intCast(B)) * (eng.cfg.dim / 4));
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideWriteReadDualNorm(
+-    eng: anytype,
+-    update: Update,
+-    conn: WideConnWeights,
+-    rl0: CUdeviceptr,
+-    nw0: CUdeviceptr,
+-    out0: CUdeviceptr,
+-    rl1: CUdeviceptr,
+-    nw1: CUdeviceptr,
+-    out1: CUdeviceptr,
+-    B: i32,
+-) !void {
++fn wideWriteReadDualNorm(eng: anytype, update: Update, conn: WideConnWeights, r0: NormRead, r1: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+     var p_up = update.y;
+     var p_ws = update.ws();
+     var p_xs = update.xs();
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+-    var p_rl0 = rl0;
+-    var p_nw0 = nw0;
+-    var p_o0 = out0;
+-    var p_rl1 = rl1;
+-    var p_nw1 = nw1;
+-    var p_o1 = out1;
+-    var rows = B;
+-    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+-    var dim: i32 = @intCast(eng.cfg.dim);
+-    var mf: f32 = eng.cfg.wide_residual.max_forget;
+-    var eps: f32 = eng.cfg.norm_eps;
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &mf, &eps };
++    var n0 = NormArgs.of(r0);
++    var n1 = NormArgs.of(r1);
++    var sh = WideShape.of(eng, B);
++    var args = [_]?*anyopaque{
++        &p_st,  &p_up,  &p_ws,   &p_xs, &p_wl,  &p_rl,  &n0.rl,  &n0.nw,       &n0.out, &n0.q, &n0.qs,
++        &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
++    };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+@@ -830,25 +866,16 @@ pub const WideStreams = struct {
+         self.held = .{ .update = update, .conn = conn };
+     }
+ 
+-    pub fn readNorm(self: *WideStreams, eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr) !void {
+-        const w = self.held orelse return wideReadNorm(eng, read_logit, norm_w, out, self.B);
++    pub fn readNorm(self: *WideStreams, eng: anytype, r: NormRead) !void {
++        const w = self.held orelse return wideReadNorm(eng, r, self.B);
+         self.held = null;
+-        try wideWriteReadNorm(eng, w.update, w.conn, read_logit, norm_w, out, self.B);
++        try wideWriteReadNorm(eng, w.update, w.conn, r, self.B);
+     }
+ 
+-    pub fn readDualNorm(
+-        self: *WideStreams,
+-        eng: anytype,
+-        rl0: CUdeviceptr,
+-        nw0: CUdeviceptr,
+-        out0: CUdeviceptr,
+-        rl1: CUdeviceptr,
+-        nw1: CUdeviceptr,
+-        out1: CUdeviceptr,
+-    ) !void {
+-        const w = self.held orelse return wideReadDualNorm(eng, rl0, nw0, out0, rl1, nw1, out1, self.B);
++    pub fn readDualNorm(self: *WideStreams, eng: anytype, r0: NormRead, r1: NormRead) !void {
++        const w = self.held orelse return wideReadDualNorm(eng, r0, r1, self.B);
+         self.held = null;
+-        try wideWriteReadDualNorm(eng, w.update, w.conn, rl0, nw0, out0, rl1, nw1, out1, self.B);
++        try wideWriteReadDualNorm(eng, w.update, w.conn, r0, r1, self.B);
+     }
+ };
+ 
+@@ -864,14 +891,14 @@ fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+ 
+ /// The whole MoE block on one stream: ffn_out = shared expert(ffn_in) + routed experts(shortcut_buf).
+ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
+-    try recordMoeShared(self, m, B, dim);
+-    try combineMoe(self, try recordMoeRouted(self, m, B, dim), B, dim);
++    try recordMoeShared(self, m, B, dim, null);
++    try combineMoe(self, try recordMoeRouted(self, m, B, dim, null), B, dim);
+ }
+ 
+-/// shared_out = shared expert(ffn_in).
+-pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
++/// shared_out = shared expert(ffn_in). ffn_q: ffn_in's FP8 copy, if its norm wrote one.
++pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32, ffn_q: ?QuantX) !void {
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+-    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
++    try gemmFp8Relu2(self, m.shared_w1, self.ffn_in, Fp8Input.of(ffn_q), self.dense_inter, B, hidden_e, dim);
+     try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
+ }
+ 
+@@ -887,8 +914,9 @@ pub fn combineMoe(self: anytype, routed_scale: ?PendingScale, B: i32, dim: i32)
+ }
+ 
+ /// routed_out = routed experts(shortcut_buf). Reads nothing the mixer or the shared expert writes, so it can run
+-/// beside them. Returns the dequant scales routed_out still needs (see gemmFp8Deferred).
+-pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !?PendingScale {
++/// beside them. shortcut_q: shortcut_buf's FP8 copy, if its norm wrote one. Returns the dequant scales routed_out
++/// still needs (see gemmFp8Deferred).
++pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, shortcut_q: ?QuantX) !?PendingScale {
+     const E: i32 = @intCast(self.cfg.moe.num_experts);
+     const topk: i32 = @intCast(self.cfg.moe.num_experts_per_tok);
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+@@ -907,7 +935,7 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !?
+         var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &rows, &pe, &pk, &psc };
+         try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ ROUTER_THREADS, 1, 1 }, 0, &args);
+     }
+-    try gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
++    try gemmFp8From(self, m.down_proj, self.shortcut_buf, Fp8Input.of(shortcut_q), self.latent_in, B, latent, dim);
+     {
+         // Expert tiles hold up to 128 rows, so below 32 rows (B * topk < 128 per expert) each picked expert is one tile.
+         const max_t: u32 = if (B >= 32)
+@@ -1039,5 +1067,5 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !?
+         var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
+         try self.cuda.launchOn(self.stream, self.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+     }
+-    return gemmFp8Deferred(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent);
++    return gemmFp8Deferred(self, m.up_proj, self.latent_norm, .quantize, self.routed_out, B, dim, latent);
+ }

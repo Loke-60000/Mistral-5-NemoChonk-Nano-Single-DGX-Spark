@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:12:00 +0100
+Subject: [PATCH 02/70] feature: MTP depth, draft-vocab head and A/B switches
+
+- M5_MTP_DEPTH (1..3, default 1) sets drafts per MTP round. The verify
+  graphs and the sampled verify kernel take the depth at runtime.
+- M5_DRAFT_VOCAB points to a little-endian u32 id list. Drafting then
+  reads only those LM-head rows; verification still reads the full head.
+- M5_BF16 (scaled, gdp, latent, mtp, all) keeps weight groups in BF16
+  instead of re-quantizing them to FP8.
+- M5_MTP=0 turns drafting off, M5_MTP_BATCH=1 drafts for several greedy
+  streams at once (off by default; slower than plain batched decode).
+- /metrics reports MTP rounds by number of accepted drafts.
+---
+ zig/kernels/cuda/mistral5_fast.cuh        |  13 +++
+ zig/kernels/cuda/mistral5_prefill.cuh     |  12 +-
+ zig/src/families/mistral5/cuda_engine.zig |  42 ++++++-
+ zig/src/families/mistral5/cuda_mtp.zig    | 134 +++++++++++++++++-----
+ zig/src/families/mistral5/cuda_types.zig  |  60 ++++++++++
+ zig/src/families/mistral5/scheduler.zig   |  25 +++-
+ zig/src/families/mistral5/server.zig      |  12 +-
+ 7 files changed, 251 insertions(+), 47 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 3e19202379..e0f5229a48 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -533,4 +533,17 @@ __global__ void tf_ml5_mtp_advance_step(
+   all_drafts[step_idx * S + i] = tok;
+ }
+ 
++// Draft head over a token subset: subset index -> vocabulary id, in place.
++__global__ void tf_ml5_map_ids(const int32_t* __restrict__ ids, int32_t* __restrict__ x, int B) {
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i < B) x[i] = ids[x[i]];
++}
++
++// Subset logits into a full-vocabulary row whose other entries stay -inf.
++__global__ void tf_ml5_scatter_bf16(const __nv_bfloat16* __restrict__ sub, const int32_t* __restrict__ ids,
++                                    __nv_bfloat16* __restrict__ full, int n) {
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i < n) full[ids[i]] = sub[i];
++}
++
+ }  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 88fd1cec86..5f39848f3e 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -565,14 +565,14 @@ __global__ void tf_ml5_mtp_verify_sample(
+     float temp, float min_p, uint64_t seed,
+     int32_t* __restrict__ out_tokens,               // [4]
+     int32_t* __restrict__ out_n_acc,                // [1]
+-    int V) {
++    int V, int n_draft) {
+   const int tid = threadIdx.x;
+   __shared__ float sm[256];
+   __shared__ int32_t si[256];
+   __shared__ int s_accept;
+   const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+ 
+-  for (int k = 0; k < 3; ++k) {
++  for (int k = 0; k < n_draft; ++k) {
+     const __nv_bfloat16* bl = base_logits + (int64_t)k * V;
+     const __nv_bfloat16* dl = draft_logits + (int64_t)k * V;
+     const int32_t d_id = draft_ids[k];
+@@ -651,8 +651,8 @@ __global__ void tf_ml5_mtp_verify_sample(
+     }
+   }
+ 
+-  // All 3 drafts accepted! Sample bonus token from base_logits[3].
+-  const __nv_bfloat16* bl = base_logits + (int64_t)3 * V;
++  // Every draft accepted: sample the bonus token from base_logits[n_draft].
++  const __nv_bfloat16* bl = base_logits + (int64_t)n_draft * V;
+   float mb = -1e30f;
+   int32_t mi = 0;
+   for (int i = tid; i < V; i += 256) {
+@@ -684,8 +684,8 @@ __global__ void tf_ml5_mtp_verify_sample(
+     __syncthreads();
+   }
+   if (tid == 0) {
+-    out_tokens[3] = si[0];
+-    out_n_acc[0] = 3;
++    out_tokens[n_draft] = si[0];
++    out_n_acc[0] = n_draft;
+   }
+ }
+ 
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 3b308e45b2..0a07cd1e6f 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -31,6 +31,14 @@ pub const Engine = struct {
+     cfg: config_mod.Config,
+     max_seq: u32,
+     num_slots: u32,
++    /// M5_MTP=0 turns MTP drafting off (plain decode at every batch size), for A/B runs.
++    mtp_enabled: bool = true,
++    /// M5_MTP_BATCH=1 drafts for up to MAX_VERIFY_SEQS greedy streams at once (default: one stream only).
++    mtp_batch: bool = false,
++    /// M5_MTP_DEPTH: drafts per MTP round, 1 to MTP_DEPTH. Read before the verify graphs are captured. Default 1:
++    /// the head accepts about half of its first drafts and much less after that, so deeper rounds cost more than they
++    /// save on a GB10.
++    mtp_depth: usize = 1,
+ 
+     tok_embeddings: CUdeviceptr = 0,
+     readout_logit: CUdeviceptr = 0,
+@@ -177,8 +185,13 @@ pub const Engine = struct {
+         try types.allocRuntimeBuffers(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+         try mtp_mod.allocRuntime(&self);
++        if (std.c.getenv("M5_DRAFT_VOCAB")) |p| try mtp_mod.loadDraftVocab(&self, io, std.mem.span(p));
+         self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
+         self.prefix = try prefix_mod.PrefixCache.init(&self);
++        if (std.c.getenv("M5_MTP_DEPTH")) |v| {
++            self.mtp_depth = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpDepth;
++            if (self.mtp_depth < 1 or self.mtp_depth > MTP_DEPTH) return error.InvalidMtpDepth;
++        }
+         try self.resetState();
+         try self.captureGraphs();
+         return self;
+@@ -238,8 +251,8 @@ pub const Engine = struct {
+         const max_vs = @min(@as(usize, self.num_slots), MAX_VERIFY_SEQS);
+         for (1..max_vs + 1) |ns| {
+             try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-            // Capture all 3 MTP draft steps + on-GPU advance + 4-token base verify into ONE graph!
+-            for (0..MTP_DEPTH) |d| {
++            // The MTP draft steps, the on-GPU advance and the (depth+1)-token base verify in one graph.
++            for (0..self.mtp_depth) |d| {
+                 const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+                 const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+                 try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
+@@ -253,7 +266,7 @@ pub const Engine = struct {
+                 var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst };
+                 try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+             }
+-            try self.recordBatch(@intCast(ns), @intCast(VERIFY_K), true, true, true);
++            try self.recordBatch(@intCast(ns), @intCast(self.mtp_depth + 1), true, true, true);
+             var graph: cuda_api.CUgraph = undefined;
+             try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
+             defer _ = self.cuda.cuGraphDestroy(graph);
+@@ -261,9 +274,9 @@ pub const Engine = struct {
+             try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
+             self.verify_graphs[ns - 1] = exec;
+         }
+-        // Sampled B==1 MTP-3 verify graph: 4-token base forward writing full logits_buf[0..3].
++        // Sampled B==1 verify graph: (depth+1)-token base forward writing full logits_buf rows.
+         try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-        try self.recordBatch(1, @intCast(VERIFY_K), true, true, false);
++        try self.recordBatch(1, @intCast(self.mtp_depth + 1), true, true, false);
+         var sg: cuda_api.CUgraph = undefined;
+         try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &sg));
+         defer _ = self.cuda.cuGraphDestroy(sg);
+@@ -694,6 +707,22 @@ pub const Engine = struct {
+         }
+     }
+ 
++    /// A plain decode step still writes the MTP layer's KV entry at pos-1 (input token, previous base hidden), the one
++    /// an MTP round would have written, so a stream that later drafts again finds no hole in its MTP history.
++    fn fillMtpCache(self: *Engine, slots: []const i32, token_ids: []const i32, positions: []const i32) !void {
++        const dim_bytes: usize = self.cfg.dim * 2;
++        var step_pos: [MAX_DECODE_SLOTS]i32 = undefined;
++        for (slots, 0..) |sl, i| {
++            try self.cuda.dtodAsync(self.mtp.h_cur + i * dim_bytes, self.mtp.slot_base_h + @as(usize, @intCast(sl)) * dim_bytes, dim_bytes, self.stream);
++            step_pos[i] = positions[i] - 1;
++        }
++        const B = slots.len;
++        try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(slots), self.stream);
++        try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(token_ids), self.stream);
++        try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(step_pos[0..B]), self.stream);
++        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(B), false);
++    }
++
+     pub fn forwardDecodeBatch(
+         self: *Engine,
+         slots: []const i32,
+@@ -707,13 +736,14 @@ pub const Engine = struct {
+     ) !void {
+         const B = slots.len;
+         if (B == 0) return;
++        const dim_bytes: usize = self.cfg.dim * 2;
++        if (self.mtp.w.loaded and self.mtp_enabled) try self.fillMtpCache(slots, token_ids, positions);
+         try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots), self.stream);
+         try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(slots), self.stream);
+         try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
+         try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(positions), self.stream);
+         try cuda_api.check(self.cuda.cuGraphLaunch(self.decode_graphs[B - 1].?, self.stream));
+ 
+-        const dim_bytes: usize = self.cfg.dim * 2;
+         for (0..B) |i| {
+             const sl: usize = @intCast(slots[i]);
+             try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.norm_buf + i * dim_bytes, dim_bytes, self.stream);
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index f76bb307a3..d06bbcb541 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -29,8 +29,18 @@ pub const GdpSnaps = struct {
+     v_conv_snaps: CUdeviceptr = 0,
+ };
+ 
++/// LM-head rows for a token subset, used only to draft (M5_DRAFT_VOCAB). Verification always reads the full head,
++/// so replies are unchanged; a token outside the subset just cannot be drafted.
++pub const DraftHead = struct {
++    lin: types.Fp8Linear = .{},
++    ids: CUdeviceptr = 0,
++    n: i32 = 0,
++    sub_logits: CUdeviceptr = 0,
++};
++
+ pub const MtpRuntime = struct {
+     w: MtpWeights = .{},
++    draft: DraftHead = .{},
+     kv: types.MqaPool = .{},
+     snaps: []GdpSnaps = &.{},
+     // Per-slot last accepted base hidden state [num_slots, dim] (bf16).
+@@ -155,11 +165,75 @@ pub fn allocRuntime(eng: anytype) !void {
+     eng.mtp.prev_chunk_h = try eng.trackAlloc(dim * 2);
+ }
+ 
++/// Reads a little-endian u32 id list, gathers those rows of the FP8 LM head and fills the draft logit rows with -inf.
++pub fn loadDraftVocab(eng: anytype, io: std.Io, path: []const u8) !void {
++    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, eng.a, .limited(64 << 20));
++    defer eng.a.free(raw);
++    const vocab: usize = eng.cfg.vocab_size;
++    if (raw.len == 0 or raw.len % 4 != 0 or raw.len / 4 > vocab) return error.InvalidDraftVocab;
++    const n = raw.len / 4;
++    const ids = try eng.a.alloc(i32, n);
++    defer eng.a.free(ids);
++    for (ids, 0..) |*id, i| {
++        const v = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
++        if (v >= vocab) return error.InvalidDraftVocab;
++        id.* = @intCast(v);
++    }
++    const dim: usize = eng.cfg.dim;
++    const d = &eng.mtp.draft;
++    d.lin.w = try eng.trackAlloc(n * dim);
++    d.lin.scale = try eng.trackAlloc(n * 4);
++    d.ids = try eng.trackAlloc(n * 4);
++    d.sub_logits = try eng.trackAlloc(n * 2);
++    for (ids, 0..) |id, i| {
++        const r: usize = @intCast(id);
++        try eng.cuda.dtodAsync(d.lin.w + i * dim, eng.lm_head.w + r * dim, dim, eng.stream);
++        try eng.cuda.dtodAsync(d.lin.scale + i * 4, eng.lm_head.scale + r * 4, 4, eng.stream);
++    }
++    try eng.cuda.htod(d.ids, std.mem.sliceAsBytes(ids));
++    const neg_inf = try eng.a.alloc(u16, vocab);
++    defer eng.a.free(neg_inf);
++    @memset(neg_inf, 0xFF80);
++    for (0..MTP_DEPTH) |k| try eng.cuda.htod(eng.mtp.draft_logits + k * vocab * 2, std.mem.sliceAsBytes(neg_inf));
++    try eng.cuda.syncStream(eng.stream);
++    d.n = @intCast(n);
++    std.debug.print("Draft head: {d} of {d} vocabulary rows from {s}\n", .{ n, vocab, path });
++}
++
++/// Greedy draft ids: the subset head's argmax mapped back to vocabulary ids, or the full head without a subset.
++pub fn launchDraftArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
++    const d = &eng.mtp.draft;
++    if (d.n == 0) return launchFusedLmHeadArgmax(eng, x_ptr, out_ids_ptr, B);
++    try launchHeadArgmax(eng, d.lin, d.n, x_ptr, out_ids_ptr, B);
++    var pi = d.ids;
++    var px = out_ids_ptr;
++    var pb = B;
++    var args = [_]?*anyopaque{ &pi, &px, &pb };
++    try eng.cuda.launchOn(eng.stream, eng.k.map_ids, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++}
++
++/// Sampled draft logits for one row: the subset head scattered into a full row that is -inf elsewhere.
++pub fn draftLogits(eng: anytype, x_ptr: CUdeviceptr, out_full: CUdeviceptr) !void {
++    const d = &eng.mtp.draft;
++    const dim: i32 = @intCast(eng.cfg.dim);
++    if (d.n == 0) return types.gemmFp8(eng, eng.lm_head, x_ptr, out_full, 1, @intCast(eng.cfg.vocab_size), dim);
++    try types.gemmFp8(eng, d.lin, x_ptr, d.sub_logits, 1, d.n, dim);
++    var ps = d.sub_logits;
++    var pi = d.ids;
++    var po = out_full;
++    var pn = d.n;
++    var args = [_]?*anyopaque{ &ps, &pi, &po, &pn };
++    try eng.cuda.launchOn(eng.stream, eng.k.scatter_bf16, .{ @intCast(@divTrunc(d.n + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++}
++
+ pub fn launchFusedLmHeadArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
++    return launchHeadArgmax(eng, eng.lm_head, @intCast(eng.cfg.vocab_size), x_ptr, out_ids_ptr, B);
++}
++
++fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
+     const dim: i32 = @intCast(eng.cfg.dim);
+-    const vocab: i32 = @intCast(eng.cfg.vocab_size);
+-    var pw = eng.lm_head.w;
+-    var psc = eng.lm_head.scale;
++    var pw = head.w;
++    var psc = head.scale;
+     var px = x_ptr;
+     var pv = eng.mtp.part_vals;
+     var pi = eng.mtp.part_ids;
+@@ -295,13 +369,13 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+     }
+ 
+     if (compute_argmax) {
+-        try launchFusedLmHeadArgmax(eng, h_out_ptr, eng.mtp.d_mtp_out_ids, B);
++        try launchDraftArgmax(eng, h_out_ptr, eng.mtp.d_mtp_out_ids, B);
+     }
+ }
+ 
+-/// Restores GDP state + conv pools for `slot` from snapshot `accept_idx` (0..VERIFY_K-1).
+-pub fn rollbackSlot(eng: anytype, slot: usize, seq_idx: usize, accept_idx: usize) !void {
+-    if (accept_idx + 1 >= VERIFY_K) return;
++/// Restores GDP state + conv pools for `slot` from snapshot `accept_idx` (0..steps-1) of a `steps`-token verify.
++pub fn rollbackSlot(eng: anytype, slot: usize, seq_idx: usize, accept_idx: usize, steps: usize) !void {
++    if (accept_idx + 1 >= steps) return;
+     const nh: i32 = @intCast(eng.cfg.gdp.n_qk_heads);
+     const total: u32 = @intCast(@as(usize, eng.cfg.gdp.n_qk_heads) * 64 * 128);
+     const gx: u32 = (total + 255) / 256;
+@@ -317,7 +391,7 @@ pub fn rollbackSlot(eng: anytype, slot: usize, seq_idx: usize, accept_idx: usize
+         var psl: i32 = @intCast(slot);
+         var pseq: i32 = @intCast(seq_idx);
+         var pacc: i32 = @intCast(accept_idx);
+-        var pst: i32 = @intCast(VERIFY_K);
++        var pst: i32 = @intCast(steps);
+         var pnh = nh;
+         var args = [_]?*anyopaque{ &ps, &pq, &pk, &pv, &pss, &pqs, &pks, &pvs, &psl, &pseq, &pacc, &pst, &pnh };
+         try eng.cuda.launchOn(eng.stream, eng.k.gdp_rollback_snap, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+@@ -334,6 +408,8 @@ pub fn forwardMtpBatch(
+     out_counts: *[MAX_VERIFY_SEQS]usize,
+ ) !void {
+     const S = slots.len;
++    const depth = self.mtp_depth;
++    const K = depth + 1;
+     const dim_bytes: usize = self.cfg.dim * 2;
+     var step_pos: [MAX_VERIFY_SEQS]i32 = undefined;
+     var v_tids: [MAX_VERIFY_SEQS * VERIFY_K]i32 = @splat(0);
+@@ -344,13 +420,13 @@ pub fn forwardMtpBatch(
+         const sl: usize = @intCast(slots[i]);
+         try self.cuda.dtodAsync(self.mtp.h_cur + i * dim_bytes, self.mtp.slot_base_h + sl * dim_bytes, dim_bytes, self.stream);
+         step_pos[i] = positions[i] - 1;
+-        v_tids[i * VERIFY_K] = cur_tokens[i];
+-        for (0..VERIFY_K) |k| {
+-            v_slots[i * VERIFY_K + k] = slots[i];
+-            v_pos[i * VERIFY_K + k] = positions[i] + @as(i32, @intCast(k));
++        v_tids[i * K] = cur_tokens[i];
++        for (0..K) |k| {
++            v_slots[i * K + k] = slots[i];
++            v_pos[i * K + k] = positions[i] + @as(i32, @intCast(k));
+         }
+     }
+-    const total = S * VERIFY_K;
++    const total = S * K;
+     try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(slots), self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(cur_tokens), self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(step_pos[0..S]), self.stream);
+@@ -363,7 +439,7 @@ pub fn forwardMtpBatch(
+ 
+     var all_drafts: [MTP_DEPTH * MAX_VERIFY_SEQS]i32 = undefined;
+     var preds: [MAX_VERIFY_SEQS * VERIFY_K]i32 = undefined;
+-    try self.cuda.dtohAsync(std.mem.sliceAsBytes(all_drafts[0 .. MTP_DEPTH * S]), self.mtp.d_all_drafts, self.stream);
++    try self.cuda.dtohAsync(std.mem.sliceAsBytes(all_drafts[0 .. depth * S]), self.mtp.d_all_drafts, self.stream);
+     try self.cuda.dtohAsync(std.mem.sliceAsBytes(preds[0..total]), self.argmax_buf, self.stream);
+     try self.cuda.syncStream(self.stream);
+ 
+@@ -375,16 +451,16 @@ pub fn forwardMtpBatch(
+     for (0..S) |i| {
+         const sl: usize = @intCast(slots[i]);
+         var n_acc: usize = 0;
+-        while (n_acc < MTP_DEPTH) : (n_acc += 1) {
++        while (n_acc < depth) : (n_acc += 1) {
+             const d_tok = all_drafts[n_acc * S + i];
+-            if (preds[i * VERIFY_K + n_acc] != d_tok) break;
++            if (preds[i * K + n_acc] != d_tok) break;
+             out_tokens[i][n_acc] = @intCast(d_tok);
+         }
+-        out_tokens[i][n_acc] = @intCast(preds[i * VERIFY_K + n_acc]);
++        out_tokens[i][n_acc] = @intCast(preds[i * K + n_acc]);
+         out_counts[i] = n_acc + 1;
+ 
+-        try rollbackSlot(self, sl, i, n_acc);
+-        const base_h_src = self.mtp.verify_base_h + (i * VERIFY_K + n_acc) * dim_bytes;
++        try rollbackSlot(self, sl, i, n_acc, K);
++        const base_h_src = self.mtp.verify_base_h + (i * K + n_acc) * dim_bytes;
+         try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, base_h_src, dim_bytes, self.stream);
+ 
+         for (0..n_acc) |j| {
+@@ -393,7 +469,7 @@ pub fn forwardMtpBatch(
+             r_pos[r_cnt] = positions[i] + @as(i32, @intCast(j));
+             try self.cuda.dtodAsync(
+                 self.mtp.h_cur + r_cnt * dim_bytes,
+-                self.mtp.verify_base_h + (i * VERIFY_K + j) * dim_bytes,
++                self.mtp.verify_base_h + (i * K + j) * dim_bytes,
+                 dim_bytes,
+                 self.stream,
+             );
+@@ -426,6 +502,7 @@ pub fn forwardMtpSampled(
+     const dim_bytes: usize = self.cfg.dim * 2;
+     const vocab: usize = self.cfg.vocab_size;
+     const vocab_bytes: usize = vocab * 2;
++    const depth = self.mtp_depth;
+ 
+     try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.slot_base_h + sl * dim_bytes, dim_bytes, self.stream);
+     const step_pos = [_]i32{pos - 1};
+@@ -443,18 +520,18 @@ pub fn forwardMtpSampled(
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(&v_slots), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(&v_pos), self.stream);
+ 
+-    // 1. Draft 3 tokens on GPU with sampled logits saved in mtp.draft_logits[0..2].
++    // 1. Draft `depth` tokens on GPU with sampled logits saved in mtp.draft_logits rows.
+     const t_arr = [_]f32{temp};
+     const tp_arr = [_]f32{top_p};
+     const mp_arr = [_]f32{min_p};
+     var sd_arrs: [MTP_DEPTH][1]u64 = undefined;
+-    for (0..MTP_DEPTH) |d| sd_arrs[d] = .{rng.random().int(u64)};
+-    for (0..MTP_DEPTH) |d| {
++    for (0..depth) |d| sd_arrs[d] = .{rng.random().int(u64)};
++    for (0..depth) |d| {
+         const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+         const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+         try recordMtpLayer(self, h_in, h_out, 1, false);
+         const dl_ptr = self.mtp.draft_logits + d * vocab_bytes;
+-        try types.gemmFp8(self, self.lm_head, h_out, dl_ptr, 1, @intCast(vocab), @intCast(self.cfg.dim));
++        try draftLogits(self, h_out, dl_ptr);
+         try types.launchSampleTopp(self, dl_ptr, &t_arr, &tp_arr, &mp_arr, &sd_arrs[d], self.mtp.d_mtp_out_ids, 1);
+         var pdo = self.mtp.d_mtp_out_ids;
+         var pmt = self.mtp.d_mtp_tids;
+@@ -467,7 +544,7 @@ pub fn forwardMtpSampled(
+         try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+     }
+ 
+-    // 2. Run 4-token base verify CUDA Graph writing logits_buf[0..3].
++    // 2. Run the (depth+1)-token base verify graph writing logits_buf rows.
+     try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_sampled_graph.?, self.stream));
+ 
+     // 3. Exact GPU speculative rejection sampling (copies only 20 bytes back to CPU!).
+@@ -481,7 +558,8 @@ pub fn forwardMtpSampled(
+         var pot = self.mtp.d_sample_out;
+         var pna = self.mtp.d_sample_nacc;
+         var pv: i32 = @intCast(vocab);
+-        var args = [_]?*anyopaque{ &pdl, &pbl, &pdi, &pt, &pmp, &psd, &pot, &pna, &pv };
++        var pnd: i32 = @intCast(depth);
++        var args = [_]?*anyopaque{ &pdl, &pbl, &pdi, &pt, &pmp, &psd, &pot, &pna, &pv, &pnd };
+         try self.cuda.launchOn(self.stream, self.k.mtp_verify_sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+ 
+@@ -491,11 +569,11 @@ pub fn forwardMtpSampled(
+     try self.cuda.dtohAsync(std.mem.asBytes(&h_nacc), self.mtp.d_sample_nacc, self.stream);
+     try self.cuda.syncStream(self.stream);
+ 
+-    const n_acc: usize = @intCast(@max(0, @min(h_nacc, @as(i32, @intCast(MTP_DEPTH)))));
++    const n_acc: usize = @intCast(@max(0, @min(h_nacc, @as(i32, @intCast(depth)))));
+     for (0..n_acc + 1) |k| out_tokens[k] = @intCast(h_toks[k]);
+     out_count.* = n_acc + 1;
+ 
+-    try rollbackSlot(self, sl, 0, n_acc);
++    try rollbackSlot(self, sl, 0, n_acc, depth + 1);
+     try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + n_acc * dim_bytes, dim_bytes, self.stream);
+     if (n_acc > 0) {
+         var r_tids: [MTP_DEPTH]i32 = undefined;
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index f88c298dea..0c1aa9c193 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -12,6 +12,50 @@ pub const MAX_DECODE_SLOTS: usize = 8;
+ pub const Fp8Linear = struct {
+     w: CUdeviceptr = 0,
+     scale: CUdeviceptr = 0,
++    /// Set when M5_BF16 keeps this weight as stored: the GEMMs then read BF16 and w/scale stay empty.
++    bf16: CUdeviceptr = 0,
++};
++
++/// M5_BF16: comma list of weight groups kept in BF16 instead of re-quantized to per-row FP8 at load.
++///   scaled  tensors the checkpoint ships with a qscale_weight (MXFP8 at training: MQA, shared experts, dense FFN)
++///   gdp     the Gated DeltaProduct projections (BF16 at training)
++///   latent  the routed-expert latent up/down projections
++///   mtp     every MTP tensor
++///   all     all of the above
++pub const Bf16Groups = struct {
++    scaled: bool = false,
++    gdp: bool = false,
++    latent: bool = false,
++    mtp: bool = false,
++
++    pub fn fromEnv() !Bf16Groups {
++        var g = Bf16Groups{};
++        const raw = std.c.getenv("M5_BF16") orelse return g;
++        var it = std.mem.tokenizeScalar(u8, std.mem.span(raw), ',');
++        while (it.next()) |w| {
++            if (std.mem.eql(u8, w, "all")) {
++                g = .{ .scaled = true, .gdp = true, .latent = true, .mtp = true };
++            } else if (std.mem.eql(u8, w, "scaled")) {
++                g.scaled = true;
++            } else if (std.mem.eql(u8, w, "gdp")) {
++                g.gdp = true;
++            } else if (std.mem.eql(u8, w, "latent")) {
++                g.latent = true;
++            } else if (std.mem.eql(u8, w, "mtp")) {
++                g.mtp = true;
++            } else return error.InvalidBf16Group;
++        }
++        return g;
++    }
++
++    pub fn keeps(self: Bf16Groups, name: []const u8, has_qscale: bool) bool {
++        if (std.mem.eql(u8, name, "output.weight")) return false;
++        if (std.mem.startsWith(u8, name, "mtp")) return self.mtp;
++        if (has_qscale) return self.scaled;
++        if (std.mem.indexOf(u8, name, "routed_expert_") != null) return self.latent;
++        if (std.mem.indexOf(u8, name, ".attention.") != null) return self.gdp;
++        return false;
++    }
+ };
+ 
+ pub const Kernels = struct {
+@@ -50,6 +94,8 @@ pub const Kernels = struct {
+     sparse_mqa_fp8_tc: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
++    map_ids: CUfunction,
++    scatter_bf16: CUfunction,
+     add_rms_norm: CUfunction,
+     add_bf16: CUfunction,
+     argmax_bf16_batch: CUfunction,
+@@ -94,6 +140,8 @@ pub const Kernels = struct {
+             .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tc"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
++            .map_ids = try c.getFn(mod, "tf_ml5_map_ids"),
++            .scatter_bf16 = try c.getFn(mod, "tf_ml5_scatter_bf16"),
+             .add_rms_norm = try c.getFn(mod, "tf_ml5_add_rms_norm"),
+             .add_bf16 = try c.getFn(mod, "tf_ml5_add_bf16"),
+             .argmax_bf16_batch = try c.getFn(mod, "tf_ml5_argmax_bf16_batch"),
+@@ -346,6 +394,9 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+         if (e.value_ptr.* == .string) try shard_set.put(eng.a, e.value_ptr.string, {});
+     }
+ 
++    const bf16_groups = try Bf16Groups.fromEnv();
++    var bf16_bytes: usize = 0;
++    defer if (bf16_bytes > 0) std.debug.print("M5_BF16: {d:.2} GiB of weights kept in BF16\n", .{@as(f64, @floatFromInt(bf16_bytes)) / (1 << 30)});
+     var stage: []u8 = &.{};
+     defer if (stage.len > 0) eng.a.free(stage);
+     var gpu_stage: CUdeviceptr = 0;
+@@ -399,6 +450,14 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                 },
+                 .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, stage[0..nbytes]),
+                 .quant_fp8 => |lin_ptr| {
++                    const qkey = try std.fmt.allocPrint(eng.a, "{s}qscale_weight", .{name[0 .. name.len - "weight".len]});
++                    defer eng.a.free(qkey);
++                    if (bf16_groups.keeps(name, hdr_parsed.value.object.contains(qkey))) {
++                        lin_ptr.bf16 = try eng.trackAlloc(nbytes);
++                        try eng.cuda.htod(lin_ptr.bf16, stage[0..nbytes]);
++                        bf16_bytes += nbytes;
++                        continue;
++                    }
+                     const shape = obj.get("shape").?.array.items;
+                     const N: i32 = @intCast(shape[0].integer);
+                     const K: i32 = @intCast(shape[1].integer);
+@@ -471,6 +530,7 @@ pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr
+ }
+ 
+ fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !void {
++    if (lin.bf16 != 0) return gemmBf16(eng, lin.bf16, x, y, B, N, K);
+     if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+         const m_pad: i32 = bucketM(B);
+         var clt = &eng.cublas.?;
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 0dc302698c..6e131f8b6b 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -86,6 +86,8 @@ pub const Scheduler = struct {
+     decode_ns_total: u64 = 0,
+     drafted_total: u64 = 0,
+     accepted_total: u64 = 0,
++    /// MTP rounds by drafts accepted (0..MTP_DEPTH), per sequence.
++    accept_hist: [engine_mod.MTP_DEPTH + 1]u64 = @splat(0),
+     requests_started: u64 = 0,
+     prefilling_count: usize = 0,
+     /// Decode rounds of the last 2 s (tokens landed, and when): the live decode rate is their sum over the window.
+@@ -134,6 +136,7 @@ pub const Scheduler = struct {
+         decode_seconds_total: f64,
+         drafted_total: u64,
+         accepted_total: u64,
++        accept_hist: [engine_mod.MTP_DEPTH + 1]u64,
+         live_decode_tps: f64,
+         live_prefill_tps: f64,
+         generation_tokens_running: u64,
+@@ -173,6 +176,7 @@ pub const Scheduler = struct {
+             .decode_seconds_total = @as(f64, @floatFromInt(self.decode_ns_total)) / 1e9,
+             .drafted_total = self.drafted_total,
+             .accepted_total = self.accepted_total,
++            .accept_hist = self.accept_hist,
+             .live_decode_tps = @as(f64, @floatFromInt(window_toks)) / 2.0,
+             .generation_tokens_running = gen_running,
+             .decode_rounds_total = self.decode_rounds_total,
+@@ -311,11 +315,17 @@ pub const Scheduler = struct {
+             }
+             if (B == 0) continue;
+ 
+-            // 3. Adaptive: MTP-3 at B==1 (both greedy and lossless sampled), plain M=B at B>=2.
+-            const can_mtp_pos = B == 1 and self.eng.mtp.w.loaded and pos_arr[0] >= 1 and
+-                pos_arr[0] + @as(i32, @intCast(engine_mod.VERIFY_K)) < @as(i32, @intCast(self.eng.max_seq));
+-            const use_greedy_mtp = can_mtp_pos and temps[0] <= 0.0;
+-            const use_sampled_mtp = can_mtp_pos and temps[0] > 0.0 and top_ps[0] >= 0.999;
++            // 3. MTP-3 at B==1 (greedy and lossless sampled), greedy up to MAX_VERIFY_SEQS with M5_MTP_BATCH=1, else plain M=B.
++            const mtp_b_max: usize = if (self.eng.mtp_batch) @min(engine_mod.MAX_VERIFY_SEQS, self.eng.num_slots) else 1;
++            var can_mtp_pos = B <= mtp_b_max and self.eng.mtp.w.loaded and self.eng.mtp_enabled;
++            var all_greedy = true;
++            for (0..B) |i| {
++                if (pos_arr[i] < 1 or pos_arr[i] + @as(i32, @intCast(engine_mod.VERIFY_K)) >= @as(i32, @intCast(self.eng.max_seq)))
++                    can_mtp_pos = false;
++                if (temps[i] > 0.0) all_greedy = false;
++            }
++            const use_greedy_mtp = can_mtp_pos and all_greedy;
++            const use_sampled_mtp = can_mtp_pos and B == 1 and temps[0] > 0.0 and top_ps[0] >= 0.999;
+ 
+             if (use_greedy_mtp or use_sampled_mtp) {
+                 var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
+@@ -341,13 +351,16 @@ pub const Scheduler = struct {
+                     round_toks += spec_cnts[i];
+                     round_acc += spec_cnts[i] - 1;
+                 }
++                var hist: [engine_mod.MTP_DEPTH + 1]u64 = @splat(0);
++                for (0..B) |i| hist[spec_cnts[i] - 1] += 1;
+                 {
+                     self.mu.lockUncancelable(self.io);
+                     defer self.mu.unlock(self.io);
+                     self.completion_tokens_total += round_toks;
+                     self.decode_ns_total += round_ns;
+-                    self.drafted_total += @as(u64, B) * engine_mod.MTP_DEPTH;
++                    self.drafted_total += @as(u64, B) * self.eng.mtp_depth;
+                     self.accepted_total += round_acc;
++                    for (&self.accept_hist, hist) |*h, n| h.* += n;
+                     self.markDecode(td_e.nanoseconds, round_toks);
+                     self.decode_rounds_total += 1;
+                 }
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index d83b14b3d6..bbe4565195 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -33,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
+     const t0 = std.Io.Clock.awake.now(io);
+     var eng = try engine_mod.Engine.loadWithSlots(io, a, model_dir, cubin_path, max_seq, num_slots);
+     defer eng.deinit();
++    if (std.c.getenv("M5_MTP")) |v| eng.mtp_enabled = v[0] != '0';
++    if (std.c.getenv("M5_MTP_BATCH")) |v| eng.mtp_batch = v[0] == '1';
+     const t1 = std.Io.Clock.awake.now(io);
+     const load_s = @as(f64, @floatFromInt(t1.nanoseconds - t0.nanoseconds)) / 1e9;
+     std.debug.print("Mistral 5 ready in {d:.2}s on port {d} (max_seq={d}, slots={d})\n", .{ load_s, port, max_seq, num_slots });
+@@ -271,7 +273,15 @@ fn handleConn(
+             },
+         );
+         defer a.free(body_txt);
+-        return sendText(a, fd, "200 OK", body_txt);
++        var hist_txt: std.ArrayList(u8) = .empty;
++        defer hist_txt.deinit(a);
++        try hist_txt.appendSlice(a, body_txt);
++        for (st.accept_hist, 0..) |n, k| {
++            const line = try std.fmt.allocPrint(a, "tensorfold:mtp_accept_rounds_total{{accepted=\"{d}\"}} {d}\n", .{ k, n });
++            defer a.free(line);
++            try hist_txt.appendSlice(a, line);
++        }
++        return sendText(a, fd, "200 OK", hist_txt.items);
+     }
+     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
+         const resp = try std.fmt.allocPrint(

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:52:00 +0100
+Subject: [PATCH 12/70] fix: skip the GDP snapshot after the last verify token
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 8e8912394b..16fde54a05 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -411,8 +411,8 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+       out[(int64_t)row * o_dim + hd * DV + t] = __float2bfloat16(ys[t] * s_inv_rms * wv);
+     }
+ 
+-    // 5. Optional snapshot for MTP verify rollback.
+-    if (s_snaps != nullptr) {
++    // 5. Optional snapshot for MTP verify rollback. The last step needs none: a full accept keeps the live state.
++    if (s_snaps != nullptr && step + 1 < steps_per_seq) {
+       const int64_t snap_s_base = (((int64_t)seq * steps_per_seq + step) * n_heads + hd) * DV * DK;
+ #pragma unroll
+       for (int j = 0; j < 4; ++j)

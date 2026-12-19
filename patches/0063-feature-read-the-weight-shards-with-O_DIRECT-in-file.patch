@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:40:00 +0100
+Subject: [PATCH 63/70] feature: read the weight shards with O_DIRECT in file
+ order, up to 256 MB per read
+
+Buffered reads of uncached shards ran at about 2 GB/s on the GB10; direct reads reach about 11 GB/s and leave the page cache alone. Start-up 32.9 -> 10.6 s.
+---
+ zig/src/families/mistral5/cuda_types.zig | 172 +++++++++++++++++------
+ 1 file changed, 126 insertions(+), 46 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index bf2920e439..c59a0f51f4 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -426,7 +426,7 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+     const bf16_groups = try Bf16Groups.fromEnv();
+     var bf16_bytes: usize = 0;
+     defer if (bf16_bytes > 0) std.debug.print("M5_BF16: {d:.2} GiB of weights kept in BF16\n", .{@as(f64, @floatFromInt(bf16_bytes)) / (1 << 30)});
+-    var stage: []u8 = &.{};
++    var stage: []align(ShardFile.ALIGN) u8 = &.{};
+     defer if (stage.len > 0) eng.a.free(stage);
+     var gpu_stage: CUdeviceptr = 0;
+     var gpu_stage_cap: usize = 0;
+@@ -448,70 +448,150 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+         if (try file.readPositionalAll(io, hdr_buf, 8) != hdr_len) return error.BadSafetensors;
+ 
+         const data_base: u64 = 8 + hdr_len;
++        const shard = try ShardFile.open(eng.a, spath);
++        defer shard.close();
+         const hdr_parsed = try std.json.parseFromSlice(std.json.Value, eng.a, hdr_buf, .{});
+         defer hdr_parsed.deinit();
+ 
++        // Read the shard in file order, many tensors per read.
++        var tensors: std.ArrayList(ShardTensor) = .empty;
++        defer tensors.deinit(eng.a);
+         var hit = hdr_parsed.value.object.iterator();
+         while (hit.next()) |entry| {
+             const name = entry.key_ptr.*;
+             if (std.mem.eql(u8, name, "__metadata__")) continue;
+             const dest = eng.resolveTarget(name) orelse continue;
+-
+             const obj = entry.value_ptr.object;
+             const offs = obj.get("data_offsets").?.array.items;
+             const off0: u64 = @intCast(offs[0].integer);
+             const off1: u64 = @intCast(offs[1].integer);
+-            const nbytes: usize = @intCast(off1 - off0);
+-
+-            if (stage.len < nbytes) {
++            try tensors.append(eng.a, .{ .name = name, .obj = obj, .off = off0, .len = @intCast(off1 - off0), .dest = dest });
++        }
++        std.mem.sort(ShardTensor, tensors.items, {}, ShardTensor.before);
++
++        var i: usize = 0;
++        while (i < tensors.items.len) {
++            const first = tensors.items[i].off;
++            var j = i + 1;
++            while (j < tensors.items.len and tensors.items[j].end() - first <= LOAD_CHUNK_BYTES) j += 1;
++            const span: usize = @intCast(tensors.items[j - 1].end() - first);
++            const need = ShardFile.bufferFor(data_base + first, span);
++            if (stage.len < need) {
+                 if (stage.len > 0) eng.a.free(stage);
+-                stage = try eng.a.alloc(u8, nbytes);
++                stage = try eng.a.alignedAlloc(u8, .fromByteUnits(ShardFile.ALIGN), need);
+             }
+-            if (try file.readPositionalAll(io, stage[0..nbytes], data_base + off0) != nbytes) {
+-                return error.ShortRead;
+-            }
+-
+-            switch (dest) {
+-                .alloc_into => |slot_ptr| {
+-                    const gpu = try eng.trackAlloc(nbytes);
+-                    try eng.cuda.htod(gpu, stage[0..nbytes]);
+-                    slot_ptr.* = gpu;
+-                },
+-                .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, stage[0..nbytes]),
+-                .quant_fp8 => |lin_ptr| {
+-                    const qkey = try std.fmt.allocPrint(eng.a, "{s}qscale_weight", .{name[0 .. name.len - "weight".len]});
+-                    defer eng.a.free(qkey);
+-                    if (bf16_groups.keeps(name, hdr_parsed.value.object.contains(qkey))) {
+-                        lin_ptr.bf16 = try eng.trackAlloc(nbytes);
+-                        try eng.cuda.htod(lin_ptr.bf16, stage[0..nbytes]);
+-                        bf16_bytes += nbytes;
+-                        continue;
+-                    }
+-                    const shape = obj.get("shape").?.array.items;
+-                    const N: i32 = @intCast(shape[0].integer);
+-                    const K: i32 = @intCast(shape[1].integer);
+-                    if (gpu_stage_cap < nbytes) {
+-                        if (gpu_stage != 0) eng.cuda.free(gpu_stage);
+-                        gpu_stage = try eng.cuda.alloc(nbytes);
+-                        gpu_stage_cap = nbytes;
+-                    }
+-                    try eng.cuda.htod(gpu_stage, stage[0..nbytes]);
+-                    lin_ptr.w = try eng.trackAlloc(@as(usize, @intCast(N)) * @as(usize, @intCast(K)));
+-                    lin_ptr.scale = try eng.trackAlloc(@as(usize, @intCast(N)) * 4);
+-                    var p_src = gpu_stage;
+-                    var p_dst = lin_ptr.w;
+-                    var p_sc = lin_ptr.scale;
+-                    var pn = N;
+-                    var pk = K;
+-                    var args = [_]?*anyopaque{ &p_src, &p_dst, &p_sc, &pn, &pk };
+-                    try eng.cuda.launch(eng.k.quantize_bf16_to_fp8, .{ @intCast(N), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-                    try eng.cuda.sync();
+-                },
++            const chunk = try shard.read(stage, data_base + first, span);
++
++            for (tensors.items[i..j]) |t| {
++                const name = t.name;
++                const nbytes = t.len;
++                const bytes = chunk[@intCast(t.off - first)..][0..nbytes];
++                switch (t.dest) {
++                    .alloc_into => |slot_ptr| {
++                        const gpu = try eng.trackAlloc(nbytes);
++                        try eng.cuda.htod(gpu, bytes);
++                        slot_ptr.* = gpu;
++                    },
++                    .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, bytes),
++                    .quant_fp8 => |lin_ptr| {
++                        const qkey = try std.fmt.allocPrint(eng.a, "{s}qscale_weight", .{name[0 .. name.len - "weight".len]});
++                        defer eng.a.free(qkey);
++                        if (bf16_groups.keeps(name, hdr_parsed.value.object.contains(qkey))) {
++                            lin_ptr.bf16 = try eng.trackAlloc(nbytes);
++                            try eng.cuda.htod(lin_ptr.bf16, bytes);
++                            bf16_bytes += nbytes;
++                            continue;
++                        }
++                        const shape = t.obj.get("shape").?.array.items;
++                        const N: i32 = @intCast(shape[0].integer);
++                        const K: i32 = @intCast(shape[1].integer);
++                        if (gpu_stage_cap < nbytes) {
++                            if (gpu_stage != 0) eng.cuda.free(gpu_stage);
++                            gpu_stage = try eng.cuda.alloc(nbytes);
++                            gpu_stage_cap = nbytes;
++                        }
++                        try eng.cuda.htod(gpu_stage, bytes);
++                        lin_ptr.w = try eng.trackAlloc(@as(usize, @intCast(N)) * @as(usize, @intCast(K)));
++                        lin_ptr.scale = try eng.trackAlloc(@as(usize, @intCast(N)) * 4);
++                        var p_src = gpu_stage;
++                        var p_dst = lin_ptr.w;
++                        var p_sc = lin_ptr.scale;
++                        var pn = N;
++                        var pk = K;
++                        var args = [_]?*anyopaque{ &p_src, &p_dst, &p_sc, &pn, &pk };
++                        try eng.cuda.launch(eng.k.quantize_bf16_to_fp8, .{ @intCast(N), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++                        try eng.cuda.sync();
++                    },
++                }
+             }
++            i = j;
+         }
+     }
+ }
+ 
++/// A shard opened for O_DIRECT reads. Buffered reads of an uncached shard run at about 1.9 GB/s on the GB10 and
++/// direct ones at about 11 GB/s; they also keep the weights out of the page cache, which shares DRAM with the GPU.
++/// Falls back to buffered reads where the filesystem refuses O_DIRECT.
++const ShardFile = struct {
++    fd: c_int,
++
++    const ALIGN = 4096;
++
++    fn open(a: std.mem.Allocator, path: []const u8) !ShardFile {
++        const z = try a.dupeSentinel(u8, path, 0);
++        defer a.free(z);
++        var fd = std.c.open(z, .{ .ACCMODE = .RDONLY, .DIRECT = true });
++        if (fd < 0) fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
++        if (fd < 0) return error.OpenShard;
++        return .{ .fd = fd };
++    }
++
++    fn close(self: ShardFile) void {
++        _ = std.c.close(self.fd);
++    }
++
++    /// Bytes a buffer needs to read [off, off + len): the span widened to ALIGN on both ends.
++    fn bufferFor(off: u64, len: usize) usize {
++        const head: usize = @intCast(off % ALIGN);
++        return std.mem.alignForward(usize, head + len, ALIGN);
++    }
++
++    /// Reads bytes [off, off + len) of the shard into buf (at least bufferFor(off, len) long) and returns them.
++    fn read(self: ShardFile, buf: []align(ALIGN) u8, off: u64, len: usize) ![]u8 {
++        const start = off - off % ALIGN;
++        const head: usize = @intCast(off - start);
++        const want = bufferFor(off, len);
++        var got: usize = 0;
++        while (got < head + len) {
++            const n = std.c.pread(self.fd, buf.ptr + got, want - got, @intCast(start + got));
++            if (n < 0) return error.ReadShard;
++            if (n == 0) return error.ShortRead;
++            got += @intCast(n);
++        }
++        return buf[head..][0..len];
++    }
++};
++
++/// Largest span of consecutive tensors loadShards reads at once; a bigger tensor is read on its own.
++const LOAD_CHUNK_BYTES: u64 = 256 << 20;
++
++/// A checkpoint tensor the engine keeps, located in its shard's data section.
++const ShardTensor = struct {
++    name: []const u8,
++    obj: std.json.ObjectMap,
++    off: u64,
++    len: usize,
++    dest: Target,
++
++    fn end(t: ShardTensor) u64 {
++        return t.off + t.len;
++    }
++
++    fn before(_: void, a: ShardTensor, b: ShardTensor) bool {
++        return a.off < b.off;
++    }
++};
++
+ pub fn launchSampleTopp(
+     eng: anytype,
+     logits: CUdeviceptr,

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:40:00 +0100
+Subject: [PATCH 58/70] feature: run the W2 MoE GEMM with BK=64 from 7168-row
+ chunks
+
+W2 reduces over the 4096-wide expert hidden dim and gains from BK=64 below the 8192 rows W1 needs: at 7646 rows 12.27 -> 11.81 ms in the expert benchmark, while 6030 rows stays faster with BK=32. Same bits by construction (same K order) and on all 16 hash cases with and without MoE overlap; 24000-word prefill 4.293 -> 4.264 s.
+---
+ zig/src/families/mistral5/cuda_types.zig | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index f8e4b28aa2..c6e8d9caae 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -13,8 +13,10 @@ const MOE_TC_BN: i32 = 128;
+ /// Largest W1 (expert latent) and W2 (expert hidden) reduction dims the MoE TC kernels hold scales for.
+ pub const MOE_TC_K_MAX_W1 = 768; // ml5_moe_tc::K_MAX_W1
+ pub const MOE_TC_K_MAX_W2 = 4096; // ml5_moe_tc::K_MAX_W2
+-/// Prefill chunks from this many rows run the BK=64 MoE kernels: same bits, faster once most tiles are full.
+-const MOE_TC_K64_MIN_ROWS = 8192;
++/// Prefill chunks from these many rows run the BK=64 MoE kernels: same bits, faster once most tiles are full.
++/// W2 (K = expert hidden) gains from BK=64 a little earlier than W1 (K = expert latent).
++const MOE_TC_W1_K64_MIN_ROWS = 8192;
++const MOE_TC_W2_K64_MIN_ROWS = 7168;
+ pub const MAX_DECODE_SLOTS: usize = 8;
+ 
+ pub const Fp8Linear = struct {
+@@ -1036,7 +1038,9 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+             @intCast(@as(usize, @intCast(E)) + (@as(usize, @intCast(B)) * @as(usize, @intCast(topk))) / 128 + 16)
+         else
+             @intCast(@min(B * topk, E));
+-        const k64 = B >= MOE_TC_K64_MIN_ROWS and @rem(latent, 128) == 0 and @rem(hidden_e, 128) == 0;
++        const k64_shape = @rem(latent, 128) == 0 and @rem(hidden_e, 128) == 0;
++        const w1_k64 = B >= MOE_TC_W1_K64_MIN_ROWS and k64_shape;
++        const w2_k64 = B >= MOE_TC_W2_K64_MIN_ROWS and k64_shape;
+         {
+             var pids = self.top_ids;
+             var pst = self.moe_sorted_tok;
+@@ -1069,7 +1073,7 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+                 var pinv: f32 = 1.0 / psc;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+-                try self.cuda.launchOn(self.stream, if (k64) self.k.mxfp4_moe_w1_tc_k64 else self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                try self.cuda.launchOn(self.stream, if (w1_k64) self.k.mxfp4_moe_w1_tc_k64 else self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+             {
+                 var px = self.moe_inter;
+@@ -1087,7 +1091,7 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var pn = latent;
+                 var pk = hidden_e;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-                try self.cuda.launchOn(self.stream, if (k64) self.k.mxfp4_moe_w2_tc_k64 else self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                try self.cuda.launchOn(self.stream, if (w2_k64) self.k.mxfp4_moe_w2_tc_k64 else self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+             if (!fused_tail) {
+                 var pin = self.moe_partials;

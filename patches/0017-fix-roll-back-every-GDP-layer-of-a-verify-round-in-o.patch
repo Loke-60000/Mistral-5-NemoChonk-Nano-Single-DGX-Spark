@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:45:00 +0100
+Subject: [PATCH 17/70] fix: roll back every GDP layer of a verify round in one
+ launch
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh       | 39 +++++++-----
+ zig/src/families/mistral5/cuda_mtp.zig   | 75 ++++++++++++++++--------
+ zig/src/families/mistral5/cuda_types.zig |  4 +-
+ 3 files changed, 76 insertions(+), 42 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 16fde54a05..12d3ce765a 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -532,23 +532,32 @@ __global__ void tf_ml5_add_rms_norm(
+   }
+ }
+ 
+-// Restores GDP state + conv pools for a slot from snapshot index `accept_idx` (0..steps-1) after MTP verify.
+-__global__ void tf_ml5_gdp_rollback_snap(
+-    float* __restrict__ s_pool,
+-    __nv_bfloat16* __restrict__ q_conv_pool,
+-    __nv_bfloat16* __restrict__ k_conv_pool,
+-    __nv_bfloat16* __restrict__ v_conv_pool,
+-    const float* __restrict__ s_snaps,
+-    const __nv_bfloat16* __restrict__ q_conv_snaps,
+-    const __nv_bfloat16* __restrict__ k_conv_snaps,
+-    const __nv_bfloat16* __restrict__ v_conv_snaps,
+-    int sl, int seq, int accept_idx, int steps_per_seq, int n_heads) {
++// Streams to roll back after an MTP verify: slot, round index and accepted-draft count of each.
++struct Ml5Rollback {
++  int slot[4];
++  int seq[4];
++  int acc[4];
++};
++
++// Restores GDP state + conv pools from snapshot `acc` of each rolled-back stream, for every GDP layer at once.
++// tbl holds 8 pointers per layer: s, q_conv, k_conv, v_conv pools, then their snapshots.
++// grid = (n_heads * 64 * 128 / 256, layers, streams), block = 256.
++__global__ void tf_ml5_gdp_rollback(const unsigned long long* __restrict__ tbl, Ml5Rollback jobs, int steps_per_seq,
++                                    int n_heads) {
++  const unsigned long long* p = tbl + blockIdx.y * 8;
++  float* s_pool = reinterpret_cast<float*>(p[0]);
++  __nv_bfloat16* q_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[1]);
++  __nv_bfloat16* k_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[2]);
++  __nv_bfloat16* v_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[3]);
++  const float* s_snaps = reinterpret_cast<const float*>(p[4]);
++  const __nv_bfloat16* q_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[5]);
++  const __nv_bfloat16* k_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[6]);
++  const __nv_bfloat16* v_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[7]);
++  const int sl = jobs.slot[blockIdx.z];
+   const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   const int64_t s_elems = (int64_t)n_heads * 64 * 128;
+-  const int64_t snap_slot = (int64_t)seq * steps_per_seq + accept_idx;
+-  if (idx < s_elems) {
+-    s_pool[(int64_t)sl * s_elems + idx] = s_snaps[snap_slot * s_elems + idx];
+-  }
++  const int64_t snap_slot = (int64_t)jobs.seq[blockIdx.z] * steps_per_seq + jobs.acc[blockIdx.z];
++  if (idx < s_elems) s_pool[(int64_t)sl * s_elems + idx] = s_snaps[snap_slot * s_elems + idx];
+   const int64_t q_elems = (int64_t)n_heads * 128 * 3;
+   const int64_t k_elems = (int64_t)n_heads * 3 * 128 * 3;
+   const int64_t v_elems = (int64_t)n_heads * 3 * 64 * 3;
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 86c445dc17..3314c6e8dd 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -58,6 +58,8 @@ pub const MtpRuntime = struct {
+     backlog: Backlog = .{},
+     kv: types.MqaPool = .{},
+     snaps: []GdpSnaps = &.{},
++    // [GDP layers, 8]: each layer's s/q/k/v pools, then its snapshots, for tf_ml5_gdp_rollback.
++    rollback_tbl: CUdeviceptr = 0,
+     // Per-slot last accepted base hidden state [num_slots, dim] (bf16).
+     slot_base_h: CUdeviceptr = 0,
+     // Scratch for MTP forward [MAX_VERIFY_SEQS * VERIFY_K, ...].
+@@ -160,6 +162,13 @@ pub fn allocRuntime(eng: anytype) !void {
+         sn.k_conv_snaps = try eng.trackAlloc(max_b * k_dim * 3 * 2);
+         sn.v_conv_snaps = try eng.trackAlloc(max_b * v_dim * 3 * 2);
+     }
++    const tbl = try eng.a.alloc(u64, eng.gdp_pools.len * 8);
++    defer eng.a.free(tbl);
++    for (eng.gdp_pools, eng.mtp.snaps, 0..) |gp, sn, l| {
++        tbl[l * 8 ..][0..8].* = .{ gp.s_pool, gp.q_conv_pool, gp.k_conv_pool, gp.v_conv_pool, sn.s_snaps, sn.q_conv_snaps, sn.k_conv_snaps, sn.v_conv_snaps };
++    }
++    eng.mtp.rollback_tbl = try eng.trackAlloc(tbl.len * 8);
++    try eng.cuda.htod(eng.mtp.rollback_tbl, std.mem.sliceAsBytes(tbl));
+ 
+     eng.mtp.slot_base_h = try eng.trackAlloc(ns * dim * 2);
+     eng.mtp.concat_in = try eng.trackAlloc(max_m * 2 * dim * 2);
+@@ -434,30 +443,42 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+     }
+ }
+ 
+-/// Restores GDP state + conv pools for `slot` from snapshot `accept_idx` (0..steps-1) of a `steps`-token verify.
+-pub fn rollbackSlot(eng: anytype, slot: usize, seq_idx: usize, accept_idx: usize, steps: usize) !void {
+-    if (accept_idx + 1 >= steps) return;
+-    const nh: i32 = @intCast(eng.cfg.gdp.n_qk_heads);
+-    const total: u32 = @intCast(@as(usize, eng.cfg.gdp.n_qk_heads) * 64 * 128);
+-    const gx: u32 = (total + 255) / 256;
+-    for (eng.gdp_pools, eng.mtp.snaps) |gp, sn| {
+-        var ps = gp.s_pool;
+-        var pq = gp.q_conv_pool;
+-        var pk = gp.k_conv_pool;
+-        var pv = gp.v_conv_pool;
+-        var pss = sn.s_snaps;
+-        var pqs = sn.q_conv_snaps;
+-        var pks = sn.k_conv_snaps;
+-        var pvs = sn.v_conv_snaps;
+-        var psl: i32 = @intCast(slot);
+-        var pseq: i32 = @intCast(seq_idx);
+-        var pacc: i32 = @intCast(accept_idx);
+-        var pst: i32 = @intCast(steps);
+-        var pnh = nh;
+-        var args = [_]?*anyopaque{ &ps, &pq, &pk, &pv, &pss, &pqs, &pks, &pvs, &psl, &pseq, &pacc, &pst, &pnh };
+-        try eng.cuda.launchOn(eng.stream, eng.k.gdp_rollback_snap, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++/// Streams of one verify round whose rejected drafts left GDP state to restore, all restored in one launch.
++const Rollback = struct {
++    // Matches Ml5Rollback in mistral5_fast.cuh.
++    const Jobs = extern struct {
++        slot: [MAX_VERIFY_SEQS]i32 = @splat(0),
++        seq: [MAX_VERIFY_SEQS]i32 = @splat(0),
++        acc: [MAX_VERIFY_SEQS]i32 = @splat(0),
++    };
++    comptime {
++        std.debug.assert(MAX_VERIFY_SEQS == 4);
+     }
+-}
++
++    jobs: Jobs = .{},
++    n: u32 = 0,
++    steps: usize,
++
++    /// Stream `seq` of the round (cache slot `slot`) kept its first `accept_idx` drafts.
++    fn add(self: *Rollback, slot: usize, seq: usize, accept_idx: usize) void {
++        if (accept_idx + 1 >= self.steps) return;
++        self.jobs.slot[self.n] = @intCast(slot);
++        self.jobs.seq[self.n] = @intCast(seq);
++        self.jobs.acc[self.n] = @intCast(accept_idx);
++        self.n += 1;
++    }
++
++    fn launch(self: *Rollback, eng: anytype) !void {
++        if (self.n == 0) return;
++        const nh: u32 = eng.cfg.gdp.n_qk_heads;
++        var ptbl = eng.mtp.rollback_tbl;
++        var pst: i32 = @intCast(self.steps);
++        var pnh: i32 = @intCast(nh);
++        var args = [_]?*anyopaque{ &ptbl, &self.jobs, &pst, &pnh };
++        const gx = (nh * 64 * 128 + 255) / 256;
++        try eng.cuda.launchOn(eng.stream, eng.k.gdp_rollback, .{ gx, @intCast(eng.gdp_pools.len), self.n }, .{ 256, 1, 1 }, 0, &args);
++    }
++};
+ 
+ /// Runs `depth` MTP draft steps and the (depth+1)-token base verify in one CUDA Graph launch for S<=4 greedy slots.
+ pub fn forwardMtpBatch(
+@@ -508,6 +529,7 @@ pub fn forwardMtpBatch(
+     var r_slots: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_pos: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_cnt: usize = 0;
++    var rollback = Rollback{ .steps = K };
+ 
+     for (0..S) |i| {
+         const sl: usize = @intCast(slots[i]);
+@@ -520,7 +542,7 @@ pub fn forwardMtpBatch(
+         out_tokens[i][n_acc] = @intCast(preds[i * K + n_acc]);
+         out_counts[i] = n_acc + 1;
+ 
+-        try rollbackSlot(self, sl, i, n_acc, K);
++        rollback.add(sl, i, n_acc);
+         const base_h_src = self.mtp.verify_base_h + (i * K + n_acc) * dim_bytes;
+         try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, base_h_src, dim_bytes, self.stream);
+ 
+@@ -537,6 +559,7 @@ pub fn forwardMtpBatch(
+             r_cnt += 1;
+         }
+     }
++    try rollback.launch(self);
+     if (r_cnt > 0) {
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+@@ -637,13 +660,14 @@ pub fn forwardMtpSampled(
+     var r_slots: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_pos: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_cnt: usize = 0;
++    var rollback = Rollback{ .steps = K };
+     for (0..S) |i| {
+         const sl: usize = @intCast(slots[i]);
+         const n_acc: usize = @intCast(@max(0, @min(h_nacc[i], @as(i32, @intCast(depth)))));
+         for (0..n_acc + 1) |k| out_tokens[i][k] = @intCast(h_toks[i][k]);
+         out_counts[i] = n_acc + 1;
+ 
+-        try rollbackSlot(self, sl, i, n_acc, K);
++        rollback.add(sl, i, n_acc);
+         try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + (i * K + n_acc) * dim_bytes, dim_bytes, self.stream);
+         for (0..n_acc) |j| {
+             r_tids[r_cnt] = h_toks[i][j];
+@@ -653,6 +677,7 @@ pub fn forwardMtpSampled(
+             r_cnt += 1;
+         }
+     }
++    try rollback.launch(self);
+     if (r_cnt > 0) {
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 53ea8e4b5b..4f8eab2716 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -91,7 +91,7 @@ pub const Kernels = struct {
+     gdp_log_decay_batch: CUfunction,
+     gdp_prefill_recur: CUfunction,
+     gdp_gated_rms_norm_batch: CUfunction,
+-    gdp_rollback_snap: CUfunction,
++    gdp_rollback: CUfunction,
+     kv_write_fp8_batch: CUfunction,
+     mqa_dec_scores: CUfunction,
+     mqa_dec_combine: CUfunction,
+@@ -138,7 +138,7 @@ pub const Kernels = struct {
+             .gdp_log_decay_batch = try c.getFn(mod, "tf_ml5_gdp_log_decay_batch"),
+             .gdp_prefill_recur = try c.getFn(mod, "tf_ml5_gdp_prefill_recur"),
+             .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
+-            .gdp_rollback_snap = try c.getFn(mod, "tf_ml5_gdp_rollback_snap"),
++            .gdp_rollback = try c.getFn(mod, "tf_ml5_gdp_rollback"),
+             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
+             .mqa_dec_scores = try c.getFn(mod, "tf_ml5_mqa_dec_scores"),
+             .mqa_dec_combine = try c.getFn(mod, "tf_ml5_mqa_dec_combine"),

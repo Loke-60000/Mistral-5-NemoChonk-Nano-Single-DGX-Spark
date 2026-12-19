@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:50:00 +0100
+Subject: [PATCH 59/70] feature: hold four butterfly lanes per thread in the
+ GDP recurrence
+
+A thread now keeps one value row's key columns of four of the 32 lanes the reduction tree is defined over (v, v+16, v+8, v+24), so the first two tree levels add in registers and each row needs three xor shuffles and no broadcast. The output dot uses the same tree directly, which drops the shared-memory output staging. The step loop is unrolled so the next step's loads overlap the reductions. Recurrence at 16384 rows 10.48 -> 9.10 ms. Same bytes on all 16 hash cases with and without MoE overlap; 24000-word prefill 4.277 -> 4.250 s, decode unchanged.
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh | 128 ++++++++++-----------------
+ 1 file changed, 48 insertions(+), 80 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index cabdac91ba..e2cc579207 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -415,11 +415,11 @@ __global__ void tf_ml5_gdp_conv1d_save_state(
+   st[0] = n0; st[1] = n1; st[2] = n2;
+ }
+ 
+-// GDP prefill recurrence: 2 blocks per head (32 value rows each), 8-token smem tiles, 4 rows per warp.
+-// The Householder row reductions add the same operands in the same order as lane 0's shfl_down tree: each xor
+-// level adds the same pairs (a+b == b+a), split so that a lane reduces one row from the third level on, and
+-// the four row deltas are then broadcast. Output reductions are batched through shared memory every 4 steps
+-// and keep the same tree.
++// GDP prefill recurrence: 2 blocks per head (32 value rows each), 8-token smem tiles, one value row per 8 lanes.
++// The Householder and output reductions add the same operands in the same order as lane 0's xor/shfl_down tree
++// over 32 lanes of 4 key columns each. A thread holds the columns of four of those lanes (v, v+16, v+8, v+24 with
++// v = lane & 7), so the first two tree levels add in registers and the last three are xor shuffles inside the
++// row's 8 lanes, which then all hold the row sum (a + b == b + a).
+ // The next tile's raw Q/K/V/decay/beta are fetched while the current one runs.
+ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     float* __restrict__ s_pool,
+@@ -443,25 +443,23 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+   const int t = threadIdx.x;
+   const int warp = t >> 5;
+   const int lane = t & 31;
+-  const int dv_base = half * 32 + warp * 4;
++  const int v = lane & 7;
++  const int brow = warp * 4 + (lane >> 3);
++  const int row = half * 32 + brow;
++  const int col[4] = {v * 4, (v + 16) * 4, (v + 8) * 4, (v + 24) * 4};
+ 
+-  __shared__ float qs[BT][DK];
+-  __shared__ float ks[BT][HH][DK];
++  __shared__ __align__(16) float qs[BT][DK];
++  __shared__ __align__(16) float ks[BT][HH][DK];
+   __shared__ float vs[BT][HH][32];
+   __shared__ float s_beta[BT][HH];
+   __shared__ float s_decay[BT];
+-  // Per warp, output partials of 4 steps x 4 rows (slot = step * 4 + row) from each lane, 16-byte chunks
+-  // swizzled by slot so both the per-lane stores and the per-slot float4 reads are bank-conflict free.
+-  __shared__ __align__(16) float ap[8][16][32];
+ 
+-  const int64_t s_base = ((int64_t)sl * n_heads + hd) * DV * DK;
++  const int64_t s_base = ((int64_t)sl * n_heads + hd) * DV * DK + (int64_t)row * DK;
+   float s[4][4];
+ #pragma unroll
+-  for (int j = 0; j < 4; ++j)
++  for (int c = 0; c < 4; ++c)
+ #pragma unroll
+-    for (int i = 0; i < 4; ++i) {
+-      s[j][i] = s_pool[s_base + (int64_t)(dv_base + j) * DK + lane * 4 + i];
+-    }
++    for (int i = 0; i < 4; ++i) s[c][i] = s_pool[s_base + col[c] + i];
+ 
+   const int q_dim = n_heads * DK;
+   const int k_dim = n_heads * HH * DK;
+@@ -486,6 +484,15 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+   };
+   if (warp < M) fetch(warp);
+ 
++  // One lane's share of a dot product, in the order the 32-lane layout computed it.
++  auto part = [](const float (&x)[4], const float4 y) { return x[0] * y.x + x[1] * y.y + x[2] * y.z + x[3] * y.w; };
++  auto tree = [&](const float (&p)[4]) {
++    float r = (p[0] + p[1]) + (p[2] + p[3]);
++#pragma unroll
++    for (int off = 4; off > 0; off >>= 1) r += __shfl_xor_sync(0xffffffffu, r, off);
++    return r;
++  };
++
+   for (int t0 = 0; t0 < M; t0 += BT) {
+     const int nt = (M - t0 < BT) ? (M - t0) : BT;
+     if (warp < nt) {
+@@ -516,85 +523,46 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     __syncthreads();
+     if (t0 + BT + warp < M) fetch(t0 + BT + warp);
+ 
+-    for (int bi = 0; bi < nt; ++bi) {
++    // Unrolled so the next step's shared-memory loads are issued during this step's reductions.
++#pragma unroll
++    for (int bi = 0; bi < BT; ++bi) {
++      if (bi >= nt) break;
+       const float dec = s_decay[bi];
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j)
++      for (int c = 0; c < 4; ++c)
+ #pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] *= dec;
++        for (int i = 0; i < 4; ++i) s[c][i] *= dec;
+ 
+ #pragma unroll
+       for (int h = 0; h < HH; ++h) {
+-        const float bh = s_beta[bi][h];
+-        const float k0 = ks[bi][h][lane * 4 + 0], k1 = ks[bi][h][lane * 4 + 1];
+-        const float k2 = ks[bi][h][lane * 4 + 2], k3 = ks[bi][h][lane * 4 + 3];
+-        float p0 = s[0][0] * k0 + s[0][1] * k1 + s[0][2] * k2 + s[0][3] * k3;
+-        float p1 = s[1][0] * k0 + s[1][1] * k1 + s[1][2] * k2 + s[1][3] * k3;
+-        float p2 = s[2][0] * k0 + s[2][1] * k1 + s[2][2] * k2 + s[2][3] * k3;
+-        float p3 = s[3][0] * k0 + s[3][1] * k1 + s[3][2] * k2 + s[3][3] * k3;
+-        // Reduce-scatter over the same xor pairs as a full butterfly: after the first two levels lane l carries
+-        // row l >> 3 only, and a + b == b + a keeps every partial sum bit-identical to the four-row butterfly.
+-        const bool up16 = lane & 16, up8 = lane & 8;
+-        float x0 = up16 ? p2 : p0, x1 = up16 ? p3 : p1;
+-        x0 += __shfl_xor_sync(0xffffffffu, up16 ? p0 : p2, 16);
+-        x1 += __shfl_xor_sync(0xffffffffu, up16 ? p1 : p3, 16);
+-        float pr = up8 ? x1 : x0;
+-        pr += __shfl_xor_sync(0xffffffffu, up8 ? x0 : x1, 8);
+-#pragma unroll
+-        for (int off = 4; off > 0; off >>= 1) pr += __shfl_xor_sync(0xffffffffu, pr, off);
+-        const float dr = bh * (vs[bi][h][warp * 4 + (lane >> 3)] - pr);
+-        const float d0 = __shfl_sync(0xffffffffu, dr, 0);
+-        const float d1 = __shfl_sync(0xffffffffu, dr, 8);
+-        const float d2 = __shfl_sync(0xffffffffu, dr, 16);
+-        const float d3 = __shfl_sync(0xffffffffu, dr, 24);
+-        s[0][0] = fmaf(d0, k0, s[0][0]); s[0][1] = fmaf(d0, k1, s[0][1]); s[0][2] = fmaf(d0, k2, s[0][2]); s[0][3] = fmaf(d0, k3, s[0][3]);
+-        s[1][0] = fmaf(d1, k0, s[1][0]); s[1][1] = fmaf(d1, k1, s[1][1]); s[1][2] = fmaf(d1, k2, s[1][2]); s[1][3] = fmaf(d1, k3, s[1][3]);
+-        s[2][0] = fmaf(d2, k0, s[2][0]); s[2][1] = fmaf(d2, k1, s[2][1]); s[2][2] = fmaf(d2, k2, s[2][2]); s[2][3] = fmaf(d2, k3, s[2][3]);
+-        s[3][0] = fmaf(d3, k0, s[3][0]); s[3][1] = fmaf(d3, k1, s[3][1]); s[3][2] = fmaf(d3, k2, s[3][2]); s[3][3] = fmaf(d3, k3, s[3][3]);
+-      }
+-
+-      const float q0 = qs[bi][lane * 4 + 0], q1 = qs[bi][lane * 4 + 1];
+-      const float q2 = qs[bi][lane * 4 + 2], q3 = qs[bi][lane * 4 + 3];
+-      float a0 = s[0][0] * q0 + s[0][1] * q1 + s[0][2] * q2 + s[0][3] * q3;
+-      float a1 = s[1][0] * q0 + s[1][1] * q1 + s[1][2] * q2 + s[1][3] * q3;
+-      float a2 = s[2][0] * q0 + s[2][1] * q1 + s[2][2] * q2 + s[2][3] * q3;
+-      float a3 = s[3][0] * q0 + s[3][1] * q1 + s[3][2] * q2 + s[3][3] * q3;
+-float* apw = &ap[warp][0][0];
+-      const float a[4] = {a0, a1, a2, a3};
++        float4 k[4];
++        float p[4];
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        const int slot = (bi & 3) * 4 + j;
+-        apw[slot * 32 + (((lane >> 2) ^ (slot & 7)) << 2) + (lane & 3)] = a[j];
+-      }
+-      if ((bi & 3) == 3 || bi == nt - 1) {
+-        __syncwarp();
+-        if (lane < ((bi & 3) + 1) * 4) {
+-          // The shfl_down tree of lane 0, element for element.
+-          float v[32];
+-#pragma unroll
+-          for (int c = 0; c < 8; ++c) {
+-            const float4 f = *reinterpret_cast<const float4*>(&apw[lane * 32 + ((c ^ (lane & 7)) << 2)]);
+-            v[c * 4 + 0] = f.x; v[c * 4 + 1] = f.y; v[c * 4 + 2] = f.z; v[c * 4 + 3] = f.w;
+-          }
+-#pragma unroll
+-          for (int off = 16; off > 0; off >>= 1)
+-#pragma unroll
+-            for (int e = 0; e < off; ++e) v[e] = v[e] + v[e + off];
+-          const int step = t0 + (bi & ~3) + (lane >> 2);
+-          out[(int64_t)step * o_dim + hd * DV + dv_base + (lane & 3)] = __float2bfloat16(v[0]);
++        for (int c = 0; c < 4; ++c) {
++          k[c] = *reinterpret_cast<const float4*>(&ks[bi][h][col[c]]);
++          p[c] = part(s[c], k[c]);
++        }
++        const float d = s_beta[bi][h] * (vs[bi][h][brow] - tree(p));
++#pragma unroll
++        for (int c = 0; c < 4; ++c) {
++          s[c][0] = fmaf(d, k[c].x, s[c][0]); s[c][1] = fmaf(d, k[c].y, s[c][1]);
++          s[c][2] = fmaf(d, k[c].z, s[c][2]); s[c][3] = fmaf(d, k[c].w, s[c][3]);
+         }
+-        __syncwarp();
+       }
++
++      float a[4];
++#pragma unroll
++      for (int c = 0; c < 4; ++c) a[c] = part(s[c], *reinterpret_cast<const float4*>(&qs[bi][col[c]]));
++      const float o = tree(a);
++      if (v == 0) out[(int64_t)(t0 + bi) * o_dim + hd * DV + row] = __float2bfloat16(o);
+     }
+     __syncthreads();
+   }
+ 
+ #pragma unroll
+-  for (int j = 0; j < 4; ++j)
++  for (int c = 0; c < 4; ++c)
+ #pragma unroll
+-    for (int i = 0; i < 4; ++i) {
+-      s_pool[s_base + (int64_t)(dv_base + j) * DK + lane * 4 + i] = s[j][i];
+-    }
++    for (int i = 0; i < 4; ++i) s_pool[s_base + col[c] + i] = s[c][i];
+ }
+ 
+ }  // extern "C"

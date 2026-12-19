@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:40:00 +0100
+Subject: [PATCH 53/70] feature: fold the MoE combine into the next
+ residual-stream write
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          | 47 ++++++++++++++---
+ zig/kernels/cuda/mistral5_prefill.cuh     |  4 +-
+ zig/src/families/mistral5/cuda_engine.zig | 20 +++++---
+ zig/src/families/mistral5/cuda_types.zig  | 61 ++++++++++++++---------
+ 4 files changed, 92 insertions(+), 40 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 1b89fbf4bb..0d3071a93e 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -89,6 +89,12 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
+   return __uint_as_float(bits);
+ }
+ 
++// A cuBLAS FP8 GEMM output y with its dequant epilogue applied and rounded to BF16, as
++// tf_ml5_epilogue_scale_bf16_inplace and tf_ml5_epilogue_scale_add_bf16 compute it.
++__device__ __forceinline__ float ml5_dequant_bf16(float y, float ws, float xs) {
++  return __bfloat162float(__float2bfloat16(y * ws * xs));
++}
++
+ // update[row, 4*c4 .. 4*c4+3] as floats. ws/xs set: the output of a cuBLAS FP8 GEMM whose dequant epilogue
+ // (tf_ml5_epilogue_scale_bf16_inplace) is still pending, applied here with the same rounding.
+ __device__ __forceinline__ float4 ml5_load_update4(const __nv_bfloat16* __restrict__ update, const float* __restrict__ ws,
+@@ -99,10 +105,26 @@ __device__ __forceinline__ float4 ml5_load_update4(const __nv_bfloat16* __restri
+   float4 u = make_float4(a.x, a.y, b.x, b.y);
+   if (ws != nullptr) {
+     const float4 w = __ldg(reinterpret_cast<const float4*>(ws) + c4);
+-    u.x = __bfloat162float(__float2bfloat16(u.x * w.x * xs));
+-    u.y = __bfloat162float(__float2bfloat16(u.y * w.y * xs));
+-    u.z = __bfloat162float(__float2bfloat16(u.z * w.z * xs));
+-    u.w = __bfloat162float(__float2bfloat16(u.w * w.w * xs));
++    u.x = ml5_dequant_bf16(u.x, w.x, xs);
++    u.y = ml5_dequant_bf16(u.y, w.y, xs);
++    u.z = ml5_dequant_bf16(u.z, w.z, xs);
++    u.w = ml5_dequant_bf16(u.w, w.w, xs);
++  }
++  return u;
++}
++
++// The update of a wide write: ml5_load_update4 of update, plus that of update2 when set, the sum rounded to BF16 as
++// tf_ml5_add_bf16 and tf_ml5_epilogue_scale_add_bf16 store it (update = their a, update2 = their Y or b).
++__device__ __forceinline__ float4 ml5_load_sum4(const __nv_bfloat16* __restrict__ update, const float* __restrict__ ws,
++                                                float xs, const __nv_bfloat16* __restrict__ update2,
++                                                const float* __restrict__ ws2, float xs2, int64_t row, int dim, int c4) {
++  float4 u = ml5_load_update4(update, ws, xs, row, dim, c4);
++  if (update2 != nullptr) {
++    const float4 b = ml5_load_update4(update2, ws2, xs2, row, dim, c4);
++    u.x = __bfloat162float(__float2bfloat16(u.x + b.x));
++    u.y = __bfloat162float(__float2bfloat16(u.y + b.y));
++    u.z = __bfloat162float(__float2bfloat16(u.z + b.z));
++    u.w = __bfloat162float(__float2bfloat16(u.w + b.w));
+   }
+   return u;
+ }
+@@ -232,6 +254,9 @@ __global__ void tf_ml5_wide_write(
+     const __nv_bfloat16* __restrict__ update,
+     const float* __restrict__ up_ws,
+     const float* __restrict__ up_xs,
++    const __nv_bfloat16* __restrict__ update2,
++    const float* __restrict__ up_ws2,
++    const float* __restrict__ up_xs2,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     int rows, int num_res, int dim, float max_forget) {
+@@ -251,7 +276,7 @@ __global__ void tf_ml5_wide_write(
+   const int row = (int)(gidx / d4);
+   const int c4 = (int)(gidx - (int64_t)row * d4);
+ 
+-  const float4 u = ml5_load_update4(update, up_ws, up_ws ? up_xs[row] : 0.0f, row, dim, c4);
++  const float4 u = ml5_load_sum4(update, up_ws, up_ws ? up_xs[row] : 0.0f, update2, up_ws2, up_ws2 ? up_xs2[row] : 0.0f, row, dim, c4);
+ 
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim) + c4;
+   for (int r = 0; r < num_res; ++r) {
+@@ -340,6 +365,9 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+     const __nv_bfloat16* __restrict__ update,
+     const float* __restrict__ up_ws,
+     const float* __restrict__ up_xs,
++    const __nv_bfloat16* __restrict__ update2,
++    const float* __restrict__ up_ws2,
++    const float* __restrict__ up_xs2,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     const __nv_bfloat16* __restrict__ read_logit0,
+@@ -370,13 +398,14 @@ __global__ void tf_ml5_wide_write_read_dual_rms_norm(
+   const int d4 = dim >> 2;
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+   const float up_x = up_ws ? up_xs[row] : 0.0f;
++  const float up_x2 = up_ws2 ? up_xs2[row] : 0.0f;
+   float4 loc0[4], loc1[4];
+   float sq0 = 0.0f, sq1 = 0.0f;
+   // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+ #pragma unroll
+   for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+     if (c4 >= d4) break;
+-    const float4 u = ml5_load_update4(update, up_ws, up_x, row, dim, c4);
++    const float4 u = ml5_load_sum4(update, up_ws, up_x, update2, up_ws2, up_x2, row, dim, c4);
+     float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+     float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+@@ -422,6 +451,9 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+     const __nv_bfloat16* __restrict__ update,
+     const float* __restrict__ up_ws,
+     const float* __restrict__ up_xs,
++    const __nv_bfloat16* __restrict__ update2,
++    const float* __restrict__ up_ws2,
++    const float* __restrict__ up_xs2,
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     const __nv_bfloat16* __restrict__ read_logit,
+@@ -445,13 +477,14 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+   const int d4 = dim >> 2;
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+   const float up_x = up_ws ? up_xs[row] : 0.0f;
++  const float up_x2 = up_ws2 ? up_xs2[row] : 0.0f;
+   float4 loc[4];
+   float sum_sq = 0.0f;
+   // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+ #pragma unroll
+   for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+     if (c4 >= d4) break;
+-    const float4 u = ml5_load_update4(update, up_ws, up_x, row, dim, c4);
++    const float4 u = ml5_load_sum4(update, up_ws, up_x, update2, up_ws2, up_x2, row, dim, c4);
+     float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+       float4 s = base4[(int64_t)r * d4 + c4];
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 70802e79a5..8ebaeeafd3 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -271,8 +271,8 @@ __global__ void tf_ml5_epilogue_scale_add_bf16(
+   const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scales) + c2);
+   const float2 yv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(Y)[idx]);
+   const float2 av = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(a)[idx]);
+-  const float y0 = __bfloat162float(__float2bfloat16(yv.x * ws.x * xs));
+-  const float y1 = __bfloat162float(__float2bfloat16(yv.y * ws.y * xs));
++  const float y0 = ml5_dequant_bf16(yv.x, ws.x, xs);
++  const float y1 = ml5_dequant_bf16(yv.y, ws.y, xs);
+   reinterpret_cast<__nv_bfloat162*>(out)[idx] = __floats2bfloat162_rn(av.x + y0, av.y + y1);
+ }
+ 
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 844a59e59e..32c1aa48a0 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -446,24 +446,30 @@ pub const Engine = struct {
+             }
+             if (l.spec.ffn) |ffn| {
+                 try streams.readNorm(self, .{ .read_logit = l.ffn_conn.read_logit, .norm_w = l.ffn_norm, .out = self.ffn_in, .q = pq.ffn });
+-                const scale = switch (ffn) {
++                const update: types.Update = switch (ffn) {
+                     .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+-                        break :blk try types.reluFfn(self, l.dense_ffn.w1, l.dense_ffn.w2, self.ffn_in, types.Fp8Input.of(pq.ffn), self.dense_inter, self.ffn_out, B, inter, dim);
++                        break :blk .{
++                            .y = self.ffn_out,
++                            .scale = try types.reluFfn(self, l.dense_ffn.w1, l.dense_ffn.w2, self.ffn_in, types.Fp8Input.of(pq.ffn), self.dense_inter, self.ffn_out, B, inter, dim),
++                        };
+                     },
+                     .moe => blk: {
+-                        try types.recordMoeShared(self, &l.moe, B, dim, pq.ffn);
++                        var shared_scale = try types.recordMoeShared(self, &l.moe, B, dim, pq.ffn);
+                         if (routed_side) |lane| {
+                             try self.cuda.streamWait(self.stream, lane.stream, lane.join);
+                         } else {
++                            // The routed GEMMs quantize into the buffer that holds shared_out's pending x scales.
++                            if (shared_scale) |s| try s.apply(self, self.shared_out, B, dim);
++                            shared_scale = null;
+                             routed_scale = try types.recordMoeRouted(self, &l.moe, B, dim, pq.shortcut);
+                         }
+-                        try types.combineMoe(self, routed_scale, B, dim);
+-                        break :blk null;
++                        // The next read of the streams adds the two halves as combineMoe would.
++                        break :blk .{ .y = self.shared_out, .scale = shared_scale, .plus = .{ .y = self.routed_out, .scale = routed_scale } };
+                     },
+-                    else => null,
++                    else => .{ .y = self.ffn_out },
+                 };
+-                try streams.write(self, .{ .y = self.ffn_out, .scale = scale }, l.ffn_conn);
++                try streams.write(self, update, l.ffn_conn);
+             }
+         }
+ 
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index d107577292..fda34ab82a 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -853,15 +853,13 @@ fn wideReadDualNorm(eng: anytype, r0: NormRead, r1: NormRead, B: i32) !void {
+ 
+ fn wideWriteReadNorm(eng: anytype, update: Update, conn: WideConnWeights, r: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_up = update.y;
+-    var p_ws = update.ws();
+-    var p_xs = update.xs();
++    var u = UpdateArgs.of(update);
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var n = NormArgs.of(r);
+     var sh = WideShape.of(eng, B);
+     var args = [_]?*anyopaque{
+-        &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &n.rl, &n.nw, &n.out, &n.q, &n.qs,
++        &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl, &n.rl, &n.nw, &n.out, &n.q, &n.qs,
+         &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
+     };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+@@ -869,30 +867,27 @@ fn wideWriteReadNorm(eng: anytype, update: Update, conn: WideConnWeights, r: Nor
+ 
+ fn wideWrite(eng: anytype, update: Update, conn: WideConnWeights, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_up = update.y;
+-    var p_ws = update.ws();
+-    var p_xs = update.xs();
++    var u = UpdateArgs.of(update);
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{ &p_st, &p_up, &p_ws, &p_xs, &p_wl, &p_rl, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget };
++    var args = [_]?*anyopaque{ &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget };
+     const total4: u32 = @intCast(@as(usize, @intCast(B)) * (eng.cfg.dim / 4));
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+ fn wideWriteReadDualNorm(eng: anytype, update: Update, conn: WideConnWeights, r0: NormRead, r1: NormRead, B: i32) !void {
+     var p_st = eng.streams;
+-    var p_up = update.y;
+-    var p_ws = update.ws();
+-    var p_xs = update.xs();
++    var u = UpdateArgs.of(update);
+     var p_wl = conn.write_logit;
+     var p_rl = conn.retention_logit;
+     var n0 = NormArgs.of(r0);
+     var n1 = NormArgs.of(r1);
+     var sh = WideShape.of(eng, B);
+     var args = [_]?*anyopaque{
+-        &p_st,  &p_up,  &p_ws,   &p_xs, &p_wl,  &p_rl,  &n0.rl,  &n0.nw,       &n0.out, &n0.q, &n0.qs,
+-        &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
++        &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl,
++        &n0.rl, &n0.nw, &n0.out, &n0.q, &n0.qs, &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs,
++        &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
+     };
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+@@ -901,13 +896,30 @@ fn wideWriteReadDualNorm(eng: anytype, update: Update, conn: WideConnWeights, r0
+ pub const Update = struct {
+     y: CUdeviceptr,
+     scale: ?PendingScale = null,
++    /// A second output the write adds to y first, rounding the sum to BF16 as combineMoe does: the MoE block's routed
++    /// half, so its combine with the shared expert costs no pass of its own.
++    plus: ?Addend = null,
+ 
+-    fn ws(self: Update) CUdeviceptr {
+-        return if (self.scale) |s| s.ws else 0;
+-    }
++    pub const Addend = struct {
++        y: CUdeviceptr,
++        scale: ?PendingScale = null,
++    };
++};
+ 
+-    fn xs(self: Update) CUdeviceptr {
+-        return if (self.scale) |s| s.xs else 0;
++/// An Update as kernel arguments, in the kernels' order; zeros for what it does not have.
++const UpdateArgs = struct {
++    y: CUdeviceptr,
++    ws: CUdeviceptr,
++    xs: CUdeviceptr,
++    y2: CUdeviceptr,
++    ws2: CUdeviceptr,
++    xs2: CUdeviceptr,
++
++    fn of(u: Update) UpdateArgs {
++        const s = PendingScale.loadArgs(u.scale);
++        const p: Update.Addend = u.plus orelse .{ .y = 0 };
++        const s2 = PendingScale.loadArgs(p.scale);
++        return .{ .y = u.y, .ws = s[0], .xs = s[1], .y2 = p.y, .ws2 = s2[0], .xs2 = s2[1] };
+     }
+ };
+ 
+@@ -920,7 +932,8 @@ pub const WideStreams = struct {
+ 
+     const Write = struct { update: Update, conn: WideConnWeights };
+ 
+-    /// A pending scale in update must survive until the next read, so no GEMM may quantize an input in between.
++    /// A pending scale in update (and in update.plus) must survive until the next read, so no GEMM may quantize an
++    /// input in between. The side lane's scales hold because its next fork comes after the next read.
+     pub fn write(self: *WideStreams, eng: anytype, update: Update, conn: WideConnWeights) !void {
+         if (self.held) |w| try wideWrite(eng, w.update, w.conn, self.B);
+         self.held = .{ .update = update, .conn = conn };
+@@ -951,15 +964,15 @@ fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+ 
+ /// The whole MoE block on one stream: ffn_out = shared expert(ffn_in) + routed experts(shortcut_buf).
+ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
+-    try recordMoeShared(self, m, B, dim, null);
++    if (try recordMoeShared(self, m, B, dim, null)) |s| try s.apply(self, self.shared_out, B, dim);
+     try combineMoe(self, try recordMoeRouted(self, m, B, dim, null), B, dim);
+ }
+ 
+-/// shared_out = shared expert(ffn_in). ffn_q: ffn_in's FP8 copy, if its norm wrote one.
+-pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32, ffn_q: ?QuantX) !void {
++/// shared_out = shared expert(ffn_in). ffn_q: ffn_in's FP8 copy, if its norm wrote one. Returns the dequant scales
++/// shared_out still needs (see gemmFp8Deferred); they live in the shared FP8 input buffer.
++pub fn recordMoeShared(self: anytype, m: *const MoeWeights, B: i32, dim: i32, ffn_q: ?QuantX) !?PendingScale {
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+-    const pending = try reluFfn(self, m.shared_w1, m.shared_w2, self.ffn_in, Fp8Input.of(ffn_q), self.dense_inter, self.shared_out, B, hidden_e, dim);
+-    if (pending) |s| try s.apply(self, self.shared_out, B, dim);
++    return reluFfn(self, m.shared_w1, m.shared_w2, self.ffn_in, Fp8Input.of(ffn_q), self.dense_inter, self.shared_out, B, hidden_e, dim);
+ }
+ 
+ /// ffn_out = shared_out + routed_out, applying the dequant scales routed_out still needs.

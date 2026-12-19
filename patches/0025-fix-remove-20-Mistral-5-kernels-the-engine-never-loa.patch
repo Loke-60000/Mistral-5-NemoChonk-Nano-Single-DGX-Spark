@@ -1,0 +1,974 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:05:00 +0100
+Subject: [PATCH 25/70] fix: remove 20 Mistral 5 kernels the engine never loads
+
+---
+ zig/kernels/cuda/mistral5_batch.cuh | 341 ----------------------------
+ zig/kernels/cuda/mistral5_moe.cuh   | 337 ---------------------------
+ zig/kernels/cuda/mistral5_ops.cu    | 207 -----------------
+ 3 files changed, 885 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_batch.cuh b/zig/kernels/cuda/mistral5_batch.cuh
+index d91b1f88ce..79411e9b87 100644
+--- a/zig/kernels/cuda/mistral5_batch.cuh
++++ b/zig/kernels/cuda/mistral5_batch.cuh
+@@ -19,64 +19,6 @@ __global__ void tf_ml5_embed_init_batch(
+   for (int r = 0; r < num_res; ++r) dst[(int64_t)r * dim] = v;
+ }
+ 
+-// Batched FP8 E4M3 GEMM (tile BT<=8 rows of X per warp, reading W_fp8 once per tile).
+-__global__ void tf_ml5_fp8_gemm_batch(
+-    const uint8_t* __restrict__ W,
+-    const float* __restrict__ row_scales,
+-    const __nv_bfloat16* __restrict__ X,
+-    __nv_bfloat16* __restrict__ Y,
+-    int B, int N, int K) {
+-  ML5_PDL_ENTRY();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  const int b0 = blockIdx.y * 8;
+-  if (row >= N || b0 >= B) return;
+-  const int nb = (B - b0 < 8) ? (B - b0) : 8;
+-
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-  const int k16 = K >> 4;
+-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-
+-  for (int i = lane; i < k16; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+-    float wf[16];
+-#pragma unroll
+-    for (int j = 0; j < 16; ++j) {
+-      __nv_fp8_e4m3 q;
+-      q.__x = wb[j];
+-      wf[j] = (float)q;
+-    }
+-    for (int bi = 0; bi < nb; ++bi) {
+-      const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
+-      const uint4 xv0 = __ldg(x_vec + (i << 1));
+-      const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
+-      const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+-      const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+-      float a = acc[bi];
+-#pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        float2 xf = __bfloat1622float2(xp0[j]);
+-        a = fmaf(wf[2 * j], xf.x, a);
+-        a = fmaf(wf[2 * j + 1], xf.y, a);
+-      }
+-#pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        float2 xf = __bfloat1622float2(xp1[j]);
+-        a = fmaf(wf[8 + 2 * j], xf.x, a);
+-        a = fmaf(wf[8 + 2 * j + 1], xf.y, a);
+-      }
+-      acc[bi] = a;
+-    }
+-  }
+-  const float sc = __ldg(row_scales + row);
+-  for (int bi = 0; bi < nb; ++bi) {
+-    float s = warp_reduce_sum(acc[bi]);
+-    if (lane == 0) Y[(int64_t)(b0 + bi) * N + row] = __float2bfloat16(s * sc);
+-  }
+-}
+-
+ // Batched BF16 GEMM (tile BT<=8 rows of X per warp) writing BF16 output.
+ __global__ void tf_ml5_bf16_gemm_batch(
+     const __nv_bfloat16* __restrict__ W,
+@@ -176,142 +118,6 @@ __global__ void tf_ml5_bf16_gemm_batch_f32out(
+   }
+ }
+ 
+-// Batched MXFP4 MoE W1 + Clamped ReLU^2 across B tokens (gridDim.z = B, gridDim.y = topk).
+-__global__ void tf_ml5_mxfp4_moe_w1_relu2_batch(
+-    const __nv_bfloat16* __restrict__ X,
+-    const uint8_t* __restrict__ w1_codes,
+-    const uint8_t* __restrict__ w1_scales,
+-    const int32_t* __restrict__ top_ids,
+-    __nv_bfloat16* __restrict__ inter,
+-    int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
+-  ML5_PDL_ENTRY();
+-  const int b = blockIdx.z;
+-  const int slot = blockIdx.y;
+-  if (b >= B || slot >= topk) return;
+-  const int e = top_ids[(int64_t)b * topk + slot];
+-  if (e < 0) return;
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int64_t row_idx = (int64_t)e * N + row;
+-  const uint8_t* codes = w1_codes + row_idx * (K >> 1);
+-  const uint8_t* scales = w1_scales + row_idx * n_blocks;
+-  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(X + (int64_t)b * K);
+-
+-  const int sub_blk = lane >> 4;
+-  const int byte_in_blk = lane & 15;
+-  float acc = 0.0f;
+-  for (int blk = sub_blk; blk < n_blocks; blk += 2) {
+-    const float sc = e8m0_to_f32(__ldg(scales + blk));
+-    const uint8_t packed = __ldg(codes + blk * 16 + byte_in_blk);
+-    const float2 xv = __bfloat1622float2(__ldg(x2 + blk * 16 + byte_in_blk));
+-    acc = fmaf(fp4_e2m1(packed & 0xFu) * sc, xv.x, acc);
+-    acc = fmaf(fp4_e2m1(packed >> 4) * sc, xv.y, acc);
+-  }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) {
+-    float c = clamp_scale * tanhf(acc * inv_clamp_scale);
+-    float r = c > 0.0f ? c : 0.0f;
+-    inter[((int64_t)b * topk + slot) * N + row] = __float2bfloat16(r * r);
+-  }
+-}
+-
+-// Batched MXFP4 MoE W2 + weighted sum across B tokens (gridDim.y = B).
+-__global__ void tf_ml5_mxfp4_moe_w2_accum_batch(
+-    const __nv_bfloat16* __restrict__ inter,
+-    const uint8_t* __restrict__ w2_codes,
+-    const uint8_t* __restrict__ w2_scales,
+-    const int32_t* __restrict__ top_ids,
+-    const float* __restrict__ top_weights,
+-    __nv_bfloat16* __restrict__ out,
+-    int B, int N, int K, int topk) {
+-  ML5_PDL_ENTRY();
+-  const int b = blockIdx.y;
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (b >= B || row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int sub_blk = lane >> 4;
+-  const int byte_in_blk = lane & 15;
+-
+-  float total = 0.0f;
+-  for (int slot = 0; slot < topk; ++slot) {
+-    const int e = top_ids[(int64_t)b * topk + slot];
+-    if (e < 0) continue;
+-    const float wt = top_weights[(int64_t)b * topk + slot];
+-    const int64_t row_idx = (int64_t)e * N + row;
+-    const uint8_t* codes = w2_codes + row_idx * (K >> 1);
+-    const uint8_t* scales = w2_scales + row_idx * n_blocks;
+-    const __nv_bfloat162* xs2 = reinterpret_cast<const __nv_bfloat162*>(inter + ((int64_t)b * topk + slot) * K);
+-    float acc = 0.0f;
+-    for (int blk = sub_blk; blk < n_blocks; blk += 2) {
+-      const float sc = e8m0_to_f32(__ldg(scales + blk));
+-      const uint8_t packed = __ldg(codes + blk * 16 + byte_in_blk);
+-      const float2 xv = __bfloat1622float2(__ldg(xs2 + blk * 16 + byte_in_blk));
+-      acc = fmaf(fp4_e2m1(packed & 0xFu) * sc, xv.x, acc);
+-      acc = fmaf(fp4_e2m1(packed >> 4) * sc, xv.y, acc);
+-    }
+-    acc = warp_reduce_sum(acc);
+-    if (lane == 0) total = fmaf(wt, acc, total);
+-  }
+-  if (lane == 0) out[(int64_t)b * N + row] = __float2bfloat16(total);
+-}
+-
+-// Batched GDP conv1d+SiLU: mode=0 (decode across B slots), mode=1 (prefill M tokens on slot_ids[0]).
+-__global__ void tf_ml5_gdp_conv1d_silu_batch(
+-    const __nv_bfloat16* __restrict__ X,
+-    __nv_bfloat16* __restrict__ states_pool,
+-    const __nv_bfloat16* __restrict__ w,
+-    __nv_bfloat16* __restrict__ out,
+-    const int32_t* __restrict__ slot_ids,
+-    int B, int C, int is_prefill) {
+-  ML5_PDL_ENTRY();
+-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (c >= C) return;
+-  const __nv_bfloat16* wc = w + (int64_t)c * 4;
+-  const float w0 = __bfloat162float(wc[0]);
+-  const float w1 = __bfloat162float(wc[1]);
+-  const float w2 = __bfloat162float(wc[2]);
+-  const float w3 = __bfloat162float(wc[3]);
+-
+-  if (is_prefill) {
+-    const int sl = slot_ids[0];
+-    __nv_bfloat16* st = states_pool + ((int64_t)sl * C + c) * 3;
+-    float s0 = __bfloat162float(st[0]);
+-    float s1 = __bfloat162float(st[1]);
+-    float s2 = __bfloat162float(st[2]);
+-    for (int t = 0; t < B; ++t) {
+-      const __nv_bfloat16 xb = X[(int64_t)t * C + c];
+-      const float cur = __bfloat162float(xb);
+-      const float acc = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+-      out[(int64_t)t * C + c] = __float2bfloat16(silu_f32(acc));
+-      s0 = s1;
+-      s1 = s2;
+-      s2 = cur;
+-    }
+-    st[0] = __float2bfloat16(s0);
+-    st[1] = __float2bfloat16(s1);
+-    st[2] = __float2bfloat16(s2);
+-  } else {
+-    const int b = blockIdx.y;
+-    if (b >= B) return;
+-    const int sl = slot_ids[b];
+-    __nv_bfloat16* st = states_pool + ((int64_t)sl * C + c) * 3;
+-    const __nv_bfloat16 xb = X[(int64_t)b * C + c];
+-    const float acc = __bfloat162float(st[0]) * w0 + __bfloat162float(st[1]) * w1
+-                    + __bfloat162float(st[2]) * w2 + __bfloat162float(xb) * w3;
+-    st[0] = st[1];
+-    st[1] = st[2];
+-    st[2] = xb;
+-    out[(int64_t)b * C + c] = __float2bfloat16(silu_f32(acc));
+-  }
+-}
+-
+ // Batched GDP log-decay across B tokens [B, n_heads].
+ __global__ void tf_ml5_gdp_log_decay_batch(
+     const __nv_bfloat16* __restrict__ decay_logit,
+@@ -328,95 +134,6 @@ __global__ void tf_ml5_gdp_log_decay_batch(
+   g_out[idx] = -expf(__bfloat162float(a_log[h])) * sp;
+ }
+ 
+-// Batched GDP decode (is_prefill=0: B slots) or chunked prefill (is_prefill=1: B tokens on slot_ids[0]).
+-__global__ void tf_ml5_gdp_step_batch(
+-    float* __restrict__ state_pool,
+-    const __nv_bfloat16* __restrict__ Q,
+-    const __nv_bfloat16* __restrict__ K,
+-    const __nv_bfloat16* __restrict__ V,
+-    const float* __restrict__ G,
+-    const __nv_bfloat16* __restrict__ beta_logit,
+-    __nv_bfloat16* __restrict__ out,
+-    const int32_t* __restrict__ slot_ids,
+-    int B, int n_heads, int qk_dim, int v_dim, int num_h, int is_prefill) {
+-  ML5_PDL_ENTRY();
+-  const int hd = blockIdx.x;
+-  const int bi = is_prefill ? 0 : blockIdx.y;
+-  if (hd >= n_heads || (!is_prefill && bi >= B)) return;
+-
+-  extern __shared__ float smem[];
+-  float* q_s = smem;
+-  float* k_s = smem + qk_dim;
+-  float* red = k_s + num_h * qk_dim;
+-
+-  const int sl = slot_ids[bi];
+-  float* S = state_pool + ((int64_t)sl * n_heads + hd) * qk_dim * v_dim;
+-  const int t_start = is_prefill ? 0 : bi;
+-  const int t_end = is_prefill ? B : (bi + 1);
+-
+-  for (int t = t_start; t < t_end; ++t) {
+-    const int th = t * n_heads + hd;
+-    const __nv_bfloat16* q_ptr = Q + (int64_t)th * qk_dim;
+-    const __nv_bfloat16* k_base = K + (int64_t)th * num_h * qk_dim;
+-    const __nv_bfloat16* v_base = V + (int64_t)th * num_h * v_dim;
+-    const __nv_bfloat16* beta_base = beta_logit + (int64_t)th * num_h;
+-
+-    float q_sq = 0.0f;
+-    for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) {
+-      float qv = __bfloat162float(q_ptr[dk]);
+-      q_s[dk] = qv;
+-      q_sq += qv * qv;
+-    }
+-    red[threadIdx.x] = q_sq;
+-    __syncthreads();
+-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-      if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+-      __syncthreads();
+-    }
+-    const float q_inv = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)qk_dim);
+-    for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) q_s[dk] *= q_inv;
+-    __syncthreads();
+-
+-    for (int h = 0; h < num_h; ++h) {
+-      const __nv_bfloat16* kh = k_base + h * qk_dim;
+-      float* dst = k_s + h * qk_dim;
+-      float k_sq = 0.0f;
+-      for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) {
+-        float kv = __bfloat162float(kh[dk]);
+-        dst[dk] = kv;
+-        k_sq += kv * kv;
+-      }
+-      red[threadIdx.x] = k_sq;
+-      __syncthreads();
+-      for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+-        __syncthreads();
+-      }
+-      const float k_inv = rsqrtf(red[0] + 1e-6f);
+-      for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) dst[dk] *= k_inv;
+-      __syncthreads();
+-    }
+-
+-    const float decay = expf(G[th]);
+-    for (int dv = threadIdx.x; dv < v_dim; dv += blockDim.x) {
+-      for (int dk = 0; dk < qk_dim; ++dk) S[dk * v_dim + dv] *= decay;
+-      for (int h = 0; h < num_h; ++h) {
+-        const float* kh = k_s + h * qk_dim;
+-        const float vh = __bfloat162float(v_base[h * v_dim + dv]);
+-        const float bh = sigmoid_f32(__bfloat162float(beta_base[h]));
+-        float pred = 0.0f;
+-        for (int dk = 0; dk < qk_dim; ++dk) pred += S[dk * v_dim + dv] * kh[dk];
+-        const float delta = bh * (vh - pred);
+-        for (int dk = 0; dk < qk_dim; ++dk) S[dk * v_dim + dv] += delta * kh[dk];
+-      }
+-      float acc = 0.0f;
+-      for (int dk = 0; dk < qk_dim; ++dk) acc += S[dk * v_dim + dv] * q_s[dk];
+-      out[(int64_t)th * v_dim + dv] = __float2bfloat16(acc);
+-    }
+-    __syncthreads();
+-  }
+-}
+-
+ // Batched GDP Gated RMSNorm across B tokens (gridDim.x = n_groups, gridDim.y = B).
+ __global__ void tf_ml5_gdp_gated_rms_norm_batch(
+     const __nv_bfloat16* __restrict__ X,
+@@ -499,62 +216,4 @@ __global__ void tf_ml5_kv_write_fp8_batch(
+   }
+ }
+ 
+-// Batched FP8 NoPE Sparse MQA attention (gridDim.x = n_heads, gridDim.y = B).
+-__global__ void tf_ml5_sparse_mqa_fp8_batch(
+-    const __nv_bfloat16* __restrict__ Q,
+-    const uint8_t* __restrict__ k_pool,
+-    const float* __restrict__ ks_pool,
+-    const uint8_t* __restrict__ v_pool,
+-    const float* __restrict__ vs_pool,
+-    __nv_bfloat16* __restrict__ out,
+-    const int32_t* __restrict__ slot_ids,
+-    const int32_t* __restrict__ positions,
+-    int B, int max_seq, int n_heads, int head_dim, int topk, float scale) {
+-  ML5_PDL_ENTRY();
+-  const int h = blockIdx.x;
+-  const int b = blockIdx.y;
+-  if (h >= n_heads || b >= B) return;
+-  const int d = threadIdx.x;
+-  extern __shared__ float red[];
+-
+-  const int sl = slot_ids[b];
+-  const int seq_len = positions[b] + 1;
+-  const int num_active = (seq_len <= topk) ? seq_len : topk;
+-  const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
+-  const float qd = (d < head_dim) ? __bfloat162float(Q[((int64_t)b * n_heads + h) * head_dim + d]) : 0.0f;
+-
+-  const int64_t sl_base = (int64_t)sl * max_seq;
+-  float m = -1e30f;
+-  float l = 0.0f;
+-  float acc = 0.0f;
+-
+-  for (int i = 0; i < num_active; ++i) {
+-    const int64_t row = sl_base + start_pos + i;
+-    const float ks = __ldg(ks_pool + row);
+-    const float vs = __ldg(vs_pool + row);
+-    __nv_fp8_e4m3 qk;
+-    qk.__x = __ldg(k_pool + row * head_dim + d);
+-    __nv_fp8_e4m3 qv;
+-    qv.__x = __ldg(v_pool + row * head_dim + d);
+-
+-    red[d] = (d < head_dim) ? qd * ((float)qk * ks) : 0.0f;
+-    __syncthreads();
+-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-      if (d < s) red[d] += red[d + s];
+-      __syncthreads();
+-    }
+-    const float score = red[0] * scale;
+-    const float m_new = fmaxf(m, score);
+-    const float alpha = expf(m - m_new);
+-    const float p = expf(score - m_new);
+-    acc = acc * alpha + p * ((d < head_dim) ? ((float)qv * vs) : 0.0f);
+-    l = l * alpha + p;
+-    m = m_new;
+-    __syncthreads();
+-  }
+-  if (d < head_dim) {
+-    out[((int64_t)b * n_heads + h) * head_dim + d] = __float2bfloat16(l > 0.0f ? (acc / l) : 0.0f);
+-  }
+-}
+-
+ }  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_moe.cuh b/zig/kernels/cuda/mistral5_moe.cuh
+index 2a53985ee7..31b77c659b 100644
+--- a/zig/kernels/cuda/mistral5_moe.cuh
++++ b/zig/kernels/cuda/mistral5_moe.cuh
+@@ -38,117 +38,6 @@ __global__ void tf_ml5_quantize_bf16_to_fp8(
+   }
+ }
+ 
+-// Vectorized warp-per-row FP8 E4M3 GEMV: y[N] = (W_fp8[N, K] * row_scale[N]) @ x[K] (K % 16 == 0).
+-__global__ void tf_ml5_fp8_gemv(
+-    const uint8_t* __restrict__ W,
+-    const float* __restrict__ row_scales,
+-    const __nv_bfloat16* __restrict__ x,
+-    __nv_bfloat16* __restrict__ y,
+-    int N, int K) {
+-  ML5_PDL_ENTRY();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-  const uint4* x_vec = reinterpret_cast<const uint4*>(x);
+-  const int k16 = K >> 4;
+-  float acc = 0.0f;
+-  for (int i = lane; i < k16; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const uint4 xv0 = __ldg(x_vec + (i << 1));
+-    const uint4 xv1 = __ldg(x_vec + (i << 1) + 1);
+-    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+-    const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+-    const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-      float2 xf = __bfloat1622float2(xp0[j]);
+-      __nv_fp8_e4m3 q0; q0.__x = wb[2 * j];
+-      __nv_fp8_e4m3 q1; q1.__x = wb[2 * j + 1];
+-      acc = fmaf((float)q0, xf.x, acc);
+-      acc = fmaf((float)q1, xf.y, acc);
+-    }
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-      float2 xf = __bfloat1622float2(xp1[j]);
+-      __nv_fp8_e4m3 q0; q0.__x = wb[8 + 2 * j];
+-      __nv_fp8_e4m3 q1; q1.__x = wb[8 + 2 * j + 1];
+-      acc = fmaf((float)q0, xf.x, acc);
+-      acc = fmaf((float)q1, xf.y, acc);
+-    }
+-  }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) y[row] = __float2bfloat16(acc * __ldg(row_scales + row));
+-}
+-
+-// Warp-per-row BF16 GEMV: y[N] = W[N, K] @ x[K] (K % 8 == 0).
+-__global__ void tf_ml5_bf16_gemv(
+-    const __nv_bfloat16* __restrict__ W,
+-    const __nv_bfloat16* __restrict__ x,
+-    __nv_bfloat16* __restrict__ y,
+-    int N, int K) {
+-  ML5_PDL_ENTRY();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-  const uint4* x_vec = reinterpret_cast<const uint4*>(x);
+-  const int k8 = K >> 3;
+-  float acc = 0.0f;
+-  for (int i = lane; i < k8; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const uint4 xv = __ldg(x_vec + i);
+-    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+-    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-      float2 wf = __bfloat1622float2(wp[j]);
+-      float2 xf = __bfloat1622float2(xp[j]);
+-      acc = fmaf(wf.x, xf.x, acc);
+-      acc = fmaf(wf.y, xf.y, acc);
+-    }
+-  }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) y[row] = __float2bfloat16(acc);
+-}
+-
+-// Warp-per-row BF16 GEMV writing FP32 output (router logits and indexer weights).
+-__global__ void tf_ml5_bf16_gemv_f32out(
+-    const __nv_bfloat16* __restrict__ W,
+-    const __nv_bfloat16* __restrict__ x,
+-    float* __restrict__ y,
+-    int N, int K) {
+-  ML5_PDL_ENTRY();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-  const uint4* x_vec = reinterpret_cast<const uint4*>(x);
+-  const int k8 = K >> 3;
+-  float acc = 0.0f;
+-  for (int i = lane; i < k8; i += 32) {
+-    const uint4 wv = __ldg(w_row + i);
+-    const uint4 xv = __ldg(x_vec + i);
+-    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+-    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-      float2 wf = __bfloat1622float2(wp[j]);
+-      float2 xf = __bfloat1622float2(xp[j]);
+-      acc = fmaf(wf.x, xf.x, acc);
+-      acc = fmaf(wf.y, xf.y, acc);
+-    }
+-  }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) y[row] = acc;
+-}
+-
+ // Sigmoid router top-k, one thread per expert (E <= ROUTER_THREADS, topk <= 32). Order: higher biased score first,
+ // ties to the lower id. Only a warp's own top-k can reach the global top-k, so each warp ranks its 32 experts, then
+ // the candidates rank against each other: a candidate behind fewer than topk of them is behind fewer than topk overall.
+@@ -214,202 +103,6 @@ __global__ void __launch_bounds__(ROUTER_THREADS) tf_ml5_router_topk(
+   }
+ }
+ 
+-// Packed MXFP4 (OCP E2M1 + E8M0) non-gated MoE W1 with fused Clamped ReLU^2.
+-__global__ void tf_ml5_mxfp4_moe_w1_relu2(
+-    const __nv_bfloat16* __restrict__ x,
+-    const uint8_t* __restrict__ w1_codes,
+-    const uint8_t* __restrict__ w1_scales,
+-    const int32_t* __restrict__ top_ids,
+-    __nv_bfloat16* __restrict__ inter,
+-    int N, int K, float clamp_scale, float inv_clamp_scale) {
+-  ML5_PDL_ENTRY();
+-  const int slot = blockIdx.y;
+-  const int e = top_ids[slot];
+-  if (e < 0) return;
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int64_t row_idx = (int64_t)e * N + row;
+-  const uint8_t* codes = w1_codes + row_idx * (K >> 1);
+-  const uint8_t* scales = w1_scales + row_idx * n_blocks;
+-  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+-
+-  const int sub_blk = lane >> 4;
+-  const int byte_in_blk = lane & 15;
+-  float acc = 0.0f;
+-  for (int b = sub_blk; b < n_blocks; b += 2) {
+-    const float sc = e8m0_to_f32(__ldg(scales + b));
+-    const uint8_t packed = __ldg(codes + b * 16 + byte_in_blk);
+-    const float2 xv = __bfloat1622float2(__ldg(x2 + b * 16 + byte_in_blk));
+-    acc = fmaf(fp4_e2m1(packed & 0xFu) * sc, xv.x, acc);
+-    acc = fmaf(fp4_e2m1(packed >> 4) * sc, xv.y, acc);
+-  }
+-  acc = warp_reduce_sum(acc);
+-  if (lane == 0) {
+-    float c = clamp_scale * tanhf(acc * inv_clamp_scale);
+-    float r = c > 0.0f ? c : 0.0f;
+-    inter[(int64_t)slot * N + row] = __float2bfloat16(r * r);
+-  }
+-}
+-
+-// Packed MXFP4 MoE W2 with weighted sum across topk active experts.
+-__global__ void tf_ml5_mxfp4_moe_w2_accum(
+-    const __nv_bfloat16* __restrict__ inter,
+-    const uint8_t* __restrict__ w2_codes,
+-    const uint8_t* __restrict__ w2_scales,
+-    const int32_t* __restrict__ top_ids,
+-    const float* __restrict__ top_weights,
+-    __nv_bfloat16* __restrict__ out,
+-    int N, int K, int topk) {
+-  ML5_PDL_ENTRY();
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int sub_blk = lane >> 4;
+-  const int byte_in_blk = lane & 15;
+-
+-  float total = 0.0f;
+-  for (int slot = 0; slot < topk; ++slot) {
+-    const int e = top_ids[slot];
+-    if (e < 0) continue;
+-    const float wt = top_weights[slot];
+-    const int64_t row_idx = (int64_t)e * N + row;
+-    const uint8_t* codes = w2_codes + row_idx * (K >> 1);
+-    const uint8_t* scales = w2_scales + row_idx * n_blocks;
+-    const __nv_bfloat162* xs2 = reinterpret_cast<const __nv_bfloat162*>(inter + (int64_t)slot * K);
+-    float acc = 0.0f;
+-    for (int b = sub_blk; b < n_blocks; b += 2) {
+-      const float sc = e8m0_to_f32(__ldg(scales + b));
+-      const uint8_t packed = __ldg(codes + b * 16 + byte_in_blk);
+-      const float2 xv = __bfloat1622float2(__ldg(xs2 + b * 16 + byte_in_blk));
+-      acc = fmaf(fp4_e2m1(packed & 0xFu) * sc, xv.x, acc);
+-      acc = fmaf(fp4_e2m1(packed >> 4) * sc, xv.y, acc);
+-    }
+-    acc = warp_reduce_sum(acc);
+-    if (lane == 0) total = fmaf(wt, acc, total);
+-  }
+-  if (lane == 0) out[row] = __float2bfloat16(total);
+-}
+-
+-// FP8 E4M3 KV + indexer K cache write reading pos from d_meta[1].
+-__global__ void tf_ml5_kv_write_fp8_indirect(
+-    const __nv_bfloat16* __restrict__ k,
+-    const __nv_bfloat16* __restrict__ v,
+-    const __nv_bfloat16* __restrict__ k_idx,
+-    uint8_t* __restrict__ k_cache,
+-    float* __restrict__ k_scale,
+-    uint8_t* __restrict__ v_cache,
+-    float* __restrict__ v_scale,
+-    uint8_t* __restrict__ k_idx_cache,
+-    float* __restrict__ k_idx_scale,
+-    const int32_t* __restrict__ d_meta,
+-    int head_dim, int idx_dim) {
+-  ML5_PDL_ENTRY();
+-  const int pos = d_meta[1];
+-  const int tid = threadIdx.x;
+-  __shared__ float sk[256];
+-  __shared__ float sv[256];
+-  __shared__ float si[256];
+-
+-  const float kv = (tid < head_dim) ? __bfloat162float(k[tid]) : 0.0f;
+-  const float vv = (tid < head_dim) ? __bfloat162float(v[tid]) : 0.0f;
+-  const float iv = (tid < idx_dim) ? __bfloat162float(k_idx[tid]) : 0.0f;
+-  sk[tid] = fabsf(kv);
+-  sv[tid] = fabsf(vv);
+-  si[tid] = fabsf(iv);
+-  __syncthreads();
+-  for (int s = 128; s > 0; s >>= 1) {
+-    if (tid < s) {
+-      sk[tid] = fmaxf(sk[tid], sk[tid + s]);
+-      sv[tid] = fmaxf(sv[tid], sv[tid + s]);
+-      si[tid] = fmaxf(si[tid], si[tid + s]);
+-    }
+-    __syncthreads();
+-  }
+-  const float ks = (sk[0] > 0.0f) ? (sk[0] / 448.0f) : 1.0f;
+-  const float vs = (sv[0] > 0.0f) ? (sv[0] / 448.0f) : 1.0f;
+-  const float is = (si[0] > 0.0f) ? (si[0] / 448.0f) : 1.0f;
+-  if (tid == 0) {
+-    k_scale[pos] = ks;
+-    v_scale[pos] = vs;
+-    k_idx_scale[pos] = is;
+-  }
+-  if (tid < head_dim) {
+-    __nv_fp8_e4m3 qk(fminf(fmaxf(kv / ks, -448.0f), 448.0f));
+-    __nv_fp8_e4m3 qv(fminf(fmaxf(vv / vs, -448.0f), 448.0f));
+-    k_cache[(int64_t)pos * head_dim + tid] = qk.__x;
+-    v_cache[(int64_t)pos * head_dim + tid] = qv.__x;
+-  }
+-  if (tid < idx_dim) {
+-    __nv_fp8_e4m3 qi(fminf(fmaxf(iv / is, -448.0f), 448.0f));
+-    k_idx_cache[(int64_t)pos * idx_dim + tid] = qi.__x;
+-  }
+-}
+-
+-// FP8 NoPE Sparse MQA decode over active context up to topk tokens.
+-__global__ void tf_ml5_sparse_mqa_decode_fp8_indirect(
+-    const __nv_bfloat16* __restrict__ q,
+-    const uint8_t* __restrict__ k_cache,
+-    const float* __restrict__ k_scale,
+-    const uint8_t* __restrict__ v_cache,
+-    const float* __restrict__ v_scale,
+-    const int32_t* __restrict__ topk_indices,
+-    __nv_bfloat16* __restrict__ out,
+-    const int32_t* __restrict__ d_meta,
+-    int n_heads, int head_dim, int topk, float scale) {
+-  ML5_PDL_ENTRY();
+-  const int h = blockIdx.x;
+-  if (h >= n_heads) return;
+-  const int d = threadIdx.x;
+-  extern __shared__ float smem[];
+-  float* red = smem;
+-
+-  const int seq_len = d_meta[1] + 1;
+-  const int num_active = (seq_len <= topk) ? seq_len : topk;
+-  const int start_pos = (seq_len <= topk) ? 0 : (seq_len - topk);
+-  const float qd = (d < head_dim) ? __bfloat162float(q[(int64_t)h * head_dim + d]) : 0.0f;
+-
+-  float m = -1e30f;
+-  float l = 0.0f;
+-  float acc = 0.0f;
+-
+-  for (int i = 0; i < num_active; ++i) {
+-    const int pos = (seq_len > topk && topk_indices != nullptr) ? topk_indices[i] : (start_pos + i);
+-    if (pos < 0) continue;
+-    const float ks = __ldg(k_scale + pos);
+-    const float vs = __ldg(v_scale + pos);
+-    __nv_fp8_e4m3 qk; qk.__x = __ldg(k_cache + (int64_t)pos * head_dim + d);
+-    __nv_fp8_e4m3 qv; qv.__x = __ldg(v_cache + (int64_t)pos * head_dim + d);
+-
+-    float prod = (d < head_dim) ? qd * ((float)qk * ks) : 0.0f;
+-    red[d] = prod;
+-    __syncthreads();
+-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-      if (d < s) red[d] += red[d + s];
+-      __syncthreads();
+-    }
+-    const float score = red[0] * scale;
+-    const float m_new = fmaxf(m, score);
+-    const float alpha = expf(m - m_new);
+-    const float p = expf(score - m_new);
+-    const float vd = (d < head_dim) ? ((float)qv * vs) : 0.0f;
+-    acc = acc * alpha + p * vd;
+-    l = l * alpha + p;
+-    m = m_new;
+-    __syncthreads();
+-  }
+-
+-  if (d < head_dim) {
+-    out[(int64_t)h * head_dim + d] = __float2bfloat16(l > 0.0f ? (acc / l) : 0.0f);
+-  }
+-}
+-
+ // Elementwise BF16 add: out[i] = a[i] + b[i].
+ __global__ void tf_ml5_add_bf16(
+     const __nv_bfloat16* __restrict__ a,
+@@ -422,34 +115,4 @@ __global__ void tf_ml5_add_bf16(
+   out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
+ }
+ 
+-// Single-block GPU argmax over BF16 logits [vocab_size].
+-__global__ void tf_ml5_argmax_bf16(
+-    const __nv_bfloat16* __restrict__ logits,
+-    int32_t* __restrict__ out_id,
+-    int vocab_size) {
+-  ML5_PDL_ENTRY();
+-  __shared__ float s_val[256];
+-  __shared__ int32_t s_idx[256];
+-  float best_v = -1e30f;
+-  int32_t best_i = 0;
+-  for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+-    float v = __bfloat162float(logits[i]);
+-    if (v > best_v) {
+-      best_v = v;
+-      best_i = i;
+-    }
+-  }
+-  s_val[threadIdx.x] = best_v;
+-  s_idx[threadIdx.x] = best_i;
+-  __syncthreads();
+-  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-    if (threadIdx.x < s && s_val[threadIdx.x + s] > s_val[threadIdx.x]) {
+-      s_val[threadIdx.x] = s_val[threadIdx.x + s];
+-      s_idx[threadIdx.x] = s_idx[threadIdx.x + s];
+-    }
+-    __syncthreads();
+-  }
+-  if (threadIdx.x == 0) out_id[0] = s_idx[0];
+-}
+-
+ }  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 7040534a1a..4556095515 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -74,22 +74,6 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
+ 
+ extern "C" {
+ 
+-// Indirect embed_init reading token_id from d_meta[0] into FP32 wide residual streams.
+-__global__ void tf_ml5_embed_init_indirect(
+-    const __nv_bfloat16* __restrict__ tok_emb,
+-    float* __restrict__ streams,
+-    const int32_t* __restrict__ d_meta,
+-    int num_res, int dim) {
+-  ML5_PDL_ENTRY();
+-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (c >= dim) return;
+-  const int token_id = d_meta[0];
+-  const float v = __bfloat162float(tok_emb[(int64_t)token_id * dim + c]);
+-  for (int r = 0; r < num_res; ++r) {
+-    streams[(int64_t)r * dim + c] = v;
+-  }
+-}
+-
+ // Wide Residual read (FP32 streams) fused with RMSNorm (BF16 output) - vectorized float4, zero smem mix!
+ __global__ void tf_ml5_wide_read_rms_norm(
+     const float* __restrict__ streams,
+@@ -385,48 +369,6 @@ __global__ void tf_ml5_rms_norm(
+   }
+ }
+ 
+-// Standalone BF16 LayerNorm with weight and bias (DSA indexer norms).
+-__global__ void tf_ml5_layer_norm(
+-    const __nv_bfloat16* __restrict__ x,
+-    const __nv_bfloat16* __restrict__ w,
+-    const __nv_bfloat16* __restrict__ b,
+-    __nv_bfloat16* __restrict__ out,
+-    int rows, int dim, float eps) {
+-  ML5_PDL_ENTRY();
+-  const int row = blockIdx.x;
+-  if (row >= rows) return;
+-  extern __shared__ float red[];
+-  float* s_sum = red;
+-  float* s_sq = red + blockDim.x;
+-  const __nv_bfloat16* src = x + (int64_t)row * dim;
+-  __nv_bfloat16* dst = out + (int64_t)row * dim;
+-  float sum = 0.0f;
+-  for (int c = threadIdx.x; c < dim; c += blockDim.x) sum += __bfloat162float(src[c]);
+-  s_sum[threadIdx.x] = sum;
+-  __syncthreads();
+-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+-    __syncthreads();
+-  }
+-  const float mean = s_sum[0] / (float)dim;
+-  float var_sum = 0.0f;
+-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+-    float d = __bfloat162float(src[c]) - mean;
+-    var_sum += d * d;
+-  }
+-  s_sq[threadIdx.x] = var_sum;
+-  __syncthreads();
+-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) s_sq[threadIdx.x] += s_sq[threadIdx.x + stride];
+-    __syncthreads();
+-  }
+-  const float inv_std = rsqrtf(s_sq[0] / (float)dim + eps);
+-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+-    float v = (__bfloat162float(src[c]) - mean) * inv_std;
+-    dst[c] = __float2bfloat16(v * __bfloat162float(w[c]) + __bfloat162float(b[c]));
+-  }
+-}
+-
+ // Non-gated Clamped Squared-ReLU: relu(scale * tanh(x / scale))^2.
+ __global__ void tf_ml5_clamped_relu2(
+     const __nv_bfloat16* __restrict__ x,
+@@ -440,155 +382,6 @@ __global__ void tf_ml5_clamped_relu2(
+   out[i] = __float2bfloat16(r * r);
+ }
+ 
+-// GDP causal depthwise conv1d (kernel_size=4) fused with SiLU.
+-__global__ void tf_ml5_gdp_conv1d_silu(
+-    const __nv_bfloat16* __restrict__ x,
+-    __nv_bfloat16* __restrict__ state,
+-    const __nv_bfloat16* __restrict__ w,
+-    __nv_bfloat16* __restrict__ out,
+-    int C) {
+-  ML5_PDL_ENTRY();
+-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (c >= C) return;
+-  __nv_bfloat16* st = state + (int64_t)c * 3;
+-  const __nv_bfloat16* wc = w + (int64_t)c * 4;
+-  const float acc = __bfloat162float(st[0]) * __bfloat162float(wc[0])
+-                  + __bfloat162float(st[1]) * __bfloat162float(wc[1])
+-                  + __bfloat162float(st[2]) * __bfloat162float(wc[2])
+-                  + __bfloat162float(x[c]) * __bfloat162float(wc[3]);
+-  st[0] = st[1];
+-  st[1] = st[2];
+-  st[2] = x[c];
+-  out[c] = __float2bfloat16(silu_f32(acc));
+-}
+-
+-// GDP softplus log-decay: g[h] = -exp(A_log[h]) * softplus(decay_logit[h] + dt_bias[h]).
+-__global__ void tf_ml5_gdp_log_decay(
+-    const __nv_bfloat16* __restrict__ decay_logit,
+-    const __nv_bfloat16* __restrict__ a_log,
+-    const __nv_bfloat16* __restrict__ dt_bias,
+-    float* __restrict__ g_out,
+-    int n_heads) {
+-  ML5_PDL_ENTRY();
+-  const int h = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (h >= n_heads) return;
+-  const float x = __bfloat162float(decay_logit[h]) + __bfloat162float(dt_bias[h]);
+-  const float sp = (x <= 20.0f) ? logf(1.0f + expf(x)) : x;
+-  g_out[h] = -expf(__bfloat162float(a_log[h])) * sp;
+-}
+-
+-// Gated Delta Product single-token decode (num_householder=3, Q/K L2-norm + q_scale).
+-__global__ void tf_ml5_gdp_decode(
+-    float* __restrict__ state,
+-    const __nv_bfloat16* __restrict__ q,
+-    const __nv_bfloat16* __restrict__ k,
+-    const __nv_bfloat16* __restrict__ v,
+-    const float* __restrict__ g,
+-    const __nv_bfloat16* __restrict__ beta_logit,
+-    __nv_bfloat16* __restrict__ out,
+-    int n_heads, int qk_dim, int v_dim, int num_h) {
+-  ML5_PDL_ENTRY();
+-  const int hd = blockIdx.x;
+-  if (hd >= n_heads) return;
+-
+-  extern __shared__ float smem[];
+-  float* q_s = smem;
+-  float* k_s = smem + qk_dim;
+-  float* red = k_s + num_h * qk_dim;
+-
+-  const __nv_bfloat16* q_ptr = q + (int64_t)hd * qk_dim;
+-  const __nv_bfloat16* k_base = k + (int64_t)hd * num_h * qk_dim;
+-  const __nv_bfloat16* v_base = v + (int64_t)hd * num_h * v_dim;
+-  const __nv_bfloat16* beta_base = beta_logit + (int64_t)hd * num_h;
+-
+-  float q_sq = 0.0f;
+-  for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) {
+-    float qv = __bfloat162float(q_ptr[dk]);
+-    q_s[dk] = qv;
+-    q_sq += qv * qv;
+-  }
+-  red[threadIdx.x] = q_sq;
+-  __syncthreads();
+-  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+-    __syncthreads();
+-  }
+-  const float q_inv = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)qk_dim);
+-  for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) q_s[dk] *= q_inv;
+-  __syncthreads();
+-
+-  for (int h = 0; h < num_h; ++h) {
+-    const __nv_bfloat16* kh = k_base + h * qk_dim;
+-    float* dst = k_s + h * qk_dim;
+-    float k_sq = 0.0f;
+-    for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) {
+-      float kv = __bfloat162float(kh[dk]);
+-      dst[dk] = kv;
+-      k_sq += kv * kv;
+-    }
+-    red[threadIdx.x] = k_sq;
+-    __syncthreads();
+-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-      if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+-      __syncthreads();
+-    }
+-    const float k_inv = rsqrtf(red[0] + 1e-6f);
+-    for (int dk = threadIdx.x; dk < qk_dim; dk += blockDim.x) dst[dk] *= k_inv;
+-    __syncthreads();
+-  }
+-
+-  float* S = state + (int64_t)hd * qk_dim * v_dim;
+-  const float decay = expf(g[hd]);
+-
+-  for (int dv = threadIdx.x; dv < v_dim; dv += blockDim.x) {
+-    for (int dk = 0; dk < qk_dim; ++dk) S[dk * v_dim + dv] *= decay;
+-    for (int h = 0; h < num_h; ++h) {
+-      const float* kh = k_s + h * qk_dim;
+-      const float vh = __bfloat162float(v_base[h * v_dim + dv]);
+-      const float bh = sigmoid_f32(__bfloat162float(beta_base[h]));
+-      float pred = 0.0f;
+-      for (int dk = 0; dk < qk_dim; ++dk) pred += S[dk * v_dim + dv] * kh[dk];
+-      const float delta = bh * (vh - pred);
+-      for (int dk = 0; dk < qk_dim; ++dk) S[dk * v_dim + dv] += delta * kh[dk];
+-    }
+-    float acc = 0.0f;
+-    for (int dk = 0; dk < qk_dim; ++dk) acc += S[dk * v_dim + dv] * q_s[dk];
+-    out[(int64_t)hd * v_dim + dv] = __float2bfloat16(acc);
+-  }
+-}
+-
+-// GDP Gated RMSNorm (group_size=64, norm_before_gate=False, activation=silu).
+-__global__ void tf_ml5_gdp_gated_rms_norm(
+-    const __nv_bfloat16* __restrict__ x,
+-    const __nv_bfloat16* __restrict__ gate,
+-    const __nv_bfloat16* __restrict__ weight,
+-    __nv_bfloat16* __restrict__ out,
+-    int n_groups, int group_size, float eps) {
+-  ML5_PDL_ENTRY();
+-  const int g = blockIdx.x;
+-  if (g >= n_groups) return;
+-  extern __shared__ float smem[];
+-  float* y = smem;
+-  float* red = smem + group_size;
+-  const int base = g * group_size;
+-  float sum_sq = 0.0f;
+-  for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+-    float v = __bfloat162float(x[base + i]) * silu_f32(__bfloat162float(gate[base + i]));
+-    y[i] = v;
+-    sum_sq += v * v;
+-  }
+-  red[threadIdx.x] = sum_sq;
+-  __syncthreads();
+-  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+-    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+-    __syncthreads();
+-  }
+-  const float inv_rms = rsqrtf(red[0] / (float)group_size + eps);
+-  for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+-    out[base + i] = __float2bfloat16(y[i] * inv_rms * __bfloat162float(weight[base + i]));
+-  }
+-}
+-
+ }  // extern "C"
+ 
+ #include "mistral5_moe.cuh"

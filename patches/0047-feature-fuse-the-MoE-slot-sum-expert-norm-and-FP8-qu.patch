@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:20:00 +0100
+Subject: [PATCH 47/70] feature: fuse the MoE slot sum, expert norm and FP8
+ quantize in prefill
+
+The routed lane ran moe_sum_slots_bf16, rms_norm and quant_x_fp8_row back to back, each a full pass over the 768-wide latent. One kernel now does all three per row, computes and rounds each value as they did, and feeds the FP8 up projection directly. Same bytes on all 16 hash cases with and without MoE overlap; 24000-word prefill 4.891 s -> 4.874 s.
+---
+ zig/kernels/cuda/mistral5_prefill.cuh     | 65 +++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_cublas.zig |  9 +++-
+ zig/src/families/mistral5/cuda_types.zig  | 27 +++++++++-
+ 3 files changed, 98 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 942f0bec2a..a157335244 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -75,6 +75,71 @@ __global__ void tf_ml5_quant_x_fp8_row(
+   }
+ }
+ 
++// tf_ml5_moe_sum_slots_bf16, tf_ml5_rms_norm and tf_ml5_quant_x_fp8_row in one pass per row (block = 256 threads,
++// grid = M_pad): writes only the FP8 copy and scales of rms_norm(sum of slots) * w, each value computed and rounded
++// as the three kernels compute it.
++__global__ void __launch_bounds__(256) tf_ml5_moe_sum_norm_quant(
++    const float* __restrict__ part, const int32_t* __restrict__ top_ids, const __nv_bfloat16* __restrict__ w,
++    uint8_t* __restrict__ X_fp8, float* __restrict__ x_scales, int M, int M_pad, int topk, int N, int E, float eps) {
++  ML5_PDL_ENTRY();
++  constexpr int PER = 4;  // N <= 1024
++  const int row = blockIdx.x;
++  if (row >= M_pad) return;
++  uint8_t* dst = X_fp8 + (int64_t)row * N;
++  if (row >= M) {
++    if (threadIdx.x == 0) x_scales[row] = 1.0f;
++    for (int k = threadIdx.x; k < N; k += blockDim.x) dst[k] = 0;
++    return;
++  }
++  __shared__ float red[256];
++  float v[PER];
++  float sum_sq = 0.0f;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) {
++    const int c = threadIdx.x + i * 256;
++    if (c >= N) break;
++    float acc = 0.0f;
++    for (int s = 0; s < topk; ++s) {
++      const int e = top_ids[(int64_t)row * topk + s];
++      if (e >= 0 && e < E) acc += part[((int64_t)row * topk + s) * N + c];
++    }
++    v[i] = __bfloat162float(__float2bfloat16(acc));
++    sum_sq += v[i] * v[i];
++  }
++  red[threadIdx.x] = sum_sq;
++  __syncthreads();
++  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
++    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
++    __syncthreads();
++  }
++  const float inv_rms = rsqrtf(red[0] / (float)N + eps);
++  float amax = 0.0f;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) {
++    const int c = threadIdx.x + i * 256;
++    if (c >= N) break;
++    v[i] = __bfloat162float(__float2bfloat16(v[i] * inv_rms * __bfloat162float(w[c])));
++    amax = fmaxf(amax, fabsf(v[i]));
++  }
++  __syncthreads();
++  red[threadIdx.x] = amax;
++  __syncthreads();
++  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
++    if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
++    __syncthreads();
++  }
++  const float scale = (red[0] > 0.0f) ? (red[0] / 448.0f) : 1.0f;
++  const float inv = 1.0f / scale;
++  if (threadIdx.x == 0) x_scales[row] = scale;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) {
++    const int c = threadIdx.x + i * 256;
++    if (c >= N) break;
++    __nv_fp8_e4m3 q(fminf(fmaxf(v[i] * inv, -448.0f), 448.0f));
++    dst[c] = q.__x;
++  }
++}
++
+ // In-place vectorized BF16x2 scale epilogue after FP8_SCALAR_BF16 cuBLASLt: Y[m, n] *= w_scales[n] * x_scales[m].
+ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+     __nv_bfloat16* __restrict__ Y,
+diff --git a/zig/src/families/mistral5/cuda_cublas.zig b/zig/src/families/mistral5/cuda_cublas.zig
+index 76f5897c9f..331c2aa742 100644
+--- a/zig/src/families/mistral5/cuda_cublas.zig
++++ b/zig/src/families/mistral5/cuda_cublas.zig
+@@ -266,6 +266,12 @@ pub const CublasLt = struct {
+ 
+     /// Runs FP8 Tensor Core GEMM on x_fp8, rows already quantized (self.fp8_x or a norm kernel's copy).
+     /// Returns 1 if FP8 wrote unscaled BF16 directly into y_bf16, 0 on fallback.
++    /// The FP8 plan runFp8 uses for this shape, or null when runFp8 would return 0.
++    pub fn fp8Plan(self: *CublasLt, m_pad: u32, n: u32, k: u32) ?*CachedPlan {
++        if (!self.loaded or (n & 15) != 0 or (k & 15) != 0) return null;
++        return self.getOrCreatePlan(.{ .m_pad = m_pad, .n = n, .k = k, .kind = 1 });
++    }
++
+     pub fn runFp8(
+         self: *CublasLt,
+         x_fp8: CUdeviceptr,
+@@ -278,10 +284,9 @@ pub const CublasLt = struct {
+         stream: CUstream,
+     ) u8 {
+         _ = w_scale;
+-        if (!self.loaded or (n & 15) != 0 or (k & 15) != 0) return 0;
+         const one: f32 = 1.0;
+         const zero: f32 = 0.0;
+-        if (self.getOrCreatePlan(.{ .m_pad = m_pad, .n = n, .k = k, .kind = 1 })) |p| {
++        if (self.fp8Plan(m_pad, n, k)) |p| {
+             if (self.cublasLtMatmul(
+                 self.handle,
+                 p.desc,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index de3d07e51d..543f5f45c1 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -80,6 +80,7 @@ pub const Kernels = struct {
+     epilogue_scale_relu2_bf16_inplace: CUfunction,
+     epilogue_scale_add_bf16: CUfunction,
+     moe_sum_slots_bf16: CUfunction,
++    moe_sum_norm_quant: CUfunction,
+     fp8_gemm_n2: CUfunction,
+     fp8_lm_head_argmax_part: CUfunction,
+     argmax_reduce: CUfunction,
+@@ -131,6 +132,7 @@ pub const Kernels = struct {
+             .epilogue_scale_relu2_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_relu2_bf16_inplace"),
+             .epilogue_scale_add_bf16 = try c.getFn(mod, "tf_ml5_epilogue_scale_add_bf16"),
+             .moe_sum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_sum_slots_bf16"),
++            .moe_sum_norm_quant = try c.getFn(mod, "tf_ml5_moe_sum_norm_quant"),
+             .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
+             .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
+             .argmax_reduce = try c.getFn(mod, "tf_ml5_argmax_reduce"),
+@@ -945,6 +947,10 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+     const topk: i32 = @intCast(self.cfg.moe.num_experts_per_tok);
+     const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+     const latent: i32 = @intCast(self.cfg.moe.expert_latent_dim);
++    // The tensor-core experts leave per-slot partials, and cuBLAS runs the up projection on FP8 input only, so
++    // the BF16 norm output is never needed.
++    const fused_tail = B >= 32 and latent <= 1024 and m.up_proj.bf16 == 0 and cublasRows(self, B) and
++        self.cublas.?.fp8Plan(@intCast(bucketM(B)), @intCast(dim), @intCast(latent)) != null;
+ 
+     try gemmF32(self, m.gate, self.shortcut_buf, self.router_logits, B, E, dim);
+     {
+@@ -1018,7 +1024,7 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+                 try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+-            {
++            if (!fused_tail) {
+                 var pin = self.moe_partials;
+                 var pids = self.top_ids;
+                 var po = self.latent_out;
+@@ -1081,6 +1087,25 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+             }
+         }
+     }
++    if (fused_tail) {
++        // Slot sum, expert norm and the up projection's input quantization in one pass, into the FP8 input buffer.
++        const clt = &self.cublas.?;
++        const q: QuantX = .{ .fp8 = clt.fp8_x, .scale = clt.fp8_x_scale };
++        var pin = self.moe_partials;
++        var pids = self.top_ids;
++        var pw = m.expert_norm;
++        var pq = q.fp8;
++        var pqs = q.scale;
++        var pm = B;
++        var pmp = bucketM(B);
++        var ptk = topk;
++        var pn = latent;
++        var pE = E;
++        var peps: f32 = self.cfg.norm_eps;
++        var args = [_]?*anyopaque{ &pin, &pids, &pw, &pq, &pqs, &pm, &pmp, &ptk, &pn, &pE, &peps };
++        try self.cuda.launchOn(self.stream, self.k.moe_sum_norm_quant, .{ @intCast(pmp), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        return gemmFp8Deferred(self, m.up_proj, self.latent_norm, .{ .pre = q }, self.routed_out, B, dim, latent);
++    }
+     {
+         var px = self.latent_out;
+         var pw = m.expert_norm;

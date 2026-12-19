@@ -1,0 +1,717 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:20:00 +0100
+Subject: [PATCH 65/70] feature: small-M MoE kernels that read weight rows in
+ 128-byte pieces for chunks below about 10K rows
+
+W1 keeps the tile's whole weight block in shared memory below 3500 rows (about 20% faster than k64) and runs over 64-row tiles up to 7000 rows; W2 runs over 64-row tiles below 10240 rows (10-15% faster than k32 and k64). The old kernels read 32 bytes of each weight row per stage, which GB10 serves at about 125 GB/s. Same mma sequence and K order, so every output byte is unchanged (16/16 hashes in both overlap modes). Natural-text TTFT: 400 tokens 0.318 -> 0.292 s, 2300 tokens 0.553 -> 0.512 s, long prompts unchanged.
+---
+ zig/kernels/cuda/mistral5_moe_small.cuh   | 510 ++++++++++++++++++++++
+ zig/kernels/cuda/mistral5_ops.cu          |   1 +
+ zig/src/families/mistral5/cuda_engine.zig |   5 +
+ zig/src/families/mistral5/cuda_types.zig  |  82 +++-
+ 4 files changed, 582 insertions(+), 16 deletions(-)
+ create mode 100644 zig/kernels/cuda/mistral5_moe_small.cuh
+
+diff --git a/zig/kernels/cuda/mistral5_moe_small.cuh b/zig/kernels/cuda/mistral5_moe_small.cuh
+new file mode 100644
+index 0000000000..6bc81174c5
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_moe_small.cuh
+@@ -0,0 +1,510 @@
++// MXFP4 MoE GEMMs for prefill chunks up to about 10K rows. Same math as gemm_k64: the same bf16 A and B values,
++// the same m16n8k16 sequence in K order into one accumulator and the same epilogue, so every output byte equals
++// the k32/k64 kernels'. What changes is how the weights are read. gemm_k32/k64 read 32 bytes of each weight row per
++// BK=64 stage; at that size GB10's LPDDR5X delivers about 125 GB/s, against about 240 GB/s for 128-byte pieces or
++// whole rows. Both kernels below read 128 bytes or more of a row at a time.
++//   gemm_rw (W1): the CTA's whole weight tile (64 columns x 768 K = 24 KB, one contiguous block in global) is read
++//     once into smem, then the tile's rows run through the K loop in 64-row chunks with only the A rows streamed.
++//   gemm_ws (W1 at ~4600 tokens, W2): 64-row tiles, warps 0-3 load weights in 128-byte row pieces PD stages ahead,
++//     warps 4-7 load the A rows one stage ahead.
++#pragma once
++
++namespace ml5_moe_tc {
++
++template <int V>
++struct IntC {
++  static constexpr int value = V;
++};
++
++// k64_stage (pipelined form) with the m16 tile stride TSB (bytes), the A fragment lookahead D and the scale row
++// stride SCR (bytes) given explicitly.
++template <int MI, int NJ, int MT, int TSB, int D, int SCR>
++__device__ __forceinline__ void k64_stage_t(float (&acc)[MI][NJ][4], const uint8_t* a, uint32_t ax, const uint8_t* half0,
++                                            const uint8_t* half1, const uint8_t* scp, uint32_t sel_tg) {
++  constexpr int NS = 4, NQ = NS * MI;
++  constexpr int WJ = 8 * 32;
++  uint32_t fa[NQ][4];
++  auto load_a = [&](int q) {
++    const int s = q / MI, i = q % MI;
++    if (i < MT) ldmatrix_x4(fa[q], a + i * TSB + ((32 * s) ^ ax));
++  };
++  uint2 words[NJ];
++#pragma unroll
++  for (int j = 0; j < NJ; ++j) words[j] = k64_weight_words(half0 + j * WJ, half1 + j * WJ, 0);
++#pragma unroll
++  for (int q = 0; q < D; ++q) load_a(q);
++  __nv_bfloat162 sc[NJ];
++#pragma unroll
++  for (int s = 0; s < NS; ++s) {
++    if ((s & 1) == 0) {
++#pragma unroll
++      for (int j = 0; j < NJ; ++j) sc[j] = ml5_e8m0_to_bf16x2(scp[j * 8 * SCR + (s >> 1)]);
++    }
++    uint32_t b[NJ][2];
++#pragma unroll
++    for (int j = 0; j < NJ; ++j) k64_b_frag(words[j], sel_tg, sc[j], b[j]);
++    if (s + 1 < NS) {
++#pragma unroll
++      for (int j = 0; j < NJ; ++j) words[j] = k64_weight_words(half0 + j * WJ, half1 + j * WJ, s + 1);
++    }
++#pragma unroll
++    for (int i = 0; i < MI; ++i) {
++      const int q = s * MI + i;
++      if (q + D < NQ) load_a(q + D);
++      if (i < MT) {
++#pragma unroll
++        for (int j = 0; j < NJ; ++j)
++          ml5_mma_m16n8k16_bf16(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3], fa[q][0], fa[q][1], fa[q][2],
++                                fa[q][3], b[j][0], b[j][1]);
++      }
++    }
++  }
++}
++
++// k64_stage_t specialised on the number of m16 tiles that hold a token (1..MI); 0 skips the stage.
++template <int MI, int NJ, int TSB, int D, int SCR>
++__device__ __forceinline__ void k64_stage_mt(float (&acc)[MI][NJ][4], int m_tiles, const uint8_t* a, uint32_t ax,
++                                             const uint8_t* half0, const uint8_t* half1, const uint8_t* scp,
++                                             uint32_t sel_tg) {
++  auto stage = [&](auto mt) {
++    k64_stage_t<MI, NJ, decltype(mt)::value, TSB, D, SCR>(acc, a, ax, half0, half1, scp, sel_tg);
++  };
++  switch (m_tiles) {
++    case 1: stage(IntC<1>{}); break;
++    case 2: if constexpr (MI >= 2) stage(IntC<2>{}); break;
++    case 3: if constexpr (MI >= 3) stage(IntC<3>{}); break;
++    case 4: if constexpr (MI >= 4) stage(IntC<4>{}); break;
++    default: break;
++  }
++}
++
++__device__ __forceinline__ __nv_bfloat162 ml5_relu2_clamped(float v0, float v1, float clamp_scale,
++                                                            float inv_clamp_scale) {
++  float c0 = clamp_scale * tanhf(v0 * inv_clamp_scale), c1 = clamp_scale * tanhf(v1 * inv_clamp_scale);
++  c0 = c0 > 0.0f ? c0 : 0.0f;
++  c1 = c1 > 0.0f ? c1 : 0.0f;
++  return __floats2bfloat162_rn(c0 * c0, c1 * c1);
++}
++
++// ---- gemm_rw: W1 with the weight tile resident in smem ----
++
++constexpr int RW_TM = 64, RW_BN = 64, RW_AS = 2;  // rows per chunk, columns per CTA, A stages
++constexpr int RW_KS = K_MAX_W1 / 64;              // BK=64 stages
++
++struct SmemRw {
++  __nv_bfloat16 x[RW_AS][RW_TM][64];                // A ring, rows as in SmemK64
++  uint8_t w[RW_KS][RW_BN][32];                      // the whole weight tile, stage-major, halves swapped as in SmemK64
++  __align__(16) uint8_t sc[RW_BN * K_MAX_W1 / 32];  // its scales, [row][K / 32] as in global
++  int32_t arow[BM];
++  int32_t orow[BM];
++};
++
++// CTA = one 128-row tile (the 128-row tile table) x 64 columns, grid (max_tiles, N / 64): the tiles of one expert run
++// next to each other, so an expert split over several tiles reads its weights once from DRAM. The tile's
++// 64 x 384 weight bytes are read with 16-byte cp.async in address order, then the rows run through the K loop in
++// 64-row chunks. 2 (M) x 4 (N) warps: warp (wm, wn) takes the m16 tiles 2i + wm of a chunk and 16 columns.
++// K must be 768.
++__device__ __forceinline__ void gemm_rw(
++    SmemRw& sm, const __nv_bfloat16* __restrict__ A, const uint8_t* __restrict__ codes,
++    const uint8_t* __restrict__ scales, const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles, __nv_bfloat16* __restrict__ inter,
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  constexpr int BK = 64, TM = RW_TM, BNR = RW_BN, AS = RW_AS, KS = RW_KS;
++  constexpr int KB2 = K_MAX_W1 / 2, KS32 = K_MAX_W1 / 32;
++  constexpr int MI = TM / 32, NJ = BNR / 32;
++  constexpr int TSB = 32 * BK * 2;
++  constexpr int A_PER = TM * 8 / THREADS;
++
++  const int tile_id = blockIdx.x;
++  // The tile arrays hold max_tiles (= gridDim.x) entries, so these loads are in bounds before the tile count
++  // check; issued together they save one dependent global round trip per CTA.
++  const int num_tiles = d_num_tiles[0];
++  const int e = tile_expert[tile_id];
++  const int start = tile_start[tile_id];
++  const int nb = tile_cnt[tile_id];
++  if (tile_id >= num_tiles) return;
++  if (K != K_MAX_W1) __trap();
++  const int n_block = blockIdx.y * BNR;
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5, lane = tid & 31;
++  const int wm = warp >> 2;
++  const int n_warp = (warp & 3) * (BNR / 4);
++  const int gid = lane >> 2, tg = lane & 3;
++
++  // Weights and scales first, so they are in flight while the row table is filled. They join commit group 0.
++  const uint8_t* w_tile = codes + ((int64_t)e * N + n_block) * KB2;
++#pragma unroll
++  for (int c = tid; c < BNR * KB2 / 16; c += THREADS) {
++    const int row = c / (KB2 / 16), p = c % (KB2 / 16);
++    cp_async16(&sm.w[p >> 1][row][((p & 1) ^ ((row >> 2) & 1)) * 16], w_tile + c * 16, true);
++  }
++  const uint8_t* sc_tile = scales + ((int64_t)e * N + n_block) * KS32;
++  for (int c = tid; c < BNR * KS32 / 16; c += THREADS) cp_async16(sm.sc + c * 16, sc_tile + c * 16, true);
++
++  if (tid < BM) {
++    const bool v = tid < nb;
++    const int tk = v ? sorted_tok[start + tid] : -1;
++    const int sl = v ? sorted_slot[start + tid] : 0;
++    sm.orow[tid] = v ? tk * topk + sl : -1;
++    sm.arow[tid] = tk;
++  }
++  __syncthreads();
++
++  // A stage t = chunk t / KS, K block t % KS.
++  const int n_chunks = (nb + TM - 1) / TM;
++  const int total = n_chunks * KS;
++  const int a_chunk = tid & 7;
++  auto load_a = [&](int t) {
++    const int c = t / KS, kb = t - c * KS;
++#pragma unroll
++    for (int i = 0; i < A_PER; ++i) {
++      const int r = (tid >> 3) + (THREADS / 8) * i;
++      const int ar = sm.arow[c * TM + r];
++      const bool ok = ar >= 0;
++      cp_async16(&sm.x[t % AS][r][(a_chunk ^ (r & 7)) * 8], A + (int64_t)(ok ? ar : 0) * K + kb * BK + a_chunk * 8, ok);
++    }
++  };
++#pragma unroll
++  for (int s = 0; s < AS - 1; ++s) {
++    if (s < total) load_a(s);
++    cp_async_commit();
++  }
++
++  const uint32_t sel_tg = tg | ((tg + 4) << 4);
++  const int half_swap = (gid >> 2) & 1;
++  const int x = lane & 7, hi = lane >> 4;
++  const uint32_t ax = (x >> 1) * 32;
++  const int a_lane = (wm * 16 + (lane & 15)) * BK * 2 + (hi ^ (x & 1)) * 16;
++
++  float acc[MI][NJ][4];
++  int c = 0, kb = 0, m_tiles = 0;
++  for (int t = 0; t < total; ++t) {
++    cp_async_wait<AS - 2>();
++    __syncthreads();
++    // A stage t (and, for t = 0, the weight tile) is ready; every warp is done with stage t - 1.
++    if (t + AS - 1 < total) load_a(t + AS - 1);
++    cp_async_commit();
++    if (kb == 0) {
++      m_tiles = ((((nb - c * TM + 15) >> 4) - wm + 1) >> 1);
++      m_tiles = m_tiles > MI ? MI : m_tiles;
++#pragma unroll
++      for (int i = 0; i < MI; ++i)
++#pragma unroll
++        for (int j = 0; j < NJ; ++j)
++#pragma unroll
++          for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
++    }
++    const uint8_t* wrow = &sm.w[kb][n_warp + gid][0];
++    k64_stage_mt<MI, NJ, TSB, 1, KS32>(acc, m_tiles, reinterpret_cast<const uint8_t*>(&sm.x[t % AS][0][0]) + a_lane,
++                                       ax, wrow + half_swap * 16, wrow + (half_swap ^ 1) * 16,
++                                       sm.sc + (n_warp + gid) * KS32 + kb * 2, sel_tg);
++    if (kb == KS - 1) {
++#pragma unroll
++      for (int i = 0; i < MI; ++i) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          const int m = c * TM + (2 * i + wm) * 16 + gid + 8 * h;
++          if (m >= nb) continue;
++          const int64_t orow = sm.orow[m];
++#pragma unroll
++          for (int j = 0; j < NJ; ++j) {
++            const int n = n_block + n_warp + 8 * j + 2 * tg;
++            *reinterpret_cast<__nv_bfloat162*>(inter + orow * N + n) =
++                ml5_relu2_clamped(acc[i][j][2 * h], acc[i][j][2 * h + 1], clamp_scale, inv_clamp_scale);
++          }
++        }
++      }
++      kb = 0;
++      ++c;
++    } else {
++      ++kb;
++    }
++  }
++}
++
++// ---- gemm_ws: 64-row tiles, warp-specialised loads ----
++
++constexpr int WS_TM = 64, WS_WQ = 4, WS_PD = 2, WS_SLOTS = WS_WQ + WS_PD;
++
++struct SmemWs {
++  __nv_bfloat16 x[2][WS_TM][64];             // A ring, rows as in SmemK64
++  uint8_t w[WS_SLOTS][BN][32];               // weight stage s in slot s % WS_SLOTS, halves swapped as in SmemK64
++  __align__(4) uint8_t sc[WS_SLOTS][BN][4];  // even stage s: the aligned scale word of stages s and s + 1
++  int32_t arow[WS_TM];
++  int32_t orow[WS_TM];
++  float wt[WS_TM];
++};
++
++// cp.async groups complete in order per thread, so one loader for both A and weights could not keep the weights
++// further ahead than the A rows. Warps 0-3 load weights and scales: one commit group per stage; a group of WQ = 4
++// stages (128 bytes of each row) is issued PD = 2 stages before its first stage and waited with
++// wait_group<PD - 1>. Warps 4-7 load the next A stage and wait with wait_group<0>. All 8 warps compute as 1 x 8
++// warps (64 rows x 16 columns each), as gemm_k64's W1. TILE_MAJOR (W1): grid (max_tiles, N / 128), so the tiles
++// of one expert read the same weights at about the same time; else (N / 128, max_tiles) as gemm_k64 (W2: the N blocks
++// of a tile run together and share its A rows in L2). K a multiple of 256; the tile table holds at most 64 rows.
++template <bool W2, bool TILE_MAJOR>
++__device__ __forceinline__ void gemm_ws(
++    SmemWs& sm, const __nv_bfloat16* __restrict__ A, const uint8_t* __restrict__ codes,
++    const uint8_t* __restrict__ scales, const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles,
++    const float* __restrict__ top_weights, __nv_bfloat16* __restrict__ inter, float* __restrict__ out_f32,
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  constexpr int BK = 64, TM = WS_TM, WQ = WS_WQ, PD = WS_PD, WS = WS_SLOTS;
++  constexpr int MI = TM / 16, NJ = 2;
++  constexpr int TSB = 16 * BK * 2;
++  constexpr int LT = THREADS / 2;  // threads per loader role
++  constexpr int A_PER = TM * 8 / LT;
++
++  const int tile_id = TILE_MAJOR ? blockIdx.x : blockIdx.y;
++  // See gemm_rw: in-bounds loads issued before the tile count check.
++  const int num_tiles = d_num_tiles[0];
++  const int e = tile_expert[tile_id];
++  const int start = tile_start[tile_id];
++  const int nb = tile_cnt[tile_id];
++  if (tile_id >= num_tiles) return;
++  if (K % (BK * WQ) != 0) __trap();
++  const int n_block = (TILE_MAJOR ? blockIdx.y : blockIdx.x) * BN;
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5, lane = tid & 31;
++  const bool w_loader = warp < 4;
++  const int lt = tid & (LT - 1);
++  const int n_warp = warp * 16;
++  const int gid = lane >> 2, tg = lane & 3;
++  const int nbk32 = K >> 5;
++  const int n_kb = K / BK;
++
++  const uint8_t* w_tile = codes + ((int64_t)e * N + n_block) * (K >> 1);
++  const uint8_t* sc_row = scales + ((int64_t)e * N + n_block + lt) * nbk32;
++  // Stages s0 .. s0 + WQ - 1: BN rows x 2 WQ chunks of 16 bytes, consecutive threads on consecutive chunks; thread
++  // lt also takes row lt's scale words.
++  auto load_w = [&](int s0) {
++#pragma unroll
++    for (int i = 0; i < 2 * WQ; ++i) {
++      const int c = lt + LT * i;
++      const int row = c / (2 * WQ), p = c % (2 * WQ);
++      const int s = s0 + (p >> 1);
++      cp_async16(&sm.w[s % WS][row][((p & 1) ^ ((row >> 2) & 1)) * 16],
++                 w_tile + (int64_t)row * (K >> 1) + s0 * 32 + p * 16, true);
++    }
++#pragma unroll
++    for (int i = 0; i < WQ; i += 2) cp_async4(&sm.sc[(s0 + i) % WS][lt][0], sc_row + (s0 + i) * 2, true);
++  };
++  // One commit per (virtual) stage kb; stage kb + PD starts a group when it is a multiple of WQ.
++  auto issue_w = [&](int kb) {
++    const int s0 = kb + PD;
++    if (s0 % WQ == 0 && s0 < n_kb) load_w(s0);
++    cp_async_commit();
++  };
++  if (w_loader) {
++#pragma unroll
++    for (int v = -PD; v < 0; ++v) issue_w(v);
++  }
++
++  if (tid < TM) {
++    const bool v = tid < nb;
++    const int tk = v ? sorted_tok[start + tid] : -1;
++    const int sl = v ? sorted_slot[start + tid] : 0;
++    const int orow = v ? tk * topk + sl : -1;
++    sm.orow[tid] = orow;
++    sm.arow[tid] = W2 ? orow : tk;
++    if (W2) sm.wt[tid] = v ? top_weights[orow] : 0.0f;
++  }
++  __syncthreads();
++
++  const int a_chunk = lt & 7;
++  auto load_a = [&](int st, int kb) {
++#pragma unroll
++    for (int i = 0; i < A_PER; ++i) {
++      const int r = (lt >> 3) + (LT / 8) * i;
++      const int ar = sm.arow[r];
++      const bool ok = ar >= 0;
++      cp_async16(&sm.x[st][r][(a_chunk ^ (r & 7)) * 8], A + (int64_t)(ok ? ar : 0) * K + kb * BK + a_chunk * 8, ok);
++    }
++    cp_async_commit();
++  };
++  if (!w_loader) load_a(0, 0);
++
++  float acc[MI][NJ][4];
++#pragma unroll
++  for (int i = 0; i < MI; ++i)
++#pragma unroll
++    for (int j = 0; j < NJ; ++j)
++#pragma unroll
++      for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.0f;
++
++  int m_tiles = (nb + 15) >> 4;
++  m_tiles = m_tiles > MI ? MI : m_tiles;
++
++  const uint32_t sel_tg = tg | ((tg + 4) << 4);
++  const int half_swap = (gid >> 2) & 1;
++  const int x = lane & 7, hi = lane >> 4;
++  const uint32_t ax = (x >> 1) * 32;
++  const int a_lane = (lane & 15) * BK * 2 + (hi ^ (x & 1)) * 16;
++
++  for (int kb = 0; kb < n_kb; ++kb) {
++    if (w_loader) cp_async_wait<PD - 1>();
++    else cp_async_wait<0>();
++    __syncthreads();
++    // Stage kb is ready and every warp is done with stage kb - 1: its A buffer and weight slot are free.
++    if (w_loader) issue_w(kb);
++    else if (kb + 1 < n_kb) load_a((kb + 1) & 1, kb + 1);
++
++    const uint8_t* wrow = &sm.w[kb % WS][n_warp + gid][0];
++    k64_stage_mt<MI, NJ, TSB, 2, 4>(acc, m_tiles, reinterpret_cast<const uint8_t*>(&sm.x[kb & 1][0][0]) + a_lane, ax,
++                                    wrow + half_swap * 16, wrow + (half_swap ^ 1) * 16,
++                                    &sm.sc[(kb & ~1) % WS][n_warp + gid][(kb * 2) & 3], sel_tg);
++  }
++
++#pragma unroll
++  for (int i = 0; i < MI; ++i) {
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      const int m = i * 16 + gid + 8 * h;
++      if (m >= nb) continue;
++      const int64_t orow = sm.orow[m];
++#pragma unroll
++      for (int j = 0; j < NJ; ++j) {
++        const int n = n_block + n_warp + 8 * j + 2 * tg;
++        const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
++        if (W2) {
++          const float w = sm.wt[m];
++          *reinterpret_cast<float2*>(out_f32 + orow * N + n) = make_float2(w * v0, w * v1);
++        } else {
++          *reinterpret_cast<__nv_bfloat162*>(inter + orow * N + n) =
++              ml5_relu2_clamped(v0, v1, clamp_scale, inv_clamp_scale);
++        }
++      }
++    }
++  }
++}
++
++}  // namespace ml5_moe_tc
++
++extern "C" {
++
++// tf_ml5_moe_build_tiles plus a second table of 64-row tiles over the same sorted rows (grid 1, block 512).
++// The 128-row outputs are the same as tf_ml5_moe_build_tiles'. max_tiles64 = E + B * topk / 64 + 16.
++__global__ void tf_ml5_moe_build_tiles_dual(
++    const int32_t* __restrict__ top_ids, int32_t* __restrict__ sorted_tok, int32_t* __restrict__ sorted_slot,
++    int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_start, int32_t* __restrict__ tile_cnt,
++    int32_t* __restrict__ d_num_tiles, int32_t* __restrict__ tile_expert64, int32_t* __restrict__ tile_start64,
++    int32_t* __restrict__ tile_cnt64, int32_t* __restrict__ d_num_tiles64, int B, int topk, int E) {
++  ML5_PDL_ENTRY();
++  __shared__ int32_t cnt[512];
++  __shared__ int32_t pos[512];
++  __shared__ int32_t warp_tot[16];
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++
++  cnt[tid] = 0;
++  __syncthreads();
++  const int total = B * topk;
++  for (int i = tid; i < total; i += 512) {
++    const int e = top_ids[i];
++    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
++  }
++  __syncthreads();
++
++  auto block_scan = [&](int32_t v) {  // exclusive prefix sum over the 512 threads
++    int32_t s = v;
++#pragma unroll
++    for (int off = 1; off < 32; off <<= 1) {
++      const int32_t n = __shfl_up_sync(0xffffffffu, s, off);
++      if (lane >= off) s += n;
++    }
++    if (lane == 31) warp_tot[warp] = s;
++    __syncthreads();
++    if (warp == 0 && lane < 16) {
++      int32_t wt = warp_tot[lane];
++#pragma unroll
++      for (int off = 1; off < 16; off <<= 1) {
++        const int32_t n = __shfl_up_sync(0x0000ffffu, wt, off);
++        if (lane >= off) wt += n;
++      }
++      warp_tot[lane] = wt;
++    }
++    __syncthreads();
++    const int32_t r = ((warp > 0) ? warp_tot[warp - 1] : 0) + s - v;
++    __syncthreads();
++    return r;
++  };
++  auto write_tiles = [&](int bm, int32_t excl_off, int32_t c_val, int32_t* te, int32_t* ts, int32_t* tc,
++                         int32_t* d_nt) {
++    const int32_t nt = (c_val + bm - 1) / bm;
++    const int32_t excl_t = block_scan(nt);
++    if (tid < E) {
++      for (int k = 0; k < nt; ++k) {
++        const int ti = excl_t + k;
++        const int rem = c_val - k * bm;
++        te[ti] = tid;
++        ts[ti] = excl_off + k * bm;
++        tc[ti] = (rem < bm) ? rem : bm;
++      }
++    }
++    if (tid == E - 1) d_nt[0] = excl_t + nt;
++  };
++
++  const int32_t c_val = (tid < E) ? cnt[tid] : 0;
++  const int32_t excl_off = block_scan(c_val);
++  if (tid < E) pos[tid] = excl_off;
++  write_tiles(128, excl_off, c_val, tile_expert, tile_start, tile_cnt, d_num_tiles);
++  write_tiles(64, excl_off, c_val, tile_expert64, tile_start64, tile_cnt64, d_num_tiles64);
++  __syncthreads();
++
++  for (int i = tid; i < total; i += 512) {
++    const int e = top_ids[i];
++    if (e >= 0 && e < E) {
++      const int p = atomicAdd(&pos[e], 1);
++      sorted_tok[p] = i / topk;
++      sorted_slot[p] = i % topk;
++    }
++  }
++}
++
++// W1 + Clamped ReLU^2 with the weight tile resident (the 128-row tile table). Grid (max_tiles, N / 64),
++// block 256, static smem. Same arguments as tf_ml5_mxfp4_moe_w1_tc. K = 768.
++__global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w1_rw(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
++    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles, __nv_bfloat16* __restrict__ inter,
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
++  __shared__ __align__(128) ml5_moe_tc::SmemRw sm;
++  ml5_moe_tc::gemm_rw(sm, X, w1_codes, w1_scales, sorted_tok, sorted_slot, tile_expert, tile_start, tile_cnt,
++                      d_num_tiles, inter, topk, N, K, clamp_scale, inv_clamp_scale);
++}
++
++// W1 + Clamped ReLU^2 over the 64-row tile table. Grid (max_tiles64, N / 128), block 256, static smem.
++__global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w1_ws64(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
++    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles, __nv_bfloat16* __restrict__ inter,
++    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
++  __shared__ __align__(128) ml5_moe_tc::SmemWs sm;
++  ml5_moe_tc::gemm_ws<false, true>(sm, X, w1_codes, w1_scales, sorted_tok, sorted_slot, tile_expert, tile_start,
++                                   tile_cnt, d_num_tiles, nullptr, inter, nullptr, topk, N, K, clamp_scale,
++                                   inv_clamp_scale);
++}
++
++// W2, routing-weighted, into out_f32[token, slot, N] over the 64-row tile table. Grid (N / 128, max_tiles64),
++// block 256, static smem. Same arguments as tf_ml5_mxfp4_moe_w2_tc.
++__global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_ws64(
++    const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ w2_codes,
++    const uint8_t* __restrict__ w2_scales, const int32_t* __restrict__ sorted_tok,
++    const int32_t* __restrict__ sorted_slot, const int32_t* __restrict__ tile_expert,
++    const int32_t* __restrict__ tile_start, const int32_t* __restrict__ tile_cnt,
++    const int32_t* __restrict__ d_num_tiles, const float* __restrict__ top_weights, float* __restrict__ out_f32,
++    int topk, int N, int K) {
++  ML5_PDL_ENTRY();
++  __shared__ __align__(128) ml5_moe_tc::SmemWs sm;
++  ml5_moe_tc::gemm_ws<true, false>(sm, inter, w2_codes, w2_scales, sorted_tok, sorted_slot, tile_expert, tile_start,
++                                   tile_cnt, d_num_tiles, top_weights, nullptr, out_f32, topk, N, K, 0.0f, 0.0f);
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index dc35aa7cfa..bb09c6a15a 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -421,4 +421,5 @@ __global__ void tf_ml5_clamped_relu2(
+ #include "mistral5_fast.cuh"
+ #include "mistral5_prefill.cuh"
+ #include "mistral5_moe_tc.cuh"
++#include "mistral5_moe_small.cuh"
+ #include "mistral5_mqa_tc.cuh"
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 489f448fc6..604eca913d 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -154,6 +154,11 @@ pub const Engine = struct {
+     moe_tile_start: CUdeviceptr = 0,
+     moe_tile_cnt: CUdeviceptr = 0,
+     moe_num_tiles: CUdeviceptr = 0,
++    /// The same rows in tiles of up to 64, for the ws64 MoE kernels.
++    moe_tile64_expert: CUdeviceptr = 0,
++    moe_tile64_start: CUdeviceptr = 0,
++    moe_tile64_cnt: CUdeviceptr = 0,
++    moe_num_tiles64: CUdeviceptr = 0,
+     logits_buf: CUdeviceptr = 0,
+     argmax_buf: CUdeviceptr = 0,
+     d_temps: CUdeviceptr = 0,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 6799b1ec37..545a3da6d1 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -17,8 +17,17 @@ pub const MOE_TC_K_MAX_W2 = 4096; // ml5_moe_tc::K_MAX_W2
+ /// W1 (K = expert latent) gains from BK=64 at every measured size; W2 (K = expert hidden) only once tiles fill.
+ const MOE_TC_W1_K64_MIN_ROWS = 1024;
+ const MOE_TC_W2_K64_MIN_ROWS = 6000;
++/// Below these row counts the small-M kernels (mistral5_moe_small.cuh) win, with the same bits: W1 with the weight
++/// tile resident (about 20% faster than k64 up to 2300 rows), then W1 over 64-row tiles (6-15% from 3500 to 6000
++/// rows), and W2 over 64-row tiles (10-15% from 300 to 8192 rows, even with k64 at 12288, slower at 16384).
++const MOE_RW_W1_MAX_ROWS = 3500;
++const MOE_WS64_W1_MAX_ROWS = 7000;
++const MOE_WS64_W2_MAX_ROWS = 10240;
+ pub const MAX_DECODE_SLOTS: usize = 8;
+ 
++/// One expert tile table: per tile its expert, first sorted row and row count, plus the tile count.
++const MoeTiles = struct { expert: CUdeviceptr, start: CUdeviceptr, cnt: CUdeviceptr, count: CUdeviceptr };
++
+ pub const Fp8Linear = struct {
+     w: CUdeviceptr = 0,
+     scale: CUdeviceptr = 0,
+@@ -99,6 +108,10 @@ pub const Kernels = struct {
+     mxfp4_moe_w2_tc: CUfunction,
+     mxfp4_moe_w1_tc_k64: CUfunction,
+     mxfp4_moe_w2_tc_k64: CUfunction,
++    moe_build_tiles_dual: CUfunction,
++    mxfp4_moe_w1_rw: CUfunction,
++    mxfp4_moe_w1_ws64: CUfunction,
++    mxfp4_moe_w2_ws64: CUfunction,
+     gdp_chain_fused: CUfunction,
+     gdp_conv1d_silu_prefill: CUfunction,
+     gdp_conv1d_save_state: CUfunction,
+@@ -153,6 +166,10 @@ pub const Kernels = struct {
+             .mxfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc"),
+             .mxfp4_moe_w1_tc_k64 = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_tc_k64"),
+             .mxfp4_moe_w2_tc_k64 = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc_k64"),
++            .moe_build_tiles_dual = try c.getFn(mod, "tf_ml5_moe_build_tiles_dual"),
++            .mxfp4_moe_w1_rw = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_rw"),
++            .mxfp4_moe_w1_ws64 = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_ws64"),
++            .mxfp4_moe_w2_ws64 = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_ws64"),
+             .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+             .gdp_conv1d_silu_prefill = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_prefill"),
+             .gdp_conv1d_save_state = try c.getFn(mod, "tf_ml5_gdp_conv1d_save_state"),
+@@ -398,6 +415,12 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
+     self.moe_tile_start = try self.trackAlloc(max_tiles * 4);
+     self.moe_tile_cnt = try self.trackAlloc(max_tiles * 4);
+     self.moe_num_tiles = try self.trackAlloc(4);
++    // The ws64 kernels read a table entry before checking it against the count, so every array is full size.
++    const max_tiles64: usize = E + (mb * @as(usize, cfg.moe.num_experts_per_tok)) / 64 + 64;
++    self.moe_tile64_expert = try self.trackAlloc(max_tiles64 * 4);
++    self.moe_tile64_start = try self.trackAlloc(max_tiles64 * 4);
++    self.moe_tile64_cnt = try self.trackAlloc(max_tiles64 * 4);
++    self.moe_num_tiles64 = try self.trackAlloc(4);
+     self.logits_buf = try self.trackAlloc(@max(ns, mtp_mod.MAX_VERIFY_SEQS * mtp_mod.VERIFY_K) * @as(usize, cfg.vocab_size) * 2);
+     self.argmax_buf = try self.trackAlloc(mb * 4);
+     self.d_temps = try self.trackAlloc(MAX_DECODE_SLOTS * 4);
+@@ -1172,33 +1195,57 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+         else
+             @intCast(@min(B * topk, E));
+         const k64_shape = @rem(latent, 128) == 0 and @rem(hidden_e, 128) == 0;
++        const w1_rw = B < MOE_RW_W1_MAX_ROWS and latent == MOE_TC_K_MAX_W1 and @rem(hidden_e, 64) == 0;
++        const w1_ws64 = !w1_rw and B < MOE_WS64_W1_MAX_ROWS and @rem(latent, 256) == 0 and @rem(hidden_e, 128) == 0;
++        const w2_ws64 = B < MOE_WS64_W2_MAX_ROWS and @rem(hidden_e, 256) == 0 and @rem(latent, 128) == 0;
+         const w1_k64 = B >= MOE_TC_W1_K64_MIN_ROWS and k64_shape;
+         const w2_k64 = B >= MOE_TC_W2_K64_MIN_ROWS and k64_shape;
++        const tiles128: MoeTiles = .{ .expert = self.moe_tile_expert, .start = self.moe_tile_start, .cnt = self.moe_tile_cnt, .count = self.moe_num_tiles };
++        const tiles64: MoeTiles = .{ .expert = self.moe_tile64_expert, .start = self.moe_tile64_start, .cnt = self.moe_tile64_cnt, .count = self.moe_num_tiles64 };
++        const max_t64: u32 = @intCast(@as(usize, @intCast(E)) + (@as(usize, @intCast(@max(B, 0))) * @as(usize, @intCast(topk))) / 64 + 16);
++        const dual = B >= 32 and (w1_ws64 or w2_ws64);
+         {
+             var pids = self.top_ids;
+             var pst = self.moe_sorted_tok;
+             var pss = self.moe_sorted_slot;
+-            var pte = self.moe_tile_expert;
+-            var pts = self.moe_tile_start;
+-            var ptc = self.moe_tile_cnt;
+-            var pnt = self.moe_num_tiles;
++            var pte = tiles128.expert;
++            var pts = tiles128.start;
++            var ptc = tiles128.cnt;
++            var pnt = tiles128.count;
++            var pte64 = tiles64.expert;
++            var pts64 = tiles64.start;
++            var ptc64 = tiles64.cnt;
++            var pnt64 = tiles64.count;
+             var pB = B;
+             var ptk = topk;
+             var pe = E;
+-            var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pB, &ptk, &pe };
+-            try self.cuda.launchOn(self.stream, self.k.moe_build_tiles, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
++            if (dual) {
++                var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pte64, &pts64, &ptc64, &pnt64, &pB, &ptk, &pe };
++                try self.cuda.launchOn(self.stream, self.k.moe_build_tiles_dual, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
++            } else {
++                var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pB, &ptk, &pe };
++                try self.cuda.launchOn(self.stream, self.k.moe_build_tiles, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
++            }
+         }
+         if (B >= 32) {
+             {
++                const t = if (w1_ws64) tiles64 else tiles128;
++                const n_blocks: u32 = @intCast(@divExact(hidden_e, MOE_TC_BN));
++                const f, const grid: [3]u32 = if (w1_rw)
++                    .{ self.k.mxfp4_moe_w1_rw, .{ max_t, @intCast(@divExact(hidden_e, 64)), 1 } }
++                else if (w1_ws64)
++                    .{ self.k.mxfp4_moe_w1_ws64, .{ max_t64, n_blocks, 1 } }
++                else
++                    .{ if (w1_k64) self.k.mxfp4_moe_w1_tc_k64 else self.k.mxfp4_moe_w1_tc, .{ n_blocks, max_t, 1 } };
+                 var px = self.latent_in;
+                 var pc = m.w1_codes;
+                 var ps = m.w1_scales;
+                 var pst = self.moe_sorted_tok;
+                 var pss = self.moe_sorted_slot;
+-                var pte = self.moe_tile_expert;
+-                var pts = self.moe_tile_start;
+-                var ptc = self.moe_tile_cnt;
+-                var pnt = self.moe_num_tiles;
++                var pte = t.expert;
++                var pts = t.start;
++                var ptc = t.cnt;
++                var pnt = t.count;
+                 var po = self.moe_inter;
+                 var ptk = topk;
+                 var pn = hidden_e;
+@@ -1206,25 +1253,28 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+                 var pinv: f32 = 1.0 / psc;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+-                try self.cuda.launchOn(self.stream, if (w1_k64) self.k.mxfp4_moe_w1_tc_k64 else self.k.mxfp4_moe_w1_tc, .{ @intCast(@divExact(hidden_e, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                try self.cuda.launchOn(self.stream, f, grid, .{ 256, 1, 1 }, 0, &args);
+             }
+             {
++                const t = if (w2_ws64) tiles64 else tiles128;
++                const n_blocks: u32 = @intCast(@divExact(latent, MOE_TC_BN));
++                const f = if (w2_ws64) self.k.mxfp4_moe_w2_ws64 else if (w2_k64) self.k.mxfp4_moe_w2_tc_k64 else self.k.mxfp4_moe_w2_tc;
+                 var px = self.moe_inter;
+                 var pc = m.w2_codes;
+                 var ps = m.w2_scales;
+                 var pst = self.moe_sorted_tok;
+                 var pss = self.moe_sorted_slot;
+-                var pte = self.moe_tile_expert;
+-                var pts = self.moe_tile_start;
+-                var ptc = self.moe_tile_cnt;
+-                var pnt = self.moe_num_tiles;
++                var pte = t.expert;
++                var pts = t.start;
++                var ptc = t.cnt;
++                var pnt = t.count;
+                 var pwts = self.top_weights;
+                 var po = self.moe_partials;
+                 var ptk = topk;
+                 var pn = latent;
+                 var pk = hidden_e;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+-                try self.cuda.launchOn(self.stream, if (w2_k64) self.k.mxfp4_moe_w2_tc_k64 else self.k.mxfp4_moe_w2_tc, .{ @intCast(@divExact(latent, MOE_TC_BN)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                try self.cuda.launchOn(self.stream, f, .{ n_blocks, if (w2_ws64) max_t64 else max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
+             }
+             if (!fused_tail) {
+                 var pin = self.moe_partials;

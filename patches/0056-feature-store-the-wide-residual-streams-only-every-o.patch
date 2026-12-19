@@ -1,0 +1,804 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:10:00 +0100
+Subject: [PATCH 56/70] feature: store the wide residual streams only every
+ other prefill pass
+
+---
+ zig/kernels/cuda/mistral5_ops.cu          | 403 +++++++---------------
+ zig/src/families/mistral5/cuda_engine.zig |  14 +-
+ zig/src/families/mistral5/cuda_types.zig  | 189 +++++-----
+ 3 files changed, 232 insertions(+), 374 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 0d3071a93e..90445e0ffe 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -191,82 +191,149 @@ __device__ __forceinline__ void ml5_store_norm_row(const float4 (&loc)[4], float
+   }
+ }
+ 
+-}  // namespace
++// A wide write as kernel arguments (WriteArgs in cuda_types.zig): the update of ml5_load_sum4 and the connection's
++// logits. y null: no write.
++struct Ml5WideWrite {
++  const __nv_bfloat16* y;
++  const float* ws;
++  const float* xs;
++  const __nv_bfloat16* y2;
++  const float* ws2;
++  const float* xs2;
++  const __nv_bfloat16* write_logit;
++  const __nv_bfloat16* retention_logit;
++};
++
++// A read of the wide streams with its RMSNorm as kernel arguments (NormArgs in cuda_types.zig). q null: no FP8 copy.
++struct Ml5NormRead {
++  const __nv_bfloat16* read_logit;
++  const __nv_bfloat16* norm_w;
++  __nv_bfloat16* out;
++  uint8_t* q;
++  float* q_scale;
++};
++
++// Stream r's write weight and retention.
++__device__ __forceinline__ void ml5_wide_factors(const Ml5WideWrite& w, int r, float max_forget, float& weight,
++                                                 float& retention) {
++  weight = 2.0f * sigmoid_f32(__bfloat162float(w.write_logit[r]));
++  retention = 1.0f - max_forget * sigmoid_f32(-__bfloat162float(w.retention_logit[r]));
++}
+ 
+-extern "C" {
++// One wide write of four stream values. Every kernel that writes a stream value, or recomputes one it did not store,
++// goes through here, so both get the same bits.
++__device__ __forceinline__ float4 ml5_wide_write4(float4 s, float retention, float weight, float4 u) {
++  s.x = fmaf(s.x, retention, u.x * weight);
++  s.y = fmaf(s.y, retention, u.y * weight);
++  s.z = fmaf(s.z, retention, u.z * weight);
++  s.w = fmaf(s.w, retention, u.w * weight);
++  return s;
++}
+ 
+-// Wide Residual read (FP32 streams) fused with RMSNorm (BF16 output) - vectorized float4, zero smem mix!
+-__global__ void tf_ml5_wide_read_rms_norm(
+-    const float* __restrict__ streams,
+-    const __nv_bfloat16* __restrict__ read_logit,
+-    const __nv_bfloat16* __restrict__ norm_w,
+-    __nv_bfloat16* __restrict__ out,
+-    uint8_t* __restrict__ q,
+-    float* __restrict__ q_scale,
+-    int rows, int num_res, int dim, float eps) {
+-  ML5_PDL_ENTRY();
++// One block per row: applies up to two writes to the row's streams (w0 first), stores the result when store is set,
++// then computes NREAD reads of it, each RMS-normalized into its out (and q). Leaving the store out is exact when the
++// next pass recomputes the same writes from the same streams and updates.
++template <int NREAD>
++__device__ __forceinline__ void ml5_wide_pass(float* __restrict__ streams, const Ml5WideWrite& w0,
++                                              const Ml5WideWrite& w1, int store, const Ml5NormRead (&rd)[NREAD],
++                                              int rows, int num_res, int dim, float max_forget, float eps) {
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+-  __shared__ float red[256];
+-  __shared__ float factors[8];
++  __shared__ float red[NREAD][256];
++  __shared__ float sw0[8], sr0[8], sw1[8], sr1[8], sf[NREAD][8];
+   if (threadIdx.x < num_res) {
+-    factors[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit[threadIdx.x]));
++    if (w0.y) ml5_wide_factors(w0, threadIdx.x, max_forget, sw0[threadIdx.x], sr0[threadIdx.x]);
++    if (w1.y) ml5_wide_factors(w1, threadIdx.x, max_forget, sw1[threadIdx.x], sr1[threadIdx.x]);
++#pragma unroll
++    for (int k = 0; k < NREAD; ++k) sf[k][threadIdx.x] = sigmoid_f32(__bfloat162float(rd[k].read_logit[threadIdx.x]));
+   }
+   __syncthreads();
+ 
+   const int d4 = dim >> 2;
+-  const float4* base4 = reinterpret_cast<const float4*>(streams + (int64_t)row * num_res * dim);
+-  float4 loc[4];
+-  float sum_sq = 0.0f;
++  float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
++  const float x0 = w0.ws ? w0.xs[row] : 0.0f, x0b = w0.ws2 ? w0.xs2[row] : 0.0f;
++  const float x1 = w1.ws ? w1.xs[row] : 0.0f, x1b = w1.ws2 ? w1.xs2[row] : 0.0f;
++  float4 loc[NREAD][4];
++  float sq[NREAD];
++#pragma unroll
++  for (int k = 0; k < NREAD; ++k) sq[k] = 0.0f;
+   // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+ #pragma unroll
+   for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+     if (c4 >= d4) break;
+-    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
++    float4 u0 = make_float4(0.f, 0.f, 0.f, 0.f), u1 = u0;
++    if (w0.y) u0 = ml5_load_sum4(w0.y, w0.ws, x0, w0.y2, w0.ws2, x0b, row, dim, c4);
++    if (w1.y) u1 = ml5_load_sum4(w1.y, w1.ws, x1, w1.y2, w1.ws2, x1b, row, dim, c4);
++    float4 a[NREAD];
++#pragma unroll
++    for (int k = 0; k < NREAD; ++k) a[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+     for (int r = 0; r < num_res; ++r) {
+-      const float f = factors[r];
+-      const float4 s = __ldg(base4 + (int64_t)r * d4 + c4);
+-      a.x = fmaf(f, s.x, a.x);
+-      a.y = fmaf(f, s.y, a.y);
+-      a.z = fmaf(f, s.z, a.z);
+-      a.w = fmaf(f, s.w, a.w);
++      float4 s = base4[(int64_t)r * d4 + c4];
++      if (w0.y) s = ml5_wide_write4(s, sr0[r], sw0[r], u0);
++      if (w1.y) s = ml5_wide_write4(s, sr1[r], sw1[r], u1);
++      if (store) base4[(int64_t)r * d4 + c4] = s;
++#pragma unroll
++      for (int k = 0; k < NREAD; ++k) {
++        const float f = sf[k][r];
++        a[k].x = fmaf(f, s.x, a[k].x); a[k].y = fmaf(f, s.y, a[k].y);
++        a[k].z = fmaf(f, s.z, a[k].z); a[k].w = fmaf(f, s.w, a[k].w);
++      }
++    }
++#pragma unroll
++    for (int k = 0; k < NREAD; ++k) {
++      float4 b = a[k];
++      b.x = __bfloat162float(__float2bfloat16(b.x)); b.y = __bfloat162float(__float2bfloat16(b.y));
++      b.z = __bfloat162float(__float2bfloat16(b.z)); b.w = __bfloat162float(__float2bfloat16(b.w));
++      sq[k] = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq[k]))));
++      loc[k][it] = b;
+     }
+-    a.x = __bfloat162float(__float2bfloat16(a.x));
+-    a.y = __bfloat162float(__float2bfloat16(a.y));
+-    a.z = __bfloat162float(__float2bfloat16(a.z));
+-    a.w = __bfloat162float(__float2bfloat16(a.w));
+-    sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sum_sq))));
+-    loc[it] = a;
+   }
+-  red[threadIdx.x] = sum_sq;
++#pragma unroll
++  for (int k = 0; k < NREAD; ++k) red[k][threadIdx.x] = sq[k];
+   __syncthreads();
+   for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
++    if (threadIdx.x < stride) {
++#pragma unroll
++      for (int k = 0; k < NREAD; ++k) red[k][threadIdx.x] += red[k][threadIdx.x + stride];
++    }
+     __syncthreads();
+   }
+-  const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+-  ml5_store_norm_row(loc, inv_rms, norm_w, out, q, q_scale, row, dim, red);
++  float inv[NREAD];
++#pragma unroll
++  for (int k = 0; k < NREAD; ++k) inv[k] = rsqrtf(red[k][0] / (float)dim + eps);
++#pragma unroll
++  for (int k = 0; k < NREAD; ++k) ml5_store_norm_row(loc[k], inv[k], rd[k].norm_w, rd[k].out, rd[k].q, rd[k].q_scale, row, dim, red[k]);
+ }
+ 
+-// Wide Residual in-place write on FP32 streams - vectorized float4, cached sigmoid factors!
+-__global__ void tf_ml5_wide_write(
+-    float* __restrict__ streams,
+-    const __nv_bfloat16* __restrict__ update,
+-    const float* __restrict__ up_ws,
+-    const float* __restrict__ up_xs,
+-    const __nv_bfloat16* __restrict__ update2,
+-    const float* __restrict__ up_ws2,
+-    const float* __restrict__ up_xs2,
+-    const __nv_bfloat16* __restrict__ write_logit,
+-    const __nv_bfloat16* __restrict__ retention_logit,
+-    int rows, int num_res, int dim, float max_forget) {
++}  // namespace
++
++extern "C" {
++
++// A pass over the wide residual streams (FP32) with one read and its RMSNorm (BF16 output): ml5_wide_pass.
++__global__ void tf_ml5_wide_pass_norm(float* __restrict__ streams, Ml5WideWrite w0, Ml5WideWrite w1, int store,
++                                      Ml5NormRead r0, int rows, int num_res, int dim, float max_forget, float eps) {
++  ML5_PDL_ENTRY();
++  const Ml5NormRead rd[1] = {r0};
++  ml5_wide_pass<1>(streams, w0, w1, store, rd, rows, num_res, dim, max_forget, eps);
++}
++
++// The same with two reads (shortcut + attn): the streams are loaded once for both. No register cap: capping it at
++// 80 for three blocks per SM spilled and was slower at every row count.
++__global__ void tf_ml5_wide_pass_dual_norm(float* __restrict__ streams, Ml5WideWrite w0, Ml5WideWrite w1, int store,
++                                           Ml5NormRead r0, Ml5NormRead r1, int rows, int num_res, int dim,
++                                           float max_forget, float eps) {
++  ML5_PDL_ENTRY();
++  const Ml5NormRead rd[2] = {r0, r1};
++  ml5_wide_pass<2>(streams, w0, w1, store, rd, rows, num_res, dim, max_forget, eps);
++}
++
++// One wide write on the FP32 streams in place, one thread per four values of a row.
++__global__ void tf_ml5_wide_write(float* __restrict__ streams, Ml5WideWrite w, int rows, int num_res, int dim,
++                                  float max_forget) {
+   ML5_PDL_ENTRY();
+   __shared__ float sw[8];
+   __shared__ float sr[8];
+-  if (threadIdx.x < num_res) {
+-    sw[threadIdx.x] = 2.0f * sigmoid_f32(__bfloat162float(write_logit[threadIdx.x]));
+-    sr[threadIdx.x] = 1.0f - max_forget * sigmoid_f32(-__bfloat162float(retention_logit[threadIdx.x]));
+-  }
++  if (threadIdx.x < num_res) ml5_wide_factors(w, threadIdx.x, max_forget, sw[threadIdx.x], sr[threadIdx.x]);
+   __syncthreads();
+ 
+   const int d4 = dim >> 2;
+@@ -276,239 +343,9 @@ __global__ void tf_ml5_wide_write(
+   const int row = (int)(gidx / d4);
+   const int c4 = (int)(gidx - (int64_t)row * d4);
+ 
+-  const float4 u = ml5_load_sum4(update, up_ws, up_ws ? up_xs[row] : 0.0f, update2, up_ws2, up_ws2 ? up_xs2[row] : 0.0f, row, dim, c4);
+-
++  const float4 u = ml5_load_sum4(w.y, w.ws, w.ws ? w.xs[row] : 0.0f, w.y2, w.ws2, w.ws2 ? w.xs2[row] : 0.0f, row, dim, c4);
+   float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim) + c4;
+-  for (int r = 0; r < num_res; ++r) {
+-    const float w = sw[r];
+-    const float ret = sr[r];
+-    float4 s = base4[(int64_t)r * d4];
+-    s.x = fmaf(s.x, ret, u.x * w);
+-    s.y = fmaf(s.y, ret, u.y * w);
+-    s.z = fmaf(s.z, ret, u.z * w);
+-    s.w = fmaf(s.w, ret, u.w * w);
+-    base4[(int64_t)r * d4] = s;
+-  }
+-}
+-
+-// Fused Wide Residual dual-read (shortcut + attn) + RMSNorm: reads FP32 streams ONCE instead of twice!
+-__global__ void tf_ml5_wide_read_dual_rms_norm(
+-    const float* __restrict__ streams,
+-    const __nv_bfloat16* __restrict__ read_logit0,
+-    const __nv_bfloat16* __restrict__ norm_w0,
+-    __nv_bfloat16* __restrict__ out0,
+-    uint8_t* __restrict__ q0,
+-    float* __restrict__ q_scale0,
+-    const __nv_bfloat16* __restrict__ read_logit1,
+-    const __nv_bfloat16* __restrict__ norm_w1,
+-    __nv_bfloat16* __restrict__ out1,
+-    uint8_t* __restrict__ q1,
+-    float* __restrict__ q_scale1,
+-    int rows, int num_res, int dim, float eps) {
+-  ML5_PDL_ENTRY();
+-  const int row = blockIdx.x;
+-  if (row >= rows) return;
+-  __shared__ float red0[256];
+-  __shared__ float red1[256];
+-  __shared__ float f0[8], f1[8];
+-  if (threadIdx.x < num_res) {
+-    f0[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit0[threadIdx.x]));
+-    f1[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit1[threadIdx.x]));
+-  }
+-  __syncthreads();
+-
+-  const int d4 = dim >> 2;
+-  const float4* base4 = reinterpret_cast<const float4*>(streams + (int64_t)row * num_res * dim);
+-  float4 loc0[4], loc1[4];
+-  float sq0 = 0.0f, sq1 = 0.0f;
+-  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+-    float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+-    for (int r = 0; r < num_res; ++r) {
+-      const float4 s = __ldg(base4 + (int64_t)r * d4 + c4);
+-      const float k0 = f0[r], k1 = f1[r];
+-      a0.x = fmaf(k0, s.x, a0.x); a0.y = fmaf(k0, s.y, a0.y); a0.z = fmaf(k0, s.z, a0.z); a0.w = fmaf(k0, s.w, a0.w);
+-      a1.x = fmaf(k1, s.x, a1.x); a1.y = fmaf(k1, s.y, a1.y); a1.z = fmaf(k1, s.z, a1.z); a1.w = fmaf(k1, s.w, a1.w);
+-    }
+-    a0.x = __bfloat162float(__float2bfloat16(a0.x)); a0.y = __bfloat162float(__float2bfloat16(a0.y));
+-    a0.z = __bfloat162float(__float2bfloat16(a0.z)); a0.w = __bfloat162float(__float2bfloat16(a0.w));
+-    a1.x = __bfloat162float(__float2bfloat16(a1.x)); a1.y = __bfloat162float(__float2bfloat16(a1.y));
+-    a1.z = __bfloat162float(__float2bfloat16(a1.z)); a1.w = __bfloat162float(__float2bfloat16(a1.w));
+-    sq0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq0))));
+-    sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
+-    loc0[it] = a0;
+-    loc1[it] = a1;
+-  }
+-  red0[threadIdx.x] = sq0;
+-  red1[threadIdx.x] = sq1;
+-  __syncthreads();
+-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) {
+-      red0[threadIdx.x] += red0[threadIdx.x + stride];
+-      red1[threadIdx.x] += red1[threadIdx.x + stride];
+-    }
+-    __syncthreads();
+-  }
+-  const float inv0 = rsqrtf(red0[0] / (float)dim + eps);
+-  const float inv1 = rsqrtf(red1[0] / (float)dim + eps);
+-  ml5_store_norm_row(loc0, inv0, norm_w0, out0, q0, q_scale0, row, dim, red0);
+-  ml5_store_norm_row(loc1, inv1, norm_w1, out1, q1, q_scale1, row, dim, red1);
+-}
+-
+-// tf_ml5_wide_write followed by tf_ml5_wide_read_dual_rms_norm in one pass: each written value feeds both reads
+-// from registers, with the same arithmetic as the two kernels.
+-__global__ void tf_ml5_wide_write_read_dual_rms_norm(
+-    float* __restrict__ streams,
+-    const __nv_bfloat16* __restrict__ update,
+-    const float* __restrict__ up_ws,
+-    const float* __restrict__ up_xs,
+-    const __nv_bfloat16* __restrict__ update2,
+-    const float* __restrict__ up_ws2,
+-    const float* __restrict__ up_xs2,
+-    const __nv_bfloat16* __restrict__ write_logit,
+-    const __nv_bfloat16* __restrict__ retention_logit,
+-    const __nv_bfloat16* __restrict__ read_logit0,
+-    const __nv_bfloat16* __restrict__ norm_w0,
+-    __nv_bfloat16* __restrict__ out0,
+-    uint8_t* __restrict__ q0,
+-    float* __restrict__ q_scale0,
+-    const __nv_bfloat16* __restrict__ read_logit1,
+-    const __nv_bfloat16* __restrict__ norm_w1,
+-    __nv_bfloat16* __restrict__ out1,
+-    uint8_t* __restrict__ q1,
+-    float* __restrict__ q_scale1,
+-    int rows, int num_res, int dim, float max_forget, float eps) {
+-  ML5_PDL_ENTRY();
+-  const int row = blockIdx.x;
+-  if (row >= rows) return;
+-  __shared__ float red0[256];
+-  __shared__ float red1[256];
+-  __shared__ float sw[8], sr[8], f0[8], f1[8];
+-  if (threadIdx.x < num_res) {
+-    sw[threadIdx.x] = 2.0f * sigmoid_f32(__bfloat162float(write_logit[threadIdx.x]));
+-    sr[threadIdx.x] = 1.0f - max_forget * sigmoid_f32(-__bfloat162float(retention_logit[threadIdx.x]));
+-    f0[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit0[threadIdx.x]));
+-    f1[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit1[threadIdx.x]));
+-  }
+-  __syncthreads();
+-
+-  const int d4 = dim >> 2;
+-  float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+-  const float up_x = up_ws ? up_xs[row] : 0.0f;
+-  const float up_x2 = up_ws2 ? up_xs2[row] : 0.0f;
+-  float4 loc0[4], loc1[4];
+-  float sq0 = 0.0f, sq1 = 0.0f;
+-  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 u = ml5_load_sum4(update, up_ws, up_x, update2, up_ws2, up_x2, row, dim, c4);
+-    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+-    float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+-    for (int r = 0; r < num_res; ++r) {
+-      float4 s = base4[(int64_t)r * d4 + c4];
+-      const float w = sw[r], ret = sr[r];
+-      s.x = fmaf(s.x, ret, u.x * w);
+-      s.y = fmaf(s.y, ret, u.y * w);
+-      s.z = fmaf(s.z, ret, u.z * w);
+-      s.w = fmaf(s.w, ret, u.w * w);
+-      base4[(int64_t)r * d4 + c4] = s;
+-      const float k0 = f0[r], k1 = f1[r];
+-      a0.x = fmaf(k0, s.x, a0.x); a0.y = fmaf(k0, s.y, a0.y); a0.z = fmaf(k0, s.z, a0.z); a0.w = fmaf(k0, s.w, a0.w);
+-      a1.x = fmaf(k1, s.x, a1.x); a1.y = fmaf(k1, s.y, a1.y); a1.z = fmaf(k1, s.z, a1.z); a1.w = fmaf(k1, s.w, a1.w);
+-    }
+-    a0.x = __bfloat162float(__float2bfloat16(a0.x)); a0.y = __bfloat162float(__float2bfloat16(a0.y));
+-    a0.z = __bfloat162float(__float2bfloat16(a0.z)); a0.w = __bfloat162float(__float2bfloat16(a0.w));
+-    a1.x = __bfloat162float(__float2bfloat16(a1.x)); a1.y = __bfloat162float(__float2bfloat16(a1.y));
+-    a1.z = __bfloat162float(__float2bfloat16(a1.z)); a1.w = __bfloat162float(__float2bfloat16(a1.w));
+-    sq0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq0))));
+-    sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
+-    loc0[it] = a0;
+-    loc1[it] = a1;
+-  }
+-  red0[threadIdx.x] = sq0;
+-  red1[threadIdx.x] = sq1;
+-  __syncthreads();
+-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) {
+-      red0[threadIdx.x] += red0[threadIdx.x + stride];
+-      red1[threadIdx.x] += red1[threadIdx.x + stride];
+-    }
+-    __syncthreads();
+-  }
+-  const float inv0 = rsqrtf(red0[0] / (float)dim + eps);
+-  const float inv1 = rsqrtf(red1[0] / (float)dim + eps);
+-  ml5_store_norm_row(loc0, inv0, norm_w0, out0, q0, q_scale0, row, dim, red0);
+-  ml5_store_norm_row(loc1, inv1, norm_w1, out1, q1, q_scale1, row, dim, red1);
+-}
+-
+-// Fused Wide Residual write + immediate next sub-layer read & RMSNorm in ONE pass over streams!
+-__global__ void tf_ml5_wide_write_read_rms_norm(
+-    float* __restrict__ streams,
+-    const __nv_bfloat16* __restrict__ update,
+-    const float* __restrict__ up_ws,
+-    const float* __restrict__ up_xs,
+-    const __nv_bfloat16* __restrict__ update2,
+-    const float* __restrict__ up_ws2,
+-    const float* __restrict__ up_xs2,
+-    const __nv_bfloat16* __restrict__ write_logit,
+-    const __nv_bfloat16* __restrict__ retention_logit,
+-    const __nv_bfloat16* __restrict__ read_logit,
+-    const __nv_bfloat16* __restrict__ norm_w,
+-    __nv_bfloat16* __restrict__ out,
+-    uint8_t* __restrict__ q,
+-    float* __restrict__ q_scale,
+-    int rows, int num_res, int dim, float max_forget, float eps) {
+-  ML5_PDL_ENTRY();
+-  const int row = blockIdx.x;
+-  if (row >= rows) return;
+-  __shared__ float red[256];
+-  __shared__ float sw[8], sr[8], sf[8];
+-  if (threadIdx.x < num_res) {
+-    sw[threadIdx.x] = 2.0f * sigmoid_f32(__bfloat162float(write_logit[threadIdx.x]));
+-    sr[threadIdx.x] = 1.0f - max_forget * sigmoid_f32(-__bfloat162float(retention_logit[threadIdx.x]));
+-    sf[threadIdx.x] = sigmoid_f32(__bfloat162float(read_logit[threadIdx.x]));
+-  }
+-  __syncthreads();
+-
+-  const int d4 = dim >> 2;
+-  float4* base4 = reinterpret_cast<float4*>(streams + (int64_t)row * num_res * dim);
+-  const float up_x = up_ws ? up_xs[row] : 0.0f;
+-  const float up_x2 = up_ws2 ? up_xs2[row] : 0.0f;
+-  float4 loc[4];
+-  float sum_sq = 0.0f;
+-  // At most 4 float4 per thread (dim <= 4096); constant indices keep loc in registers.
+-#pragma unroll
+-  for (int it = 0, c4 = threadIdx.x; it < 4; ++it, c4 += blockDim.x) {
+-    if (c4 >= d4) break;
+-    const float4 u = ml5_load_sum4(update, up_ws, up_x, update2, up_ws2, up_x2, row, dim, c4);
+-    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+-    for (int r = 0; r < num_res; ++r) {
+-      float4 s = base4[(int64_t)r * d4 + c4];
+-      const float w = sw[r], ret = sr[r], f = sf[r];
+-      s.x = fmaf(s.x, ret, u.x * w);
+-      s.y = fmaf(s.y, ret, u.y * w);
+-      s.z = fmaf(s.z, ret, u.z * w);
+-      s.w = fmaf(s.w, ret, u.w * w);
+-      base4[(int64_t)r * d4 + c4] = s;
+-      a.x = fmaf(f, s.x, a.x); a.y = fmaf(f, s.y, a.y); a.z = fmaf(f, s.z, a.z); a.w = fmaf(f, s.w, a.w);
+-    }
+-    a.x = __bfloat162float(__float2bfloat16(a.x)); a.y = __bfloat162float(__float2bfloat16(a.y));
+-    a.z = __bfloat162float(__float2bfloat16(a.z)); a.w = __bfloat162float(__float2bfloat16(a.w));
+-    sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sum_sq))));
+-    loc[it] = a;
+-  }
+-  red[threadIdx.x] = sum_sq;
+-  __syncthreads();
+-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+-    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
+-    __syncthreads();
+-  }
+-  const float inv_rms = rsqrtf(red[0] / (float)dim + eps);
+-  ml5_store_norm_row(loc, inv_rms, norm_w, out, q, q_scale, row, dim, red);
++  for (int r = 0; r < num_res; ++r) base4[(int64_t)r * d4] = ml5_wide_write4(base4[(int64_t)r * d4], sr[r], sw[r], u);
+ }
+ 
+ // Standalone BF16 RMSNorm (used for routed_expert_norm).
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 32c1aa48a0..489f448fc6 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -103,6 +103,9 @@ pub const Engine = struct {
+     /// M5_MOE_OVERLAP=0 keeps every MoE layer on the main stream, for A/B runs.
+     side: ?SideLane = null,
+     prequant: Prequant = .{},
++    /// Row scales of the mixer's wo input, so mixer_out's pending scales outlive the FFN (see Update.outlives_ffn).
++    /// Allocated with cuBLAS.
++    mixer_x_scale: CUdeviceptr = 0,
+     prefix: prefix_mod.PrefixCache = .{},
+     allocs: std.ArrayList(CUdeviceptr) = .empty,
+ 
+@@ -255,6 +258,7 @@ pub const Engine = struct {
+                 .shortcut = try types.QuantX.alloc(&self, MAX_PREFILL_CHUNK, self.cfg.dim),
+                 .ffn = try types.QuantX.alloc(&self, MAX_PREFILL_CHUNK, self.cfg.dim),
+             };
++            self.mixer_x_scale = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+         }
+         self.prefix = try prefix_mod.PrefixCache.init(&self);
+         if (std.c.getenv("M5_MTP_DEPTH")) |v| {
+@@ -442,10 +446,10 @@ pub const Engine = struct {
+                     .sparse_mqa => try self.recordSparseMqa(l, B, dim, pq.norm),
+                     else => null,
+                 };
+-                try streams.write(self, .{ .y = self.mixer_out, .scale = scale }, l.attn_conn);
++                try streams.write(self, .{ .y = self.mixer_out, .scale = scale, .outlives_ffn = true }, l.attn_conn);
+             }
+             if (l.spec.ffn) |ffn| {
+-                try streams.readNorm(self, .{ .read_logit = l.ffn_conn.read_logit, .norm_w = l.ffn_norm, .out = self.ffn_in, .q = pq.ffn });
++                try streams.readNormBeforeFfn(self, .{ .read_logit = l.ffn_conn.read_logit, .norm_w = l.ffn_norm, .out = self.ffn_in, .q = pq.ffn });
+                 const update: types.Update = switch (ffn) {
+                     .dense_ffn => blk: {
+                         const inter: i32 = @intCast(self.cfg.hidden_dim);
+@@ -474,7 +478,7 @@ pub const Engine = struct {
+         }
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+-        try streams.readNorm(self, .{ .read_logit = self.readout_logit, .norm_w = self.final_norm, .out = self.norm_buf });
++        try streams.readNormLast(self, .{ .read_logit = self.readout_logit, .norm_w = self.final_norm, .out = self.norm_buf });
+         if (write_snaps) {
+             try self.cuda.dtodAsync(self.mtp.verify_base_h, self.norm_buf, @as(usize, @intCast(B)) * self.cfg.dim * 2, self.stream);
+         }
+@@ -590,7 +594,7 @@ pub const Engine = struct {
+             var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &pss, &pqs, &pks, &pvs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
+             try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
+         }
+-        return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, .quantize, self.mixer_out, B, dim, o_dim);
++        return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, .{ .quantize_scales_to = self.mixer_x_scale }, self.mixer_out, B, dim, o_dim);
+     }
+ 
+     /// Causal conv1d + SiLU of one GDP projection over a prefill chunk, then the conv state update.
+@@ -638,7 +642,7 @@ pub const Engine = struct {
+             try self.cuda.launchOn(self.stream, self.k.kv_write_fp8_batch, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+         }
+         try types.sparseMqa(self, mp, self.d_slot_ids, self.d_positions, B);
+-        return types.gemmFp8Deferred(self, m.wo, self.mqa_out, .quantize, self.mixer_out, B, dim, q_total);
++        return types.gemmFp8Deferred(self, m.wo, self.mqa_out, .{ .quantize_scales_to = self.mixer_x_scale }, self.mixer_out, B, dim, q_total);
+     }
+ 
+     /// Queues the routed experts on the side lane after everything queued so far on the main stream (which produced
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index d1566194bb..f8e4b28aa2 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -69,10 +69,8 @@ pub const Bf16Groups = struct {
+ pub const Kernels = struct {
+     mod: cuda_api.CUmodule,
+     embed_init_batch: CUfunction,
+-    wide_read_rms_norm: CUfunction,
+-    wide_read_dual_rms_norm: CUfunction,
+-    wide_write_read_rms_norm: CUfunction,
+-    wide_write_read_dual_rms_norm: CUfunction,
++    wide_pass_norm: CUfunction,
++    wide_pass_dual_norm: CUfunction,
+     wide_write: CUfunction,
+     rms_norm: CUfunction,
+     clamped_relu2: CUfunction,
+@@ -124,10 +122,8 @@ pub const Kernels = struct {
+         const k: Kernels = .{
+             .mod = mod,
+             .embed_init_batch = try c.getFn(mod, "tf_ml5_embed_init_batch"),
+-            .wide_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_rms_norm"),
+-            .wide_read_dual_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_dual_rms_norm"),
+-            .wide_write_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_write_read_rms_norm"),
+-            .wide_write_read_dual_rms_norm = try c.getFn(mod, "tf_ml5_wide_write_read_dual_rms_norm"),
++            .wide_pass_norm = try c.getFn(mod, "tf_ml5_wide_pass_norm"),
++            .wide_pass_dual_norm = try c.getFn(mod, "tf_ml5_wide_pass_dual_norm"),
+             .wide_write = try c.getFn(mod, "tf_ml5_wide_write"),
+             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
+             .clamped_relu2 = try c.getFn(mod, "tf_ml5_clamped_relu2"),
+@@ -642,6 +638,9 @@ pub const QuantX = struct {
+ pub const Fp8Input = union(enum) {
+     /// Quantize x into the shared buffer first.
+     quantize,
++    /// Quantize x into the shared buffer, with the row scales here instead, so the pending scales of the output
++    /// outlive later GEMMs (see Update.outlives_ffn).
++    quantize_scales_to: CUdeviceptr,
+     /// The shared buffer already holds x, quantized by the previous GEMM.
+     reuse,
+     /// x quantized by the norm kernel that wrote it.
+@@ -723,12 +722,13 @@ fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y:
+         var clt = &eng.cublas.?;
+         const q: QuantX = switch (input) {
+             .pre => |pre| pre,
+-            else => .{ .fp8 = clt.fp8_x, .scale = clt.fp8_x_scale },
++            .quantize_scales_to => |scale| .{ .fp8 = clt.fp8_x, .scale = scale },
++            .quantize, .reuse => .{ .fp8 = clt.fp8_x, .scale = clt.fp8_x_scale },
+         };
+-        if (input == .quantize) {
++        if (input == .quantize or input == .quantize_scales_to) {
+             var px = x;
+-            var pdst = clt.fp8_x;
+-            var psc = clt.fp8_x_scale;
++            var pdst = q.fp8;
++            var psc = q.scale;
+             var pm = B;
+             var pmp = m_pad;
+             var pk = K;
+@@ -799,8 +799,8 @@ pub const NormRead = struct {
+     q: ?QuantX = null,
+ };
+ 
+-/// A NormRead as kernel arguments, in the kernels' order.
+-const NormArgs = struct {
++/// A NormRead as a kernel argument: Ml5NormRead in mistral5_ops.cu.
++const NormArgs = extern struct {
+     rl: CUdeviceptr,
+     nw: CUdeviceptr,
+     out: CUdeviceptr,
+@@ -831,67 +831,34 @@ const WideShape = struct {
+     }
+ };
+ 
+-fn wideReadNorm(eng: anytype, r: NormRead, B: i32) !void {
+-    var p_st = eng.streams;
+-    var n = NormArgs.of(r);
+-    var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{ &p_st, &n.rl, &n.nw, &n.out, &n.q, &n.qs, &sh.rows, &sh.num_res, &sh.dim, &sh.eps };
+-    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-}
+-
+-fn wideReadDualNorm(eng: anytype, r0: NormRead, r1: NormRead, B: i32) !void {
++/// One pass over the streams: w0 and then w1 applied (null: none), the result stored when store is set, then read
++/// through r0 (and r1).
++fn widePass(eng: anytype, w0: ?WideStreams.Write, w1: ?WideStreams.Write, store: bool, r0: NormRead, r1: ?NormRead, B: i32) !void {
+     var p_st = eng.streams;
++    var a0 = WriteArgs.of(w0);
++    var a1 = WriteArgs.of(w1);
++    var p_store: i32 = @intFromBool(store);
+     var n0 = NormArgs.of(r0);
+-    var n1 = NormArgs.of(r1);
+-    var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{
+-        &p_st, &n0.rl, &n0.nw, &n0.out, &n0.q, &n0.qs, &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs,
+-        &sh.rows, &sh.num_res, &sh.dim, &sh.eps,
+-    };
+-    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-}
+-
+-fn wideWriteReadNorm(eng: anytype, update: Update, conn: WideConnWeights, r: NormRead, B: i32) !void {
+-    var p_st = eng.streams;
+-    var u = UpdateArgs.of(update);
+-    var p_wl = conn.write_logit;
+-    var p_rl = conn.retention_logit;
+-    var n = NormArgs.of(r);
+     var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{
+-        &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl, &n.rl, &n.nw, &n.out, &n.q, &n.qs,
+-        &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
+-    };
+-    try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    const tail = [_]?*anyopaque{ &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps };
++    if (r1) |r| {
++        var n1 = NormArgs.of(r);
++        var args = [_]?*anyopaque{ &p_st, &a0, &a1, &p_store, &n0, &n1 } ++ tail;
++        return eng.cuda.launchOn(eng.stream, eng.k.wide_pass_dual_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++    var args = [_]?*anyopaque{ &p_st, &a0, &a1, &p_store, &n0 } ++ tail;
++    try eng.cuda.launchOn(eng.stream, eng.k.wide_pass_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideWrite(eng: anytype, update: Update, conn: WideConnWeights, B: i32) !void {
++fn wideWrite(eng: anytype, w: WideStreams.Write, B: i32) !void {
+     var p_st = eng.streams;
+-    var u = UpdateArgs.of(update);
+-    var p_wl = conn.write_logit;
+-    var p_rl = conn.retention_logit;
++    var a = WriteArgs.of(w);
+     var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{ &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget };
++    var args = [_]?*anyopaque{ &p_st, &a, &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget };
+     const total4: u32 = @intCast(@as(usize, @intCast(B)) * (eng.cfg.dim / 4));
+     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+ }
+ 
+-fn wideWriteReadDualNorm(eng: anytype, update: Update, conn: WideConnWeights, r0: NormRead, r1: NormRead, B: i32) !void {
+-    var p_st = eng.streams;
+-    var u = UpdateArgs.of(update);
+-    var p_wl = conn.write_logit;
+-    var p_rl = conn.retention_logit;
+-    var n0 = NormArgs.of(r0);
+-    var n1 = NormArgs.of(r1);
+-    var sh = WideShape.of(eng, B);
+-    var args = [_]?*anyopaque{
+-        &p_st, &u.y, &u.ws, &u.xs, &u.y2, &u.ws2, &u.xs2, &p_wl, &p_rl,
+-        &n0.rl, &n0.nw, &n0.out, &n0.q, &n0.qs, &n1.rl, &n1.nw, &n1.out, &n1.q, &n1.qs,
+-        &sh.rows, &sh.num_res, &sh.dim, &sh.max_forget, &sh.eps,
+-    };
+-    try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-}
+-
+ /// A sublayer output written into the wide residual streams, with the dequant scales its GEMM left pending.
+ pub const Update = struct {
+     y: CUdeviceptr,
+@@ -899,6 +866,10 @@ pub const Update = struct {
+     /// A second output the write adds to y first, rounding the sum to BF16 as combineMoe does: the MoE block's routed
+     /// half, so its combine with the shared expert costs no pass of its own.
+     plus: ?Addend = null,
++    /// Nothing an FFN block runs writes y or its pending scales, so the write can wait out an FFN unstored (see
++    /// WideStreams.readNormBeforeFfn). True of the mixer output: only the mixer writes mixer_out, and its x scales
++    /// live in mixer_x_scale, apart from the shared cuBLAS buffer the FFN GEMMs quantize into.
++    outlives_ffn: bool = false,
+ 
+     pub const Addend = struct {
+         y: CUdeviceptr,
+@@ -906,49 +877,95 @@ pub const Update = struct {
+     };
+ };
+ 
+-/// An Update as kernel arguments, in the kernels' order; zeros for what it does not have.
+-const UpdateArgs = struct {
+-    y: CUdeviceptr,
+-    ws: CUdeviceptr,
+-    xs: CUdeviceptr,
+-    y2: CUdeviceptr,
+-    ws2: CUdeviceptr,
+-    xs2: CUdeviceptr,
++/// A write as a kernel argument: Ml5WideWrite in mistral5_ops.cu. All zeros: no write.
++const WriteArgs = extern struct {
++    y: CUdeviceptr = 0,
++    ws: CUdeviceptr = 0,
++    xs: CUdeviceptr = 0,
++    y2: CUdeviceptr = 0,
++    ws2: CUdeviceptr = 0,
++    xs2: CUdeviceptr = 0,
++    write_logit: CUdeviceptr = 0,
++    retention_logit: CUdeviceptr = 0,
+ 
+-    fn of(u: Update) UpdateArgs {
+-        const s = PendingScale.loadArgs(u.scale);
+-        const p: Update.Addend = u.plus orelse .{ .y = 0 };
++    fn of(write: ?WideStreams.Write) WriteArgs {
++        const w = write orelse return .{};
++        const s = PendingScale.loadArgs(w.update.scale);
++        const p: Update.Addend = w.update.plus orelse .{ .y = 0 };
+         const s2 = PendingScale.loadArgs(p.scale);
+-        return .{ .y = u.y, .ws = s[0], .xs = s[1], .y2 = p.y, .ws2 = s2[0], .xs2 = s2[1] };
++        return .{
++            .y = w.update.y,
++            .ws = s[0],
++            .xs = s[1],
++            .y2 = p.y,
++            .ws2 = s2[0],
++            .xs2 = s2[1],
++            .write_logit = w.conn.write_logit,
++            .retention_logit = w.conn.retention_logit,
++        };
+     }
+ };
+ 
+ /// The wide residual streams of one forward. A write is held back and fused into the next read, so the streams
+-/// are read once per write instead of twice. Nothing may read eng.streams or overwrite the held update buffer
+-/// between a write and the next read.
++/// are read once per write instead of twice. A read before an FFN may also apply its write without storing it,
++/// for the next read to apply again (readNormBeforeFfn). Nothing may read eng.streams, or overwrite a held or
++/// deferred update, before the read that consumes it.
++/// Fewest rows for which readNormBeforeFfn defers a write instead of storing it.
++const WIDE_DEFER_MIN_ROWS = 256;
++
+ pub const WideStreams = struct {
+     held: ?Write = null,
++    /// The write the last read applied without storing; the next read applies it again before held.
++    deferred: ?Write = null,
+     B: i32,
+ 
+     const Write = struct { update: Update, conn: WideConnWeights };
+ 
+-    /// A pending scale in update (and in update.plus) must survive until the next read, so no GEMM may quantize an
+-    /// input in between. The side lane's scales hold because its next fork comes after the next read.
++    /// A pending scale in update (and in update.plus) must survive until the read that consumes the write (the
++    /// next one, or the one after for a deferred write), so no GEMM may quantize into it in between. The side lane's
++    /// scales hold because its next fork comes after the next read.
+     pub fn write(self: *WideStreams, eng: anytype, update: Update, conn: WideConnWeights) !void {
+-        if (self.held) |w| try wideWrite(eng, w.update, w.conn, self.B);
++        if (self.held) |w| {
++            if (self.deferred) |d| try wideWrite(eng, d, self.B);
++            self.deferred = null;
++            try wideWrite(eng, w, self.B);
++        }
+         self.held = .{ .update = update, .conn = conn };
+     }
+ 
+     pub fn readNorm(self: *WideStreams, eng: anytype, r: NormRead) !void {
+-        const w = self.held orelse return wideReadNorm(eng, r, self.B);
+-        self.held = null;
+-        try wideWriteReadNorm(eng, w.update, w.conn, r, self.B);
++        try self.read(eng, r, null, .store);
+     }
+ 
+     pub fn readDualNorm(self: *WideStreams, eng: anytype, r0: NormRead, r1: NormRead) !void {
+-        const w = self.held orelse return wideReadDualNorm(eng, r0, r1, self.B);
++        try self.read(eng, r0, r1, .store);
++    }
++
++    /// readNorm when only an FFN block runs before the next read. A held write that outlives the FFN is applied
++    /// but not stored; the next read applies it again, through the same ml5_wide_write4 on the same streams and
++    /// update, before its own write. That saves storing the streams once.
++    /// Decode-sized batches store as before: their passes are launch-bound, and the second write costs more than
++    /// the store saves.
++    pub fn readNormBeforeFfn(self: *WideStreams, eng: anytype, r: NormRead) !void {
++        const outlives = if (self.held) |w| w.update.outlives_ffn else false;
++        const defer_ok = outlives and self.deferred == null and self.B >= WIDE_DEFER_MIN_ROWS;
++        try self.read(eng, r, null, if (defer_ok) .defer_held else .store);
++    }
++
++    /// readNorm for the last read of the forward. Nothing reads the streams after it (the next forward starts with
++    /// tf_ml5_embed_init_batch), so they are not stored.
++    pub fn readNormLast(self: *WideStreams, eng: anytype, r: NormRead) !void {
++        try self.read(eng, r, null, .discard);
++    }
++
++    const Store = enum { store, defer_held, discard };
++
++    fn read(self: *WideStreams, eng: anytype, r0: NormRead, r1: ?NormRead, mode: Store) !void {
++        const w0 = self.deferred orelse self.held;
++        const w1 = if (self.deferred != null) self.held else null;
++        try widePass(eng, w0, w1, mode == .store and w0 != null, r0, r1, self.B);
++        self.deferred = if (mode == .defer_held) self.held else null;
+         self.held = null;
+-        try wideWriteReadDualNorm(eng, w.update, w.conn, r0, r1, self.B);
+     }
+ };
+ 

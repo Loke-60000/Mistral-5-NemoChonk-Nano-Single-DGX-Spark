@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:20:00 +0100
+Subject: [PATCH 51/70] feature: decode FP4 in registers in the small-batch MoE
+ kernels
+
+---
+ zig/kernels/cuda/mistral5_ops.cu      | 31 +++++++++++++++------------
+ zig/kernels/cuda/mistral5_prefill.cuh |  6 +++---
+ 2 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index e5d4935d47..1b89fbf4bb 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -48,26 +48,29 @@ __device__ __forceinline__ float warp_allreduce_sum(float v) {
+   return v;
+ }
+ 
+-// OCP FP4 E2M1 lookup table (4-bit signed magnitude).
+-__device__ __forceinline__ float fp4_e2m1(uint32_t nib) {
+-  static constexpr float lut[16] = {
+-      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+-      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+-  };
+-  return lut[nib & 0xFu];
+-}
+-
+-// Packed MXFP4 byte (2 E2M1 nibbles) to BF16x2 times an E8M0 scale. The magnitude codes index two 8-byte
+-// register tables (low and high bytes of the BF16 values) through prmt, then the sign bits are ORed in. The bits
+-// match a 16-entry table lookup, without a memory access per nibble.
+-__device__ __forceinline__ uint32_t ml5_fp4x2_scaled_bf16(uint8_t packed, __nv_bfloat162 sc2) {
++// Packed MXFP4 byte (2 E2M1 nibbles, low nibble first) to the BF16x2 bit pattern of the two values. The magnitude
++// codes index two 8-byte register tables (low and high bytes of the BF16 values) through prmt, then the sign bits
++// are ORed in. Every E2M1 value is exact in BF16, so this matches a 16-entry table lookup (including -0.0) without
++// a memory access per nibble.
++__device__ __forceinline__ uint32_t ml5_fp4x2_bf16_bits(uint8_t packed) {
+   const uint32_t p = packed;
+   const uint32_t sel = p & 0x77u;
+   uint32_t lo, hi, raw;
+   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xc0800000u), "r"(0xc0804000u), "r"(sel));
+   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x3f3f3f00u), "r"(0x40404040u), "r"(sel));
+   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(raw) : "r"(lo), "r"(hi), "r"(0x5140u));
+-  raw |= (p * 0x01001000u) & 0x80008000u;
++  return raw | ((p * 0x01001000u) & 0x80008000u);
++}
++
++// The two E2M1 values of a packed byte as exact floats (BF16 widens to FP32 by a shift).
++__device__ __forceinline__ float2 ml5_fp4x2_f32(uint8_t packed) {
++  const uint32_t raw = ml5_fp4x2_bf16_bits(packed);
++  return make_float2(__uint_as_float(raw << 16), __uint_as_float(raw & 0xffff0000u));
++}
++
++// Packed MXFP4 byte to BF16x2 times an E8M0 scale.
++__device__ __forceinline__ uint32_t ml5_fp4x2_scaled_bf16(uint8_t packed, __nv_bfloat162 sc2) {
++  const uint32_t raw = ml5_fp4x2_bf16_bits(packed);
+   const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+   const __nv_bfloat162 prod = __hmul2(v, sc2);
+   return *reinterpret_cast<const uint32_t*>(&prod);
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index a157335244..be3f4fc4f8 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -27,10 +27,10 @@ __device__ __forceinline__ float ml5_dot_mxfp4_blk(
+     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xq);
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+-      const uint8_t p = pb[g * 4 + j];
++      const float2 wf = ml5_fp4x2_f32(pb[g * 4 + j]);
+       const float2 xf = __bfloat1622float2(xp[j]);
+-      acc = fmaf(fp4_e2m1(p & 0xFu), xf.x, acc);
+-      acc = fmaf(fp4_e2m1(p >> 4), xf.y, acc);
++      acc = fmaf(wf.x, xf.x, acc);
++      acc = fmaf(wf.y, xf.y, acc);
+     }
+   }
+   return acc * sc;

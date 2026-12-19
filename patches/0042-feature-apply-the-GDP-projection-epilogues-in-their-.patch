@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:05:00 +0100
+Subject: [PATCH 42/70] feature: apply the GDP projection epilogues in their
+ consumers
+
+On the parallel prefill path the q/k/v conv1d kernels and the gated norm now apply the pending FP8 dequant scales as they load, with the same rounding as the in-place epilogue, which no longer runs there. The three conv launches share one helper. A 24000-word prompt prefills in 4.89 s instead of 5.15 s. Greedy replies are unchanged.
+---
+ zig/kernels/cuda/mistral5_batch.cuh       |  7 +-
+ zig/kernels/cuda/mistral5_moe_tc.cuh      | 13 ++--
+ zig/kernels/cuda/mistral5_ops.cu          |  8 +++
+ zig/src/families/mistral5/cuda_engine.zig | 82 ++++++++++-------------
+ zig/src/families/mistral5/cuda_types.zig  | 12 +++-
+ 5 files changed, 69 insertions(+), 53 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_batch.cuh b/zig/kernels/cuda/mistral5_batch.cuh
+index 38ee9705e3..23b6fb72c2 100644
+--- a/zig/kernels/cuda/mistral5_batch.cuh
++++ b/zig/kernels/cuda/mistral5_batch.cuh
+@@ -122,10 +122,13 @@ __global__ void tf_ml5_gdp_log_decay_batch(
+   g_out[idx] = -expf(__bfloat162float(a_log[h])) * sp;
+ }
+ 
+-// Batched GDP Gated RMSNorm across B tokens (gridDim.x = n_groups, gridDim.y = B).
++// Batched GDP Gated RMSNorm across B tokens (gridDim.x = n_groups, gridDim.y = B). g_ws/g_xs: gate's pending
++// dequant scales (see ml5_load_scaled), or null.
+ __global__ void tf_ml5_gdp_gated_rms_norm_batch(
+     const __nv_bfloat16* __restrict__ X,
+     const __nv_bfloat16* __restrict__ gate,
++    const float* __restrict__ g_ws,
++    const float* __restrict__ g_xs,
+     const __nv_bfloat16* __restrict__ weight,
+     __nv_bfloat16* __restrict__ out,
+     int B, int n_groups, int group_size, float eps) {
+@@ -141,7 +144,7 @@ __global__ void tf_ml5_gdp_gated_rms_norm_batch(
+   const int base = row_off + w_off;
+   float sum_sq = 0.0f;
+   for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+-    float v = __bfloat162float(X[base + i]) * silu_f32(__bfloat162float(gate[base + i]));
++    float v = __bfloat162float(X[base + i]) * silu_f32(ml5_load_scaled(gate, g_ws, g_xs, b, w_off + i, n_groups * group_size));
+     y[i] = v;
+     sum_sq += v * v;
+   }
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index f50ef0e821..f1ab1a3191 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -326,9 +326,12 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_tc(
+                          d_num_tiles, top_weights, nullptr, out_f32, topk, N, K, 0.0f, 0.0f);
+ }
+ 
+-// Parallel 2D conv1d + SiLU for prefill (grid=((C+255)/256, (M+7)/8, 1), block=256): 10x faster than serial!
++// Parallel 2D conv1d + SiLU for prefill (grid=((C+255)/256, (M+7)/8, 1), block=256). x_ws/x_xs: X's pending
++// dequant scales (see ml5_load_scaled), or null.
+ __global__ void tf_ml5_gdp_conv1d_silu_prefill(
+     const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ x_ws,
++    const float* __restrict__ x_xs,
+     const __nv_bfloat16* __restrict__ states_pool,
+     const __nv_bfloat16* __restrict__ w,
+     __nv_bfloat16* __restrict__ out,
+@@ -348,14 +351,14 @@ __global__ void tf_ml5_gdp_conv1d_silu_prefill(
+ 
+   auto load_x = [&](int t) -> float {
+     if (t < 0) return __bfloat162float(__ldg(st + (t + 3)));
+-    return __bfloat162float(__ldg(X + (int64_t)t * C + c));
++    return ml5_load_scaled(X, x_ws, x_xs, t, c, C);
+   };
+   float s0 = load_x(t0 - 3);
+   float s1 = load_x(t0 - 2);
+   float s2 = load_x(t0 - 1);
+   const int t_end = (t0 + 8 < M) ? (t0 + 8) : M;
+   for (int t = t0; t < t_end; ++t) {
+-    const float cur = __bfloat162float(__ldg(X + (int64_t)t * C + c));
++    const float cur = ml5_load_scaled(X, x_ws, x_xs, t, c, C);
+     out[(int64_t)t * C + c] = __float2bfloat16(silu_f32(s0 * w0 + s1 * w1 + s2 * w2 + cur * w3));
+     s0 = s1; s1 = s2; s2 = cur;
+   }
+@@ -364,6 +367,8 @@ __global__ void tf_ml5_gdp_conv1d_silu_prefill(
+ // Updates conv1d shift-register state after parallel prefill (saves last 3 tokens of X[0..M-1]).
+ __global__ void tf_ml5_gdp_conv1d_save_state(
+     const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ x_ws,
++    const float* __restrict__ x_xs,
+     __nv_bfloat16* __restrict__ states_pool,
+     const int32_t* __restrict__ slot_ids,
+     int M, int C) {
+@@ -374,7 +379,7 @@ __global__ void tf_ml5_gdp_conv1d_save_state(
+   __nv_bfloat16* st = states_pool + ((int64_t)sl * C + c) * 3;
+   const __nv_bfloat16 old0 = st[0], old1 = st[1], old2 = st[2];
+   auto get_x = [&](int t) -> __nv_bfloat16 {
+-    if (t >= 0) return X[(int64_t)t * C + c];
++    if (t >= 0) return __float2bfloat16(ml5_load_scaled(X, x_ws, x_xs, t, c, C));
+     if (t == -1) return old2;
+     if (t == -2) return old1;
+     return old0;
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index d1326d492c..e5d4935d47 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -104,6 +104,14 @@ __device__ __forceinline__ float4 ml5_load_update4(const __nv_bfloat16* __restri
+   return u;
+ }
+ 
++// One element y[row, n] of a GEMM output with N columns, with its pending dequant epilogue applied as
++// ml5_load_update4 does. ws null: y is final.
++__device__ __forceinline__ float ml5_load_scaled(const __nv_bfloat16* __restrict__ y, const float* __restrict__ ws,
++                                                 const float* __restrict__ xs, int64_t row, int n, int N) {
++  const float v = __bfloat162float(__ldg(y + row * N + n));
++  return ws != nullptr ? __bfloat162float(__float2bfloat16(v * __ldg(ws + n) * __ldg(xs + row))) : v;
++}
++
+ // Writes this thread's part of one rms-normalized row, out = bf16(a * inv_rms * w). With q set, also the row's FP8
+ // copy and scale exactly as tf_ml5_quant_x_fp8_row computes them from out. red: 256 floats of shared scratch whose
+ // last reads came before this call.
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 4a3a714540..a80a591842 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -463,54 +463,19 @@ pub const Engine = struct {
+         const nh: i32 = @intCast(self.cfg.gdp.n_v_heads);
+         const nb: i32 = nh * @as(i32, @intCast(self.cfg.gdp.num_householder));
+ 
++        // The parallel path applies the projections' dequant epilogues as its kernels load them.
++        const parallel = n_seqs == 1 and steps_per_seq >= 32 and !write_snaps;
+         const x_in = types.Fp8Input.of(norm_q);
+-        try types.gemmFp8From(self, g.wq, self.norm_buf, x_in, self.gdp_q, B, q_dim, dim);
+-        try types.gemmFp8From(self, g.wk, self.norm_buf, x_in.again(), self.gdp_k, B, k_dim, dim);
+-        try types.gemmFp8From(self, g.wv, self.norm_buf, x_in.again(), self.gdp_v, B, v_dim, dim);
+-        try types.gemmFp8From(self, g.wo_gate, self.norm_buf, x_in.again(), self.gdp_gate, B, o_dim, dim);
++        const q_scale = try types.gemmFp8Deferred(self, g.wq, self.norm_buf, x_in, self.gdp_q, B, q_dim, dim);
++        const k_scale = try types.gemmFp8Deferred(self, g.wk, self.norm_buf, x_in.again(), self.gdp_k, B, k_dim, dim);
++        const v_scale = try types.gemmFp8Deferred(self, g.wv, self.norm_buf, x_in.again(), self.gdp_v, B, v_dim, dim);
++        const gate_scale = try types.gemmFp8Deferred(self, g.wo_gate, self.norm_buf, x_in.again(), self.gdp_gate, B, o_dim, dim);
+         try types.gemmBf16(self, g.w_decay, self.norm_buf, self.gdp_decay_logit, B, nh, dim);
+         try types.gemmBf16(self, g.w_beta, self.norm_buf, self.gdp_beta_logit, B, nb, dim);
+-        if (n_seqs == 1 and steps_per_seq >= 32 and !write_snaps) {
+-            const gy_m: u32 = @intCast(@divTrunc(B + 7, 8));
+-            {
+-                var px = self.gdp_q;
+-                var pst = gp.q_conv_pool;
+-                var pw = g.q_conv1d;
+-                var po = self.gdp_q_c;
+-                var psl = self.d_seq_slots;
+-                var pB = B;
+-                var pc = q_dim;
+-                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(q_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+-                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(q_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+-            }
+-            {
+-                var px = self.gdp_k;
+-                var pst = gp.k_conv_pool;
+-                var pw = g.k_conv1d;
+-                var po = self.gdp_k_c;
+-                var psl = self.d_seq_slots;
+-                var pB = B;
+-                var pc = k_dim;
+-                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(k_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+-                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(k_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+-            }
+-            {
+-                var px = self.gdp_v;
+-                var pst = gp.v_conv_pool;
+-                var pw = g.v_conv1d;
+-                var po = self.gdp_v_c;
+-                var psl = self.d_seq_slots;
+-                var pB = B;
+-                var pc = v_dim;
+-                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(v_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+-                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+-                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(v_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+-            }
++        if (parallel) {
++            try self.recordGdpConv(self.gdp_q, q_scale, gp.q_conv_pool, g.q_conv1d, self.gdp_q_c, B, q_dim);
++            try self.recordGdpConv(self.gdp_k, k_scale, gp.k_conv_pool, g.k_conv1d, self.gdp_k_c, B, k_dim);
++            try self.recordGdpConv(self.gdp_v, v_scale, gp.v_conv_pool, g.v_conv1d, self.gdp_v_c, B, v_dim);
+             {
+                 var pdl = self.gdp_decay_logit;
+                 var pal = g.a_log;
+@@ -539,16 +504,23 @@ pub const Engine = struct {
+             {
+                 var px = self.gdp_out;
+                 var pg = self.gdp_gate;
++                var gs = types.PendingScale.loadArgs(gate_scale);
+                 var pw = g.o_norm;
+                 var po = self.gdp_norm_out;
+                 var pB = B;
+                 var png = nh;
+                 var pgs: i32 = @intCast(self.cfg.gdp.v_head_dim);
+                 var peps: f32 = self.cfg.norm_eps;
+-                var args = [_]?*anyopaque{ &px, &pg, &pw, &po, &pB, &png, &pgs, &peps };
++                var args = [_]?*anyopaque{ &px, &pg, &gs[0], &gs[1], &pw, &po, &pB, &png, &pgs, &peps };
+                 try self.cuda.launchOn(self.stream, self.k.gdp_gated_rms_norm_batch, .{ @intCast(nh), @intCast(B), 1 }, .{ 64, 1, 1 }, (64 + 64) * 4, &args);
+             }
+         } else {
++            for ([_]struct { ?types.PendingScale, CUdeviceptr, i32 }{
++                .{ q_scale, self.gdp_q, q_dim },
++                .{ k_scale, self.gdp_k, k_dim },
++                .{ v_scale, self.gdp_v, v_dim },
++                .{ gate_scale, self.gdp_gate, o_dim },
++            }) |p| if (p[0]) |sc| try sc.apply(self, p[1], B, p[2]);
+             var ps = gp.s_pool;
+             var pqc = gp.q_conv_pool;
+             var pkc = gp.k_conv_pool;
+@@ -581,6 +553,24 @@ pub const Engine = struct {
+         return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, .quantize, self.mixer_out, B, dim, o_dim);
+     }
+ 
++    /// Causal conv1d + SiLU of one GDP projection over a prefill chunk, then the conv state update.
++    /// scale: x's pending dequant epilogue, applied as the kernels load x.
++    fn recordGdpConv(self: *Engine, x: CUdeviceptr, scale: ?types.PendingScale, state: CUdeviceptr, w: CUdeviceptr, out: CUdeviceptr, B: i32, C: i32) !void {
++        var px = x;
++        var xs = types.PendingScale.loadArgs(scale);
++        var pst = state;
++        var pw = w;
++        var po = out;
++        var psl = self.d_seq_slots;
++        var pB = B;
++        var pc = C;
++        const gx: u32 = @intCast(@divTrunc(C + 255, 256));
++        var a1 = [_]?*anyopaque{ &px, &xs[0], &xs[1], &pst, &pw, &po, &psl, &pB, &pc };
++        try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ gx, @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 256, 1, 1 }, 0, &a1);
++        var a2 = [_]?*anyopaque{ &px, &xs[0], &xs[1], &pst, &psl, &pB, &pc };
++        try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
++    }
++
+     /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
+     /// norm_q: norm_buf's FP8 copy, if its norm wrote one.
+     fn recordSparseMqa(self: *Engine, l: *const LayerWeights, B: i32, dim: i32, norm_q: ?types.QuantX) !?types.PendingScale {
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 513c310d6f..4edfbca7cc 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -603,6 +603,16 @@ pub const PendingScale = struct {
+         const tot2: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(@divTrunc(N, 2))));
+         try eng.cuda.launchOn(eng.stream, f, .{ (tot2 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, args[0 .. 5 + extra.len]);
+     }
++
++    /// Applies the scales to y in place, for consumers that read final BF16.
++    pub fn apply(self: PendingScale, eng: anytype, y: CUdeviceptr, B: i32, N: i32) !void {
++        try self.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
++    }
++
++    /// ws and xs as arguments of a kernel that applies them on load (ml5_load_scaled); zeros when y is final.
++    pub fn loadArgs(p: ?PendingScale) [2]CUdeviceptr {
++        return if (p) |s| .{ s.ws, s.xs } else .{ 0, 0 };
++    }
+ };
+ 
+ /// Rows quantized to FP8 for the cuBLAS path: fp8[row, k] with per-row scales, as tf_ml5_quant_x_fp8_row writes them.
+@@ -644,7 +654,7 @@ pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr
+ }
+ 
+ pub fn gemmFp8From(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+-    if (try gemmFp8Raw(eng, lin, x, input, y, B, N, K)) |s| try s.launch(eng, eng.k.epilogue_scale_bf16_inplace, y, B, N, &.{});
++    if (try gemmFp8Raw(eng, lin, x, input, y, B, N, K)) |s| try s.apply(eng, y, B, N);
+ }
+ 
+ /// gemmFp8 that leaves the dequant epilogue to the consumer: returns its scales when y still needs them.

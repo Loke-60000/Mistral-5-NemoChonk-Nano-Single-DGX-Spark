@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:00:00 +0100
+Subject: [PATCH 64/70] feature: read the next shard group on a thread while
+ the current one is copied to the GPU
+
+The host-to-GPU copies of one 256 MB group now run while the next group is read, so the load is close to the NVMe read time. Start-up 10.6 -> 9.6 s; replies byte-identical.
+---
+ zig/src/families/mistral5/cuda_types.zig | 65 ++++++++++++++++++++----
+ 1 file changed, 54 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index c59a0f51f4..6799b1ec37 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -426,8 +426,9 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+     const bf16_groups = try Bf16Groups.fromEnv();
+     var bf16_bytes: usize = 0;
+     defer if (bf16_bytes > 0) std.debug.print("M5_BF16: {d:.2} GiB of weights kept in BF16\n", .{@as(f64, @floatFromInt(bf16_bytes)) / (1 << 30)});
+-    var stage: []align(ShardFile.ALIGN) u8 = &.{};
+-    defer if (stage.len > 0) eng.a.free(stage);
++    // Two stages so the next group's read runs while this group's copies do.
++    var stages: [2][]align(ShardFile.ALIGN) u8 = .{ &.{}, &.{} };
++    defer for (stages) |st| if (st.len > 0) eng.a.free(st);
+     var gpu_stage: CUdeviceptr = 0;
+     var gpu_stage_cap: usize = 0;
+     defer if (gpu_stage != 0) eng.cuda.free(gpu_stage);
+@@ -469,23 +470,34 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+         }
+         std.mem.sort(ShardTensor, tensors.items, {}, ShardTensor.before);
+ 
++        var groups: std.ArrayList(ShardGroup) = .empty;
++        defer groups.deinit(eng.a);
+         var i: usize = 0;
+         while (i < tensors.items.len) {
+             const first = tensors.items[i].off;
+             var j = i + 1;
+             while (j < tensors.items.len and tensors.items[j].end() - first <= LOAD_CHUNK_BYTES) j += 1;
+-            const span: usize = @intCast(tensors.items[j - 1].end() - first);
+-            const need = ShardFile.bufferFor(data_base + first, span);
+-            if (stage.len < need) {
+-                if (stage.len > 0) eng.a.free(stage);
+-                stage = try eng.a.alignedAlloc(u8, .fromByteUnits(ShardFile.ALIGN), need);
++            try groups.append(eng.a, .{ .lo = i, .hi = j, .first = first, .span = @intCast(tensors.items[j - 1].end() - first) });
++            i = j;
++        }
++        if (groups.items.len == 0) continue;
++
++        var prefetch: ShardGroup.Read = .{ .shard = shard, .base = data_base };
++        try prefetch.start(eng.a, &stages[0], groups.items[0]);
++        prefetch.run();
++        for (groups.items, 0..) |g, gi| {
++            const chunk = try prefetch.result;
++            var reader: ?std.Thread = null;
++            if (gi + 1 < groups.items.len) {
++                try prefetch.start(eng.a, &stages[(gi + 1) % 2], groups.items[gi + 1]);
++                reader = try std.Thread.spawn(.{}, ShardGroup.Read.run, .{&prefetch});
+             }
+-            const chunk = try shard.read(stage, data_base + first, span);
++            defer if (reader) |r| r.join();
+ 
+-            for (tensors.items[i..j]) |t| {
++            for (tensors.items[g.lo..g.hi]) |t| {
+                 const name = t.name;
+                 const nbytes = t.len;
+-                const bytes = chunk[@intCast(t.off - first)..][0..nbytes];
++                const bytes = chunk[@intCast(t.off - g.first)..][0..nbytes];
+                 switch (t.dest) {
+                     .alloc_into => |slot_ptr| {
+                         const gpu = try eng.trackAlloc(nbytes);
+@@ -524,11 +536,42 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                     },
+                 }
+             }
+-            i = j;
+         }
+     }
+ }
+ 
++/// Tensors lo..hi of a shard, read with one call.
++const ShardGroup = struct {
++    lo: usize,
++    hi: usize,
++    first: u64,
++    span: usize,
++
++    const Read = struct {
++        shard: ShardFile,
++        base: u64,
++        buf: []align(ShardFile.ALIGN) u8 = &.{},
++        group: ShardGroup = undefined,
++        result: anyerror![]u8 = error.ShortRead,
++
++        /// Grows `stage` if needed; the caller must own it, so never the stage the last read filled.
++        fn start(self: *Read, a: std.mem.Allocator, stage: *[]align(ShardFile.ALIGN) u8, g: ShardGroup) !void {
++            const need = ShardFile.bufferFor(self.base + g.first, g.span);
++            if (stage.len < need) {
++                if (stage.len > 0) a.free(stage.*);
++                stage.* = &.{};
++                stage.* = try a.alignedAlloc(u8, .fromByteUnits(ShardFile.ALIGN), need);
++            }
++            self.buf = stage.*;
++            self.group = g;
++        }
++
++        fn run(self: *Read) void {
++            self.result = self.shard.read(self.buf, self.base + self.group.first, self.group.span);
++        }
++    };
++};
++
+ /// A shard opened for O_DIRECT reads. Buffered reads of an uncached shard run at about 1.9 GB/s on the GB10 and
+ /// direct ones at about 11 GB/s; they also keep the weights out of the page cache, which shares DRAM with the GPU.
+ /// Falls back to buffered reads where the filesystem refuses O_DIRECT.

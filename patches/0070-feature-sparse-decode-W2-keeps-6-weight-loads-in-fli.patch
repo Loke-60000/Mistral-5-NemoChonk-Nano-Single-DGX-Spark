@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:40:00 +0100
+Subject: [PATCH 70/70] feature: sparse decode W2 keeps 6 weight loads in
+ flight per warp instead of 4
+
+---
+ zig/kernels/cuda/mistral5_moe_sparse.cuh | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_sparse.cuh b/zig/kernels/cuda/mistral5_moe_sparse.cuh
+index 02f26a8efa..81a97c9cc5 100644
+--- a/zig/kernels/cuda/mistral5_moe_sparse.cuh
++++ b/zig/kernels/cuda/mistral5_moe_sparse.cuh
+@@ -9,6 +9,7 @@ constexpr int SP_K = 4096;           // expert hidden
+ constexpr int SP_NB = SP_K / 32;     // 128 blocks: lane L of w2_grouped owns blocks L, L+32, L+64, L+96
+ constexpr int SP_OUT = 8;            // outputs per thread (one 32-bit word of K-major codes)
+ constexpr int SP_WARPS = 8;          // warp w owns leaves r = 4w..4w+3 (bit-reversed lane order), a level-2 subtree
++constexpr int SP_BATCH = 6;          // weight loads in flight per warp; 4 or 8 measured up to 20% slower at 1-12 rows
+ 
+ __device__ __forceinline__ int bitrev5(int r) { return __brev(r) >> 27; }
+ 
+@@ -91,11 +92,11 @@ __global__ void __launch_bounds__(32 * ml5_w2_sparse::SP_WARPS) tf_ml5_mxfp4_moe
+         uint32_t bm = mask[blk];
+         const uint2 sw = __ldg(reinterpret_cast<const uint2*>(sk + (int64_t)blk * N));
+         while (bm) {
+-          int ks[4];
+-          uint32_t w[4];
++          int ks[ml5_w2_sparse::SP_BATCH];
++          uint32_t w[ml5_w2_sparse::SP_BATCH];
+           int nk = 0;
+ #pragma unroll
+-          for (int u = 0; u < 4; ++u) {
++          for (int u = 0; u < ml5_w2_sparse::SP_BATCH; ++u) {
+             if (bm) {
+               const int j = __ffs(bm) - 1;
+               bm &= bm - 1;
+@@ -106,10 +107,10 @@ __global__ void __launch_bounds__(32 * ml5_w2_sparse::SP_WARPS) tf_ml5_mxfp4_moe
+             }
+           }
+ #pragma unroll
+-          for (int u = 0; u < 4; ++u)
++          for (int u = 0; u < ml5_w2_sparse::SP_BATCH; ++u)
+             w[u] = ks[u] >= 0 ? __ldg(reinterpret_cast<const uint32_t*>(ck + (int64_t)ks[u] * (N / 2))) : 0u;
+ #pragma unroll
+-          for (int u = 0; u < 4; ++u) {
++          for (int u = 0; u < ml5_w2_sparse::SP_BATCH; ++u) {
+             if (u < nk) {
+               const float xv = xs[ks[u]];
+ #pragma unroll

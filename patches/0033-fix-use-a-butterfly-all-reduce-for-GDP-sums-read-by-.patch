@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:25:00 +0100
+Subject: [PATCH 33/70] fix: use a butterfly all-reduce for GDP sums read by
+ every lane
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh   |  8 +++-----
+ zig/kernels/cuda/mistral5_moe_tc.cuh |  8 ++++----
+ zig/kernels/cuda/mistral5_ops.cu     | 10 ++++++++++
+ 3 files changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index d2d703f558..8289779a9c 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -371,10 +371,9 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+         v4[i] = vec[lane * 4 + i];
+         ss = fmaf(v4[i], v4[i], ss);
+       }
+-      ss = warp_reduce_sum(ss);
++      ss = warp_allreduce_sum(ss);
+       float inv = rsqrtf(ss + 1e-6f);
+       if (warp == 0) inv *= rsqrtf((float)DK);
+-      inv = __shfl_sync(0xffffffffu, inv, 0);
+ #pragma unroll
+       for (int i = 0; i < 4; ++i) vec[lane * 4 + i] = v4[i] * inv;
+     }
+@@ -397,9 +396,8 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+         float pred = 0.0f;
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) pred = fmaf(s[j][i], kk[i], pred);
+-        pred = warp_reduce_sum(pred);
+-        float delta = bh * (vs[h * DV + warp * 4 + j] - pred);
+-        delta = __shfl_sync(0xffffffffu, delta, 0);
++        pred = warp_allreduce_sum(pred);
++        const float delta = bh * (vs[h * DV + warp * 4 + j] - pred);
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) s[j][i] = fmaf(delta, kk[i], s[j][i]);
+       }
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 97345080d9..79b9bf8d9d 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -457,8 +457,8 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+       {
+         const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&rq);
+         const float2 f0 = __bfloat1622float2(p2[0]), f1 = __bfloat1622float2(p2[1]);
+-        float ss = warp_reduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+-        float inv = __shfl_sync(0xffffffffu, rsqrtf(ss + 1e-6f) * rsqrtf((float)DK), 0);
++        const float ss = warp_allreduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
++        const float inv = rsqrtf(ss + 1e-6f) * rsqrtf((float)DK);
+         qs[warp][lane * 4 + 0] = f0.x * inv; qs[warp][lane * 4 + 1] = f0.y * inv;
+         qs[warp][lane * 4 + 2] = f1.x * inv; qs[warp][lane * 4 + 3] = f1.y * inv;
+       }
+@@ -466,8 +466,8 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+       for (int h = 0; h < HH; ++h) {
+         const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&rk[h]);
+         const float2 f0 = __bfloat1622float2(p2[0]), f1 = __bfloat1622float2(p2[1]);
+-        float ss = warp_reduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+-        float inv = __shfl_sync(0xffffffffu, rsqrtf(ss + 1e-6f), 0);
++        const float ss = warp_allreduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
++        const float inv = rsqrtf(ss + 1e-6f);
+         ks[warp][h][lane * 4 + 0] = f0.x * inv; ks[warp][h][lane * 4 + 1] = f0.y * inv;
+         ks[warp][h][lane * 4 + 2] = f1.x * inv; ks[warp][h][lane * 4 + 3] = f1.y * inv;
+         vs[warp][h][lane] = __bfloat162float(rv[h]);
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index fc5baaac6a..674919681a 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -38,6 +38,16 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
+   return v;
+ }
+ 
++// warp_reduce_sum's lane-0 result on every lane: at each level lane 0 adds the same operands in the same order,
++// and the partner lanes add the same pair swapped (a+b == b+a), so no broadcast is needed.
++__device__ __forceinline__ float warp_allreduce_sum(float v) {
++#pragma unroll
++  for (int off = 16; off > 0; off >>= 1) {
++    v += __shfl_xor_sync(0xffffffffu, v, off);
++  }
++  return v;
++}
++
+ // OCP FP4 E2M1 lookup table (4-bit signed magnitude).
+ __device__ __forceinline__ float fp4_e2m1(uint32_t nib) {
+   static constexpr float lut[16] = {

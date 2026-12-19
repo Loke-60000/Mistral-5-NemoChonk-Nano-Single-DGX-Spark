@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:50:00 +0100
+Subject: [PATCH 45/70] feature: launch the MTP draft steps as their own graph
+ before the verify graph
+
+Submitting the verify graph takes about 0.4 ms of host time, and the GPU waited for it at the start of many decode rounds. The draft steps now run from a small graph launched first, so the GPU works on them while the host submits the verify graph. The four graph captures share one helper. At one stream, GPU idle time in a 400-token decode drops from 60 to 16 ms and the run is 0.7% shorter with the same kernels. Greedy and sampled replies are unchanged.
+---
+ zig/src/families/mistral5/cuda_engine.zig | 64 +++++++++++------------
+ zig/src/families/mistral5/cuda_mtp.zig    |  1 +
+ 2 files changed, 33 insertions(+), 32 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index a80a591842..2dbd3391b0 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -87,6 +87,9 @@ pub const Engine = struct {
+     decode_graphs: []?cuda_api.CUgraphExec,
+     /// [depth - 1][streams - 1]
+     verify_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
++    /// The MTP draft steps that run before verify_graphs, in their own small graph: the GPU starts on them while the
++    /// host is still submitting the large verify graph (about 0.4 ms per launch).
++    draft_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
+     verify_sampled_graphs: [MTP_DEPTH][MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(@splat(null)),
+     mtp: mtp_mod.MtpRuntime = .{},
+     cublas: ?cublas_mod.CublasLt = null,
+@@ -265,6 +268,9 @@ pub const Engine = struct {
+         for (self.verify_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
++        for (self.draft_graphs) |row| for (row) |mg| if (mg) |g| {
++            _ = self.cuda.cuGraphExecDestroy(g);
++        };
+         if (self.mtp.snaps.len > 0) self.a.free(self.mtp.snaps);
+         if (self.mtp.backlog.count.len > 0) {
+             self.a.free(self.mtp.backlog.tids);
+@@ -310,45 +316,39 @@ pub const Engine = struct {
+ 
+     fn captureGraphs(self: *Engine) !void {
+         for (1..self.num_slots + 1) |bs| {
+-            try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-            try self.recordBatch(@intCast(bs), 1, false, true, false);
+-            var graph: cuda_api.CUgraph = undefined;
+-            try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
+-            defer _ = self.cuda.cuGraphDestroy(graph);
+-            var exec: cuda_api.CUgraphExec = undefined;
+-            try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
+-            self.decode_graphs[bs - 1] = exec;
++            self.decode_graphs[bs - 1] = try self.captureGraph(recordBatch, .{ self, @as(i32, @intCast(bs)), 1, false, true, false });
+         }
+         const max_vs = @min(@as(usize, self.num_slots), MAX_VERIFY_SEQS);
+         for (1..max_vs + 1) |ns| for (1..self.maxMtpDepth(ns) + 1) |depth| {
+-            try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-            // The MTP draft steps, the on-GPU advance and the (depth+1)-token base verify in one graph.
+-            for (0..depth) |d| {
+-                const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+-                const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+-                try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
+-                try mtp_mod.launchAdvanceStep(self, ns, d, depth + 1);
+-            }
+-            try self.recordBatch(@intCast(ns), @intCast(depth + 1), true, true, true);
+-            var graph: cuda_api.CUgraph = undefined;
+-            try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
+-            defer _ = self.cuda.cuGraphDestroy(graph);
+-            var exec: cuda_api.CUgraphExec = undefined;
+-            try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
+-            self.verify_graphs[depth - 1][ns - 1] = exec;
+-
++            self.draft_graphs[depth - 1][ns - 1] = try self.captureGraph(recordDrafts, .{ self, ns, depth });
++            self.verify_graphs[depth - 1][ns - 1] = try self.captureGraph(recordBatch, .{ self, @as(i32, @intCast(ns)), @as(i32, @intCast(depth + 1)), true, true, true });
+             // Sampled verify: the same base forward, writing full logits_buf rows for rejection sampling.
+-            try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+-            try self.recordBatch(@intCast(ns), @intCast(depth + 1), true, true, false);
+-            var sgraph: cuda_api.CUgraph = undefined;
+-            try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &sgraph));
+-            defer _ = self.cuda.cuGraphDestroy(sgraph);
+-            var sexec: cuda_api.CUgraphExec = undefined;
+-            try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&sexec, sgraph, 0));
+-            self.verify_sampled_graphs[depth - 1][ns - 1] = sexec;
++            self.verify_sampled_graphs[depth - 1][ns - 1] = try self.captureGraph(recordBatch, .{ self, @as(i32, @intCast(ns)), @as(i32, @intCast(depth + 1)), true, true, false });
+         };
+     }
+ 
++    /// Instantiates a graph of what record(args...) enqueues on the main stream.
++    fn captureGraph(self: *Engine, record: anytype, args: anytype) !cuda_api.CUgraphExec {
++        try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
++        try @call(.auto, record, args);
++        var graph: cuda_api.CUgraph = undefined;
++        try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
++        defer _ = self.cuda.cuGraphDestroy(graph);
++        var exec: cuda_api.CUgraphExec = undefined;
++        try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
++        return exec;
++    }
++
++    /// The MTP draft steps and their on-GPU advance before a (depth+1)-token greedy verify.
++    fn recordDrafts(self: *Engine, ns: usize, depth: usize) !void {
++        for (0..depth) |d| {
++            const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
++            const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
++            try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
++            try mtp_mod.launchAdvanceStep(self, ns, d, depth + 1);
++        }
++    }
++
+     fn findLayerByCkpt(self: *Engine, ckpt_idx: usize) ?*LayerWeights {
+         for (self.layers) |*l| {
+             if (l.spec.ckpt_index == ckpt_idx) return l;
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 1433235140..a1e696a40d 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -526,6 +526,7 @@ pub fn forwardMtpBatch(
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(v_slots[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(v_pos[0..total]), self.stream);
+ 
++    try cuda_api.check(self.cuda.cuGraphLaunch(self.draft_graphs[depth - 1][S - 1].?, self.stream));
+     try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_graphs[depth - 1][S - 1].?, self.stream));
+ 
+     var all_drafts: [MTP_DEPTH * MAX_VERIFY_SEQS]i32 = undefined;

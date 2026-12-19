@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:00:00 +0100
+Subject: [PATCH 67/70] feature: M5_W2_SPARSE=1 skips zero expert activations
+ in decode W2 through a K-major weight copy
+
+After the clamped ReLU^2 about 86% of expert activations are exactly zero (67-97% by layer). With W2 copied K-major at load, tf_ml5_mxfp4_moe_w2_sparse reads only the weight rows of nonzero activations and replays w2_grouped's arithmetic per output (lane fmaf chains in block order, then the warp tree in bit-reversed lane order), so every byte is unchanged: 16/16 hashes in both overlap modes, same accepted drafts. Decode greedy x1 49.0 -> 52.6, x2 78.3 -> 84.6, x4 114.3 -> 131.7, x8 173.7 -> 192.9 tok/s; sampled x8 141.5 -> 166.9. Costs about 24 GB (server 79 -> 103 GB) and 1.3 s of start-up, so it is opt-in.
+---
+ zig/kernels/cuda/mistral5_moe_sparse.cuh  | 160 ++++++++++++++++++++++
+ zig/kernels/cuda/mistral5_ops.cu          |   1 +
+ zig/src/families/mistral5/cuda_engine.zig |   8 ++
+ zig/src/families/mistral5/cuda_types.zig  |  37 ++++-
+ 4 files changed, 203 insertions(+), 3 deletions(-)
+ create mode 100644 zig/kernels/cuda/mistral5_moe_sparse.cuh
+
+diff --git a/zig/kernels/cuda/mistral5_moe_sparse.cuh b/zig/kernels/cuda/mistral5_moe_sparse.cuh
+new file mode 100644
+index 0000000000..02f26a8efa
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_moe_sparse.cuh
+@@ -0,0 +1,160 @@
++// Decode W2 with zero activations skipped. After the clamped ReLU^2 most expert activations are exactly zero (about
++// 86% on NemoChonk Nano), so with the weights laid out K-major (row k holds all N outputs) a zero activation skips a
++// whole weight row. The arithmetic replays tf_ml5_mxfp4_moe_w2_grouped's per output, so every byte matches it.
++#pragma once
++
++namespace ml5_w2_sparse {
++
++constexpr int SP_K = 4096;           // expert hidden
++constexpr int SP_NB = SP_K / 32;     // 128 blocks: lane L of w2_grouped owns blocks L, L+32, L+64, L+96
++constexpr int SP_OUT = 8;            // outputs per thread (one 32-bit word of K-major codes)
++constexpr int SP_WARPS = 8;          // warp w owns leaves r = 4w..4w+3 (bit-reversed lane order), a level-2 subtree
++
++__device__ __forceinline__ int bitrev5(int r) { return __brev(r) >> 27; }
++
++}  // namespace ml5_w2_sparse
++
++extern "C" {
++
++// MXFP4 codes [E][N][K/2] -> [E][K][N/2] and scales [E][N][K/32] -> [E][K/32][N]; one thread per K-major code byte
++// (scale bytes ride along on the first threads). Runs once at load.
++__global__ void tf_ml5_mxfp4_to_kmajor(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
++                                       uint8_t* __restrict__ codes_k, uint8_t* __restrict__ scales_k, int E, int N,
++                                       int K) {
++  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  const int64_t nb = (int64_t)E * K * (N / 2);
++  if (i < nb) {
++    const int e = i / ((int64_t)K * (N / 2));
++    const int k = (i / (N / 2)) % K;
++    const int n2 = i % (N / 2);
++    const uint8_t* rowa = codes + ((int64_t)e * N + 2 * n2) * (K / 2);
++    const uint8_t* rowb = rowa + K / 2;
++    const int sh = (k & 1) * 4;
++    const uint8_t lo = (rowa[k >> 1] >> sh) & 0xF, hi = (rowb[k >> 1] >> sh) & 0xF;
++    codes_k[i] = lo | (hi << 4);
++  }
++  const int64_t ns = (int64_t)E * (K / 32) * N;
++  if (i < ns) {
++    const int e = i / ((int64_t)(K / 32) * N);
++    const int b = (i / N) % (K / 32);
++    const int n = i % N;
++    scales_k[i] = scales[((int64_t)e * N + n) * (K / 32) + b];
++  }
++}
++
++// Same arguments as tf_ml5_mxfp4_moe_w2_grouped with K-major codes/scales. Grid (N / 256, max_tiles), 256 threads.
++// Per output it replays w2_grouped's arithmetic: each lane's fmaf chain over its blocks in order (zero activations
++// contribute exact zeros, so they are skipped), times the block scale, summed into the lane partial in block order,
++// then the warp_reduce_sum tree. Walking the lanes in bit-reversed order turns that tree into adjacent pairs: each
++// warp builds one 4-leaf subtree, then the 8 subtrees are paired in order.
++__global__ void __launch_bounds__(32 * ml5_w2_sparse::SP_WARPS) tf_ml5_mxfp4_moe_w2_sparse(
++    const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ codes_k, const uint8_t* __restrict__ scales_k,
++    const int32_t* __restrict__ sorted_tok, const int32_t* __restrict__ sorted_slot,
++    const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
++    const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles, float* __restrict__ part,
++    int topk, int N, int K) {
++  ML5_PDL_ENTRY();
++  const int tile = blockIdx.y;
++  if (tile >= d_num_tiles[0] || K != ml5_w2_sparse::SP_K) return;
++  __shared__ float xs[ml5_w2_sparse::SP_K];
++  __shared__ uint32_t mask[ml5_w2_sparse::SP_NB];
++  __shared__ float sub[ml5_w2_sparse::SP_WARPS][32][ml5_w2_sparse::SP_OUT + 1];
++  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++  const int n0 = (blockIdx.x * 32 + lane) * ml5_w2_sparse::SP_OUT;
++  const int e = tile_expert[tile], start = tile_start[tile], cnt = tile_cnt[tile];
++  const uint8_t* ck = codes_k + (int64_t)e * K * (N / 2) + n0 / 2;
++  const uint8_t* sk = scales_k + (int64_t)e * (K / 32) * N + n0;
++  for (int m = 0; m < cnt; ++m) {
++    const int pair = sorted_tok[start + m] * topk + sorted_slot[start + m];
++    const __nv_bfloat16* xr = inter + (int64_t)pair * K;
++    __syncthreads();
++    for (int blk = warp; blk < ml5_w2_sparse::SP_NB; blk += ml5_w2_sparse::SP_WARPS) {
++      const float v = __bfloat162float(xr[blk * 32 + lane]);
++      xs[blk * 32 + lane] = v;
++      const uint32_t bm = __ballot_sync(0xffffffffu, v != 0.0f);
++      if (lane == 0) mask[blk] = bm;
++    }
++    __syncthreads();
++    float lvl[3][ml5_w2_sparse::SP_OUT];
++#pragma unroll
++    for (int rr = 0; rr < 4; ++rr) {
++      const int L = ml5_w2_sparse::bitrev5(warp * 4 + rr);
++      float p[ml5_w2_sparse::SP_OUT];
++#pragma unroll
++      for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) p[o] = 0.0f;
++#pragma unroll
++      for (int q = 0; q < 4; ++q) {
++        const int blk = L + 32 * q;
++        float a[ml5_w2_sparse::SP_OUT];
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) a[o] = 0.0f;
++        uint32_t bm = mask[blk];
++        const uint2 sw = __ldg(reinterpret_cast<const uint2*>(sk + (int64_t)blk * N));
++        while (bm) {
++          int ks[4];
++          uint32_t w[4];
++          int nk = 0;
++#pragma unroll
++          for (int u = 0; u < 4; ++u) {
++            if (bm) {
++              const int j = __ffs(bm) - 1;
++              bm &= bm - 1;
++              ks[u] = blk * 32 + j;
++              ++nk;
++            } else {
++              ks[u] = -1;
++            }
++          }
++#pragma unroll
++          for (int u = 0; u < 4; ++u)
++            w[u] = ks[u] >= 0 ? __ldg(reinterpret_cast<const uint32_t*>(ck + (int64_t)ks[u] * (N / 2))) : 0u;
++#pragma unroll
++          for (int u = 0; u < 4; ++u) {
++            if (u < nk) {
++              const float xv = xs[ks[u]];
++#pragma unroll
++              for (int b = 0; b < 4; ++b) {
++                const float2 wf = ml5_fp4x2_f32((w[u] >> (8 * b)) & 0xFF);
++                a[2 * b] = fmaf(wf.x, xv, a[2 * b]);
++                a[2 * b + 1] = fmaf(wf.y, xv, a[2 * b + 1]);
++              }
++            }
++          }
++        }
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) {
++          const uint8_t sc = ((o < 4 ? sw.x : sw.y) >> (8 * (o & 3))) & 0xFF;
++          p[o] += a[o] * e8m0_to_f32(sc);
++        }
++      }
++      // 4-leaf subtree: leaves 0,1 -> lvl[1]; 2,3 -> then lvl[1] + that -> lvl[2]
++      if (rr == 0) {
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) lvl[0][o] = p[o];
++      } else if (rr == 1) {
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) lvl[1][o] = lvl[0][o] + p[o];
++      } else if (rr == 2) {
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) lvl[0][o] = p[o];
++      } else {
++#pragma unroll
++        for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) lvl[2][o] = lvl[1][o] + (lvl[0][o] + p[o]);
++      }
++    }
++#pragma unroll
++    for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) sub[warp][lane][o] = lvl[2][o];
++    __syncthreads();
++    if (warp == 0) {
++      float* out = part + (int64_t)pair * N + n0;
++#pragma unroll
++      for (int o = 0; o < ml5_w2_sparse::SP_OUT; ++o) {
++        const float s01 = sub[0][lane][o] + sub[1][lane][o], s23 = sub[2][lane][o] + sub[3][lane][o];
++        const float s45 = sub[4][lane][o] + sub[5][lane][o], s67 = sub[6][lane][o] + sub[7][lane][o];
++        out[o] = (s01 + s23) + (s45 + s67);
++      }
++    }
++  }
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 46e64b9419..1848a1c0a3 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -422,4 +422,5 @@ __global__ void tf_ml5_clamped_relu2(
+ #include "mistral5_prefill.cuh"
+ #include "mistral5_moe_tc.cuh"
+ #include "mistral5_moe_pf.cuh"
++#include "mistral5_moe_sparse.cuh"
+ #include "mistral5_mqa_tc.cuh"
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 489f448fc6..9d946c3131 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -245,6 +245,14 @@ pub const Engine = struct {
+         }
+         try mtp_mod.preallocExperts(&self);
+         try types.loadShards(&self, io, dir);
++        // M5_W2_SPARSE=1: decode W2 skips zero activations through a K-major copy of every expert W2 (about 24 GB more;
++        // same bytes out). The kernel is written for expert hidden 4096 and latent a multiple of 256.
++        if (std.c.getenv("M5_W2_SPARSE")) |v| if (v[0] == '1') {
++            if (hidden_e != 4096 or latent % 256 != 0) return error.UnsupportedSparseW2Shape;
++            for (self.layers) |*l| if (l.spec.ffn == .moe) try l.moe.addSparseW2(&self);
++            try self.mtp.w.moe.addSparseW2(&self);
++            try self.cuda.sync();
++        };
+         try types.allocRuntimeBuffers(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+         try mtp_mod.allocRuntime(&self);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 458f68bea3..5283e06f5c 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -89,6 +89,8 @@ pub const Kernels = struct {
+     router_topk_warp: CUfunction,
+     mxfp4_moe_w1_grouped: CUfunction,
+     mxfp4_moe_w2_grouped: CUfunction,
++    mxfp4_moe_w2_sparse: CUfunction,
++    mxfp4_to_kmajor: CUfunction,
+     moe_wsum_slots_bf16: CUfunction,
+     moe_build_tiles: CUfunction,
+     mxfp4_moe_w1_tc: CUfunction,
+@@ -143,6 +145,8 @@ pub const Kernels = struct {
+             .router_topk_warp = try c.getFn(mod, "tf_ml5_router_topk_warp"),
+             .mxfp4_moe_w1_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_grouped"),
+             .mxfp4_moe_w2_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_grouped"),
++            .mxfp4_moe_w2_sparse = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_sparse"),
++            .mxfp4_to_kmajor = try c.getFn(mod, "tf_ml5_mxfp4_to_kmajor"),
+             .moe_wsum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_wsum_slots_bf16"),
+             .moe_build_tiles = try c.getFn(mod, "tf_ml5_moe_build_tiles"),
+             .mxfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_tc"),
+@@ -223,6 +227,28 @@ pub const MoeWeights = struct {
+     w1_scales: CUdeviceptr = 0,
+     w2_codes: CUdeviceptr = 0,
+     w2_scales: CUdeviceptr = 0,
++    /// W2 laid out K-major for decode (M5_W2_SPARSE): a zero activation skips a whole weight row. 0 when off.
++    w2_codes_k: CUdeviceptr = 0,
++    w2_scales_k: CUdeviceptr = 0,
++
++    /// Builds the K-major W2 copy that tf_ml5_mxfp4_moe_w2_sparse reads.
++    pub fn addSparseW2(m: *MoeWeights, eng: anytype) !void {
++        const E: usize = eng.cfg.moe.num_experts;
++        const N: usize = eng.cfg.moe.expert_latent_dim;
++        const K: usize = eng.cfg.moe.expert_hidden_dim;
++        m.w2_codes_k = try eng.trackAlloc(E * K * (N / 2));
++        m.w2_scales_k = try eng.trackAlloc(E * (K / 32) * N);
++        var pc = m.w2_codes;
++        var ps = m.w2_scales;
++        var pck = m.w2_codes_k;
++        var psk = m.w2_scales_k;
++        var pe: i32 = @intCast(E);
++        var pn: i32 = @intCast(N);
++        var pk: i32 = @intCast(K);
++        var args = [_]?*anyopaque{ &pc, &ps, &pck, &psk, &pe, &pn, &pk };
++        const n_bytes = E * K * (N / 2);
++        try eng.cuda.launch(eng.k.mxfp4_to_kmajor, .{ @intCast((n_bytes + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
+ };
+ 
+ pub const LayerWeights = struct {
+@@ -1255,9 +1281,10 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_grouped, .{ @intCast(@divTrunc(hidden_e + 4 * W1_ROWS - 1, 4 * W1_ROWS)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
+             }
+             {
++                const sparse = m.w2_codes_k != 0;
+                 var px = self.moe_inter;
+-                var pc = m.w2_codes;
+-                var ps = m.w2_scales;
++                var pc = if (sparse) m.w2_codes_k else m.w2_codes;
++                var ps = if (sparse) m.w2_scales_k else m.w2_scales;
+                 var pst = self.moe_sorted_tok;
+                 var pss = self.moe_sorted_slot;
+                 var pte = self.moe_tile_expert;
+@@ -1269,7 +1296,11 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+                 var pn = latent;
+                 var pk = hidden_e;
+                 var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk };
+-                try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_grouped, .{ @intCast(@divTrunc(latent + 3, 4)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
++                if (sparse) {
++                    try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_sparse, .{ @intCast(@divExact(latent, 256)), max_t, 1 }, .{ 256, 1, 1 }, 0, &args);
++                } else {
++                    try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_grouped, .{ @intCast(@divTrunc(latent + 3, 4)), max_t, 1 }, .{ 128, 1, 1 }, 0, &args);
++                }
+             }
+             {
+                 var pin = self.moe_partials;

@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:15:00 +0100
+Subject: [PATCH 32/70] feature: drop broadcasts and batch output sums in GDP
+ prefill recurrence
+
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh | 95 ++++++++++++++++++----------
+ 1 file changed, 63 insertions(+), 32 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 88e564aaed..97345080d9 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -381,7 +381,11 @@ __global__ void tf_ml5_gdp_conv1d_save_state(
+   st[0] = n0; st[1] = n1; st[2] = n2;
+ }
+ 
+-// Fast 48-block (2 blocks/head, 256t) BT=8 smem-tiled + ILP-interleaved GDP prefill recurrence!
++// GDP prefill recurrence: 2 blocks per head (32 value rows each), 8-token smem tiles, 4 rows per warp.
++// The Householder row reductions use a xor butterfly: lane 0 adds the same operands in the same order as a
++// shfl_down tree and the other lanes add the same pairs (a+b == b+a), so every lane holds the sum without a
++// broadcast. Output reductions are batched through shared memory every 4 steps and keep the same tree.
++// The next tile's raw Q/K/V/decay/beta are fetched while the current one runs.
+ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     float* __restrict__ s_pool,
+     const __nv_bfloat16* __restrict__ Q_c,
+@@ -411,6 +415,9 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+   __shared__ float vs[BT][HH][32];
+   __shared__ float s_beta[BT][HH];
+   __shared__ float s_decay[BT];
++  // Per warp, output partials of 4 steps x 4 rows (slot = step * 4 + row) from each lane, 16-byte chunks
++  // swizzled by slot so both the per-lane stores and the per-slot float4 reads are bank-conflict free.
++  __shared__ __align__(16) float ap[8][16][32];
+ 
+   const int64_t s_base = ((int64_t)sl * n_heads + hd) * DV * DK;
+   float s[4][4];
+@@ -426,44 +433,54 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+   const int v_dim = n_heads * HH * DV;
+   const int o_dim = n_heads * DV;
+ 
++  uint2 rq, rk[HH];
++  __nv_bfloat16 rv[HH], rb[HH];
++  float rg = 0.0f;
++  auto fetch = [&](int step) {
++    rq = __ldg(reinterpret_cast<const uint2*>(Q_c + (int64_t)step * q_dim + hd * DK) + lane);
++#pragma unroll
++    for (int h = 0; h < HH; ++h) {
++      rk[h] = __ldg(reinterpret_cast<const uint2*>(K_c + (int64_t)step * k_dim + (hd * HH + h) * DK) + lane);
++      rv[h] = __ldg(V_c + (int64_t)step * v_dim + (hd * HH + h) * DV + half * 32 + lane);
++    }
++    if (lane == 0) {
++      rg = G_in[(int64_t)step * n_heads + hd];
++#pragma unroll
++      for (int h = 0; h < HH; ++h) rb[h] = Beta_in[((int64_t)step * n_heads + hd) * HH + h];
++    }
++  };
++  if (warp < M) fetch(warp);
++
+   for (int t0 = 0; t0 < M; t0 += BT) {
+     const int nt = (M - t0 < BT) ? (M - t0) : BT;
+-    // All 8 warps cooperatively load + L2-norm BT=8 tokens of Q & K (1 warp per token!) + V/decay/beta!
+     if (warp < nt) {
+-      const int step = t0 + warp;
+-      // Load & L2-norm Q[step]
+       {
+-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(Q_c + (int64_t)step * q_dim + hd * DK) + lane);
+-        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
++        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&rq);
+         const float2 f0 = __bfloat1622float2(p2[0]), f1 = __bfloat1622float2(p2[1]);
+         float ss = warp_reduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+         float inv = __shfl_sync(0xffffffffu, rsqrtf(ss + 1e-6f) * rsqrtf((float)DK), 0);
+         qs[warp][lane * 4 + 0] = f0.x * inv; qs[warp][lane * 4 + 1] = f0.y * inv;
+         qs[warp][lane * 4 + 2] = f1.x * inv; qs[warp][lane * 4 + 3] = f1.y * inv;
+       }
+-      // Load & L2-norm K[step][0..2] + load V[step][0..2]
+ #pragma unroll
+       for (int h = 0; h < HH; ++h) {
+-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(K_c + (int64_t)step * k_dim + (hd * HH + h) * DK) + lane);
+-        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
++        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&rk[h]);
+         const float2 f0 = __bfloat1622float2(p2[0]), f1 = __bfloat1622float2(p2[1]);
+         float ss = warp_reduce_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+         float inv = __shfl_sync(0xffffffffu, rsqrtf(ss + 1e-6f), 0);
+         ks[warp][h][lane * 4 + 0] = f0.x * inv; ks[warp][h][lane * 4 + 1] = f0.y * inv;
+         ks[warp][h][lane * 4 + 2] = f1.x * inv; ks[warp][h][lane * 4 + 3] = f1.y * inv;
+-        vs[warp][h][lane] = __bfloat162float(__ldg(V_c + (int64_t)step * v_dim + (hd * HH + h) * DV + half * 32 + lane));
++        vs[warp][h][lane] = __bfloat162float(rv[h]);
+       }
+       if (lane == 0) {
+-        s_decay[warp] = expf(G_in[(int64_t)step * n_heads + hd]);
++        s_decay[warp] = expf(rg);
+ #pragma unroll
+-        for (int h = 0; h < HH; ++h) {
+-          s_beta[warp][h] = sigmoid_f32(__bfloat162float(Beta_in[((int64_t)step * n_heads + hd) * HH + h]));
+-        }
++        for (int h = 0; h < HH; ++h) s_beta[warp][h] = sigmoid_f32(__bfloat162float(rb[h]));
+       }
+     }
+     __syncthreads();
++    if (t0 + BT + warp < M) fetch(t0 + BT + warp);
+ 
+-    // Run BT=8 steps back-to-back with ZERO barriers and 4-row ILP-interleaved reductions!
+     for (int bi = 0; bi < nt; ++bi) {
+       const float dec = s_decay[bi];
+ #pragma unroll
+@@ -482,15 +499,15 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+         float p3 = s[3][0] * k0 + s[3][1] * k1 + s[3][2] * k2 + s[3][3] * k3;
+ #pragma unroll
+         for (int off = 16; off > 0; off >>= 1) {
+-          p0 += __shfl_down_sync(0xffffffffu, p0, off);
+-          p1 += __shfl_down_sync(0xffffffffu, p1, off);
+-          p2 += __shfl_down_sync(0xffffffffu, p2, off);
+-          p3 += __shfl_down_sync(0xffffffffu, p3, off);
++          p0 += __shfl_xor_sync(0xffffffffu, p0, off);
++          p1 += __shfl_xor_sync(0xffffffffu, p1, off);
++          p2 += __shfl_xor_sync(0xffffffffu, p2, off);
++          p3 += __shfl_xor_sync(0xffffffffu, p3, off);
+         }
+-        const float d0 = __shfl_sync(0xffffffffu, bh * (vs[bi][h][warp * 4 + 0] - p0), 0);
+-        const float d1 = __shfl_sync(0xffffffffu, bh * (vs[bi][h][warp * 4 + 1] - p1), 0);
+-        const float d2 = __shfl_sync(0xffffffffu, bh * (vs[bi][h][warp * 4 + 2] - p2), 0);
+-        const float d3 = __shfl_sync(0xffffffffu, bh * (vs[bi][h][warp * 4 + 3] - p3), 0);
++        const float d0 = bh * (vs[bi][h][warp * 4 + 0] - p0);
++        const float d1 = bh * (vs[bi][h][warp * 4 + 1] - p1);
++        const float d2 = bh * (vs[bi][h][warp * 4 + 2] - p2);
++        const float d3 = bh * (vs[bi][h][warp * 4 + 3] - p3);
+         s[0][0] = fmaf(d0, k0, s[0][0]); s[0][1] = fmaf(d0, k1, s[0][1]); s[0][2] = fmaf(d0, k2, s[0][2]); s[0][3] = fmaf(d0, k3, s[0][3]);
+         s[1][0] = fmaf(d1, k0, s[1][0]); s[1][1] = fmaf(d1, k1, s[1][1]); s[1][2] = fmaf(d1, k2, s[1][2]); s[1][3] = fmaf(d1, k3, s[1][3]);
+         s[2][0] = fmaf(d2, k0, s[2][0]); s[2][1] = fmaf(d2, k1, s[2][1]); s[2][2] = fmaf(d2, k2, s[2][2]); s[2][3] = fmaf(d2, k3, s[2][3]);
+@@ -503,17 +520,31 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+       float a1 = s[1][0] * q0 + s[1][1] * q1 + s[1][2] * q2 + s[1][3] * q3;
+       float a2 = s[2][0] * q0 + s[2][1] * q1 + s[2][2] * q2 + s[2][3] * q3;
+       float a3 = s[3][0] * q0 + s[3][1] * q1 + s[3][2] * q2 + s[3][3] * q3;
++float* apw = &ap[warp][0][0];
++      const float a[4] = {a0, a1, a2, a3};
+ #pragma unroll
+-      for (int off = 16; off > 0; off >>= 1) {
+-        a0 += __shfl_down_sync(0xffffffffu, a0, off);
+-        a1 += __shfl_down_sync(0xffffffffu, a1, off);
+-        a2 += __shfl_down_sync(0xffffffffu, a2, off);
+-        a3 += __shfl_down_sync(0xffffffffu, a3, off);
++      for (int j = 0; j < 4; ++j) {
++        const int slot = (bi & 3) * 4 + j;
++        apw[slot * 32 + (((lane >> 2) ^ (slot & 7)) << 2) + (lane & 3)] = a[j];
+       }
+-      if (lane == 0) {
+-        __nv_bfloat16* dst = out + (int64_t)(t0 + bi) * o_dim + hd * DV + dv_base;
+-        dst[0] = __float2bfloat16(a0); dst[1] = __float2bfloat16(a1);
+-        dst[2] = __float2bfloat16(a2); dst[3] = __float2bfloat16(a3);
++      if ((bi & 3) == 3 || bi == nt - 1) {
++        __syncwarp();
++        if (lane < ((bi & 3) + 1) * 4) {
++          // The shfl_down tree of lane 0, element for element.
++          float v[32];
++#pragma unroll
++          for (int c = 0; c < 8; ++c) {
++            const float4 f = *reinterpret_cast<const float4*>(&apw[lane * 32 + ((c ^ (lane & 7)) << 2)]);
++            v[c * 4 + 0] = f.x; v[c * 4 + 1] = f.y; v[c * 4 + 2] = f.z; v[c * 4 + 3] = f.w;
++          }
++#pragma unroll
++          for (int off = 16; off > 0; off >>= 1)
++#pragma unroll
++            for (int e = 0; e < off; ++e) v[e] = v[e] + v[e + off];
++          const int step = t0 + (bi & ~3) + (lane >> 2);
++          out[(int64_t)step * o_dim + hd * DV + dv_base + (lane & 3)] = __float2bfloat16(v[0]);
++        }
++        __syncwarp();
+       }
+     }
+     __syncthreads();

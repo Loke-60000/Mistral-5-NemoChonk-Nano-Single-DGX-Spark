@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:30:00 +0100
+Subject: [PATCH 48/70] feature: warm up the engine with a throwaway prefill at
+ start-up
+
+The first request paid about 0.5 s of CUDA and cuBLAS first-use setup (1500 words: 1.025 s cold, 0.51 s warm). Start-up now runs one 4096-token prefill on slot 0, then resets the slot and drops it from the prefix cache. First request 0.531 s; same bytes on all 16 hash cases.
+---
+ zig/src/families/mistral5/cuda_engine.zig | 12 ++++++++++++
+ zig/src/families/mistral5/server.zig      |  1 +
+ 2 files changed, 13 insertions(+)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 96d730cd29..c0c9c2ecc8 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -27,6 +27,8 @@ pub const MAX_VERIFY_SEQS = mtp_mod.MAX_VERIFY_SEQS;
+ 
+ /// Prefill chunks from this many rows run the routed experts on the side lane.
+ const MOE_OVERLAP_MIN_ROWS = 512;
++/// Prompt length of the start-up warm-up prefill: past the 2048-token sparse-attention window.
++const WARMUP_TOKENS = 4096;
+ 
+ /// A second stream for the routed experts of a MoE layer. They read only the shortcut read of the wide streams, so
+ /// they run while the mixer and the shared expert run on the main stream; the GDP recurrence alone leaves most of
+@@ -302,6 +304,16 @@ pub const Engine = struct {
+         self.* = undefined;
+     }
+ 
++    /// Runs one throwaway prefill, longer than the sparse-attention window, so the first request doesn't pay for
++    /// the CUDA and cuBLAS first-use setup (about 0.5 s). Slot 0 is reset and left out of the prefix cache.
++    pub fn warmUp(self: *Engine) !void {
++        var tokens: [WARMUP_TOKENS]u32 = undefined;
++        for (&tokens, 0..) |*t, i| t.* = @intCast(1000 + i % 1000);
++        _ = try self.forwardPrefill(0, &tokens, 0.0, 1.0, null);
++        self.prefix.invalidateSlot(0);
++        try self.resetSlot(0);
++    }
++
+     pub fn resetState(self: *Engine) !void {
+         for (0..self.num_slots) |s| try self.resetSlot(s);
+     }
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index dd9aa35689..37db778679 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
+         eng.mtp_seqs = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidMtpSeqs;
+         if (eng.mtp_seqs < 1 or eng.mtp_seqs > engine_mod.MAX_VERIFY_SEQS) return error.InvalidMtpSeqs;
+     }
++    try eng.warmUp();
+     const t1 = std.Io.Clock.awake.now(io);
+     const load_s = @as(f64, @floatFromInt(t1.nanoseconds - t0.nanoseconds)) / 1e9;
+     std.debug.print("Mistral 5 ready in {d:.2}s on port {d} (max_seq={d}, slots={d})\n", .{ load_s, port, max_seq, num_slots });

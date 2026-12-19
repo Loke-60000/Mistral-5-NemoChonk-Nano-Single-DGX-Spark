@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:55:00 +0100
+Subject: [PATCH 18/70] feature: programmatic dependent launch for every decode
+ kernel
+
+---
+ zig/kernels/cuda/mistral5_batch.cuh       | 12 +++++++
+ zig/kernels/cuda/mistral5_fast.cuh        | 19 ++++++++--
+ zig/kernels/cuda/mistral5_moe.cuh         | 11 ++++++
+ zig/kernels/cuda/mistral5_moe_tc.cuh      |  6 ++++
+ zig/kernels/cuda/mistral5_mqa_tc.cuh      |  1 +
+ zig/kernels/cuda/mistral5_ops.cu          | 23 ++++++++++++
+ zig/kernels/cuda/mistral5_prefill.cuh     |  9 +++++
+ zig/src/families/mistral5/cuda_api.zig    | 43 +++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_engine.zig |  1 +
+ 9 files changed, 123 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_batch.cuh b/zig/kernels/cuda/mistral5_batch.cuh
+index c1641ed9f5..8bddb846f0 100644
+--- a/zig/kernels/cuda/mistral5_batch.cuh
++++ b/zig/kernels/cuda/mistral5_batch.cuh
+@@ -9,6 +9,7 @@ __global__ void tf_ml5_embed_init_batch(
+     float* __restrict__ streams,
+     const int32_t* __restrict__ d_token_ids,
+     int B, int num_res, int dim) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.y;
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (b >= B || c >= dim) return;
+@@ -25,6 +26,7 @@ __global__ void tf_ml5_fp8_gemm_batch(
+     const __nv_bfloat16* __restrict__ X,
+     __nv_bfloat16* __restrict__ Y,
+     int B, int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -81,6 +83,7 @@ __global__ void tf_ml5_bf16_gemm_batch(
+     const __nv_bfloat16* __restrict__ X,
+     __nv_bfloat16* __restrict__ Y,
+     int B, int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -124,6 +127,7 @@ __global__ void tf_ml5_bf16_gemm_batch_f32out(
+     const __nv_bfloat16* __restrict__ X,
+     float* __restrict__ Y,
+     int B, int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -169,6 +173,7 @@ __global__ void tf_ml5_mxfp4_moe_w1_relu2_batch(
+     const int32_t* __restrict__ top_ids,
+     __nv_bfloat16* __restrict__ inter,
+     int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.z;
+   const int slot = blockIdx.y;
+   if (b >= B || slot >= topk) return;
+@@ -212,6 +217,7 @@ __global__ void tf_ml5_mxfp4_moe_w2_accum_batch(
+     const float* __restrict__ top_weights,
+     __nv_bfloat16* __restrict__ out,
+     int B, int N, int K, int topk) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.y;
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+@@ -253,6 +259,7 @@ __global__ void tf_ml5_gdp_conv1d_silu_batch(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids,
+     int B, int C, int is_prefill) {
++  ML5_PDL_ENTRY();
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (c >= C) return;
+   const __nv_bfloat16* wc = w + (int64_t)c * 4;
+@@ -301,6 +308,7 @@ __global__ void tf_ml5_gdp_log_decay_batch(
+     const __nv_bfloat16* __restrict__ dt_bias,
+     float* __restrict__ g_out,
+     int B, int n_heads) {
++  ML5_PDL_ENTRY();
+   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+   if (idx >= B * n_heads) return;
+   const int h = idx % n_heads;
+@@ -320,6 +328,7 @@ __global__ void tf_ml5_gdp_step_batch(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids,
+     int B, int n_heads, int qk_dim, int v_dim, int num_h, int is_prefill) {
++  ML5_PDL_ENTRY();
+   const int hd = blockIdx.x;
+   const int bi = is_prefill ? 0 : blockIdx.y;
+   if (hd >= n_heads || (!is_prefill && bi >= B)) return;
+@@ -404,6 +413,7 @@ __global__ void tf_ml5_gdp_gated_rms_norm_batch(
+     const __nv_bfloat16* __restrict__ weight,
+     __nv_bfloat16* __restrict__ out,
+     int B, int n_groups, int group_size, float eps) {
++  ML5_PDL_ENTRY();
+   const int g = blockIdx.x;
+   const int b = blockIdx.y;
+   if (g >= n_groups || b >= B) return;
+@@ -442,6 +452,7 @@ __global__ void tf_ml5_kv_write_fp8_batch(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int head_dim) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   const int sl = slot_ids[b];
+@@ -488,6 +499,7 @@ __global__ void tf_ml5_sparse_mqa_fp8_batch(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk, float scale) {
++  ML5_PDL_ENTRY();
+   const int h = blockIdx.x;
+   const int b = blockIdx.y;
+   if (h >= n_heads || b >= B) return;
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 12d3ce765a..b75e7791f3 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -10,15 +10,20 @@ __global__ void tf_ml5_fp8_gemm_n2(
+     const __nv_bfloat16* __restrict__ X,
+     __nv_bfloat16* __restrict__ Y,
+     int B, int N, int K) {
++  ML5_PDL_LAUNCH_NEXT();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+   const int b0 = blockIdx.y * 8;
++  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
++  const int k16 = K >> 4;
++  // The weights don't depend on the previous kernel: start pulling this warp's row into L2 while it finishes.
++  if (row < N)
++    for (int i = lane; i < k16; i += 32) asm volatile("prefetch.global.L2 [%0];" ::"l"(w_row + i));
++  ML5_PDL_WAIT();
+   if (row >= N || b0 >= B) return;
+   const int nb = (B - b0 < 8) ? (B - b0) : 8;
+ 
+-  const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
+-  const int k16 = K >> 4;
+   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
+   for (int i = lane; i < k16; i += 32) {
+@@ -66,6 +71,7 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
+     float* __restrict__ part_vals,
+     int32_t* __restrict__ part_ids,
+     int B, int V, int K, int num_parts) {
++  ML5_PDL_ENTRY();
+   const int part = blockIdx.x;
+   const int b0 = blockIdx.y * 8;
+   if (part >= num_parts || b0 >= B) return;
+@@ -155,6 +161,7 @@ __global__ void __launch_bounds__(128) tf_ml5_argmax_bf16_part(
+     float* __restrict__ part_vals,
+     int32_t* __restrict__ part_ids,
+     int V, int num_parts) {
++  ML5_PDL_ENTRY();
+   const int part = blockIdx.x;
+   const int b = blockIdx.y;
+   const int per = V / num_parts;
+@@ -196,6 +203,7 @@ __global__ void tf_ml5_argmax_reduce(
+     const int32_t* __restrict__ part_ids,
+     int32_t* __restrict__ out_ids,
+     int B, int num_parts) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   __shared__ float sv[256];
+@@ -244,6 +252,7 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids,
+     int n_seqs, int steps_per_seq, int n_heads, float eps) {
++  ML5_PDL_ENTRY();
+   constexpr int DK = 128;
+   constexpr int DV = 64;
+   constexpr int HH = 3;
+@@ -466,6 +475,7 @@ __global__ void tf_ml5_mtp_prep_input(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ token_ids,
+     int B, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   extern __shared__ float smem[];
+@@ -506,6 +516,7 @@ __global__ void tf_ml5_add_rms_norm(
+     const __nv_bfloat16* __restrict__ w,
+     __nv_bfloat16* __restrict__ out,
+     int B, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   extern __shared__ float red[];
+@@ -544,6 +555,7 @@ struct Ml5Rollback {
+ // grid = (n_heads * 64 * 128 / 256, layers, streams), block = 256.
+ __global__ void tf_ml5_gdp_rollback(const unsigned long long* __restrict__ tbl, Ml5Rollback jobs, int steps_per_seq,
+                                     int n_heads) {
++  ML5_PDL_ENTRY();
+   const unsigned long long* p = tbl + blockIdx.y * 8;
+   float* s_pool = reinterpret_cast<float*>(p[0]);
+   __nv_bfloat16* q_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[1]);
+@@ -574,6 +586,7 @@ __global__ void tf_ml5_mtp_advance_step(
+     int32_t* __restrict__ verify_tids,
+     int32_t* __restrict__ all_drafts,
+     int S, int step_idx, int verify_k) {
++  ML5_PDL_ENTRY();
+   const int i = threadIdx.x;
+   if (i >= S) return;
+   const int32_t tok = draft_out[i];
+@@ -585,6 +598,7 @@ __global__ void tf_ml5_mtp_advance_step(
+ 
+ // Draft head over a token subset: subset index -> vocabulary id, in place.
+ __global__ void tf_ml5_map_ids(const int32_t* __restrict__ ids, int32_t* __restrict__ x, int B) {
++  ML5_PDL_ENTRY();
+   const int i = blockIdx.x * blockDim.x + threadIdx.x;
+   if (i < B) x[i] = ids[x[i]];
+ }
+@@ -592,6 +606,7 @@ __global__ void tf_ml5_map_ids(const int32_t* __restrict__ ids, int32_t* __restr
+ // Subset logits [B, n] into full-vocabulary rows [B, V] whose other entries stay -inf (grid.y = B).
+ __global__ void tf_ml5_scatter_bf16(const __nv_bfloat16* __restrict__ sub, const int32_t* __restrict__ ids,
+                                     __nv_bfloat16* __restrict__ full, int n, int V) {
++  ML5_PDL_ENTRY();
+   const int i = blockIdx.x * blockDim.x + threadIdx.x;
+   const int b = blockIdx.y;
+   if (i < n) full[(int64_t)b * V + ids[i]] = sub[(int64_t)b * n + i];
+diff --git a/zig/kernels/cuda/mistral5_moe.cuh b/zig/kernels/cuda/mistral5_moe.cuh
+index e3c60f8c63..6c78a05c41 100644
+--- a/zig/kernels/cuda/mistral5_moe.cuh
++++ b/zig/kernels/cuda/mistral5_moe.cuh
+@@ -9,6 +9,7 @@ __global__ void tf_ml5_quantize_bf16_to_fp8(
+     uint8_t* __restrict__ dst,
+     float* __restrict__ row_scales,
+     int N, int K) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= N) return;
+   __shared__ float smax[256];
+@@ -44,6 +45,7 @@ __global__ void tf_ml5_fp8_gemv(
+     const __nv_bfloat16* __restrict__ x,
+     __nv_bfloat16* __restrict__ y,
+     int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -87,6 +89,7 @@ __global__ void tf_ml5_bf16_gemv(
+     const __nv_bfloat16* __restrict__ x,
+     __nv_bfloat16* __restrict__ y,
+     int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -119,6 +122,7 @@ __global__ void tf_ml5_bf16_gemv_f32out(
+     const __nv_bfloat16* __restrict__ x,
+     float* __restrict__ y,
+     int N, int K) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -152,6 +156,7 @@ __global__ void tf_ml5_router_topk(
+     int32_t* __restrict__ top_ids,
+     float* __restrict__ top_weights,
+     int rows, int E, int topk, float routed_scale) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   const int lane = threadIdx.x;
+@@ -218,6 +223,7 @@ __global__ void tf_ml5_mxfp4_moe_w1_relu2(
+     const int32_t* __restrict__ top_ids,
+     __nv_bfloat16* __restrict__ inter,
+     int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
+   const int slot = blockIdx.y;
+   const int e = top_ids[slot];
+   if (e < 0) return;
+@@ -259,6 +265,7 @@ __global__ void tf_ml5_mxfp4_moe_w2_accum(
+     const float* __restrict__ top_weights,
+     __nv_bfloat16* __restrict__ out,
+     int N, int K, int topk) {
++  ML5_PDL_ENTRY();
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+   const int row = blockIdx.x * 4 + warp_id;
+@@ -304,6 +311,7 @@ __global__ void tf_ml5_kv_write_fp8_indirect(
+     float* __restrict__ k_idx_scale,
+     const int32_t* __restrict__ d_meta,
+     int head_dim, int idx_dim) {
++  ML5_PDL_ENTRY();
+   const int pos = d_meta[1];
+   const int tid = threadIdx.x;
+   __shared__ float sk[256];
+@@ -356,6 +364,7 @@ __global__ void tf_ml5_sparse_mqa_decode_fp8_indirect(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ d_meta,
+     int n_heads, int head_dim, int topk, float scale) {
++  ML5_PDL_ENTRY();
+   const int h = blockIdx.x;
+   if (h >= n_heads) return;
+   const int d = threadIdx.x;
+@@ -408,6 +417,7 @@ __global__ void tf_ml5_add_bf16(
+     const __nv_bfloat16* __restrict__ b,
+     __nv_bfloat16* __restrict__ out,
+     int64_t n) {
++  ML5_PDL_ENTRY();
+   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= n) return;
+   out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
+@@ -418,6 +428,7 @@ __global__ void tf_ml5_argmax_bf16(
+     const __nv_bfloat16* __restrict__ logits,
+     int32_t* __restrict__ out_id,
+     int vocab_size) {
++  ML5_PDL_ENTRY();
+   __shared__ float s_val[256];
+   __shared__ int32_t s_idx[256];
+   float best_v = -1e30f;
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 8331afe663..88e564aaed 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -214,6 +214,7 @@ __global__ void tf_ml5_moe_build_tiles(
+     int32_t* __restrict__ tile_cnt,
+     int32_t* __restrict__ d_num_tiles,
+     int B, int topk, int E) {
++  ML5_PDL_ENTRY();
+   __shared__ int32_t cnt[512];
+   __shared__ int32_t pos[512];
+   __shared__ int32_t warp_tot[16];
+@@ -302,6 +303,7 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w1_tc(
+     const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
+     const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles,
+     __nv_bfloat16* __restrict__ inter, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
+   ml5_moe_tc::gemm<false>(X, w1_codes, w1_scales, sorted_tok, sorted_slot, tile_expert, tile_start, tile_cnt,
+                           d_num_tiles, nullptr, inter, nullptr, topk, N, K, clamp_scale, inv_clamp_scale);
+ }
+@@ -315,6 +317,7 @@ __global__ void __launch_bounds__(256, 2) tf_ml5_mxfp4_moe_w2_tc(
+     const int32_t* __restrict__ tile_expert, const int32_t* __restrict__ tile_start,
+     const int32_t* __restrict__ tile_cnt, const int32_t* __restrict__ d_num_tiles,
+     const float* __restrict__ top_weights, float* __restrict__ out_f32, int topk, int N, int K) {
++  ML5_PDL_ENTRY();
+   ml5_moe_tc::gemm<true>(inter, w2_codes, w2_scales, sorted_tok, sorted_slot, tile_expert, tile_start, tile_cnt,
+                          d_num_tiles, top_weights, nullptr, out_f32, topk, N, K, 0.0f, 0.0f);
+ }
+@@ -327,6 +330,7 @@ __global__ void tf_ml5_gdp_conv1d_silu_prefill(
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids,
+     int M, int C) {
++  ML5_PDL_ENTRY();
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   const int t0 = blockIdx.y * 8;
+   if (c >= C || t0 >= M) return;
+@@ -359,6 +363,7 @@ __global__ void tf_ml5_gdp_conv1d_save_state(
+     __nv_bfloat16* __restrict__ states_pool,
+     const int32_t* __restrict__ slot_ids,
+     int M, int C) {
++  ML5_PDL_ENTRY();
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (c >= C) return;
+   const int sl = slot_ids[0];
+@@ -386,6 +391,7 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     const __nv_bfloat16* __restrict__ Beta_in,
+     __nv_bfloat16* __restrict__ out,
+     const int32_t* __restrict__ slot_ids, int M, int n_heads) {
++  ML5_PDL_ENTRY();
+   constexpr int DK = 128;
+   constexpr int DV = 64;
+   constexpr int HH = 3;
+diff --git a/zig/kernels/cuda/mistral5_mqa_tc.cuh b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+index 65f727c0ef..8ffd926cec 100644
+--- a/zig/kernels/cuda/mistral5_mqa_tc.cuh
++++ b/zig/kernels/cuda/mistral5_mqa_tc.cuh
+@@ -16,6 +16,7 @@ __global__ void __launch_bounds__(128) tf_ml5_sparse_mqa_fp8_tc(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int topk, float scale) {
++  ML5_PDL_ENTRY();
+   constexpr int BKV = 16;
+   const int b0 = blockIdx.x * 2;
+   if (b0 >= B) return;
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index 0dff2e29a0..05e4e709fc 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -4,6 +4,17 @@
+ #include <math.h>
+ #include <stdint.h>
+ 
++// Programmatic dependent launch: let the next kernel in the stream begin launching, then wait until the previous one
++// has finished and its writes are visible. Every kernel starts with one of these, so the host may launch any of them
++// with the PDL attribute. Without it both instructions return at once.
++#define ML5_PDL_LAUNCH_NEXT() asm volatile("griddepcontrol.launch_dependents;")
++#define ML5_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
++#define ML5_PDL_ENTRY() \
++  do {                  \
++    ML5_PDL_LAUNCH_NEXT(); \
++    ML5_PDL_WAIT();     \
++  } while (0)
++
+ namespace {
+ 
+ __device__ __forceinline__ float silu_f32(float x) {
+@@ -66,6 +77,7 @@ __global__ void tf_ml5_embed_init_indirect(
+     float* __restrict__ streams,
+     const int32_t* __restrict__ d_meta,
+     int num_res, int dim) {
++  ML5_PDL_ENTRY();
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (c >= dim) return;
+   const int token_id = d_meta[0];
+@@ -82,6 +94,7 @@ __global__ void tf_ml5_wide_read_rms_norm(
+     const __nv_bfloat16* __restrict__ norm_w,
+     __nv_bfloat16* __restrict__ out,
+     int rows, int num_res, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   __shared__ float red[256];
+@@ -145,6 +158,7 @@ __global__ void tf_ml5_wide_write(
+     const __nv_bfloat16* __restrict__ write_logit,
+     const __nv_bfloat16* __restrict__ retention_logit,
+     int rows, int num_res, int dim, float max_forget) {
++  ML5_PDL_ENTRY();
+   __shared__ float sw[8];
+   __shared__ float sr[8];
+   if (threadIdx.x < num_res) {
+@@ -188,6 +202,7 @@ __global__ void tf_ml5_wide_read_dual_rms_norm(
+     const __nv_bfloat16* __restrict__ norm_w1,
+     __nv_bfloat16* __restrict__ out1,
+     int rows, int num_res, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   __shared__ float red0[256];
+@@ -269,6 +284,7 @@ __global__ void tf_ml5_wide_write_read_rms_norm(
+     const __nv_bfloat16* __restrict__ norm_w,
+     __nv_bfloat16* __restrict__ out,
+     int rows, int num_res, int dim, float max_forget, float eps) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   __shared__ float red[256];
+@@ -336,6 +352,7 @@ __global__ void tf_ml5_rms_norm(
+     const __nv_bfloat16* __restrict__ w,
+     __nv_bfloat16* __restrict__ out,
+     int rows, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   extern __shared__ float red[];
+@@ -365,6 +382,7 @@ __global__ void tf_ml5_layer_norm(
+     const __nv_bfloat16* __restrict__ b,
+     __nv_bfloat16* __restrict__ out,
+     int rows, int dim, float eps) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= rows) return;
+   extern __shared__ float red[];
+@@ -404,6 +422,7 @@ __global__ void tf_ml5_clamped_relu2(
+     const __nv_bfloat16* __restrict__ x,
+     __nv_bfloat16* __restrict__ out,
+     int64_t n, float scale, float inv_scale) {
++  ML5_PDL_ENTRY();
+   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= n) return;
+   float c = scale * tanhf(__bfloat162float(x[i]) * inv_scale);
+@@ -418,6 +437,7 @@ __global__ void tf_ml5_gdp_conv1d_silu(
+     const __nv_bfloat16* __restrict__ w,
+     __nv_bfloat16* __restrict__ out,
+     int C) {
++  ML5_PDL_ENTRY();
+   const int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (c >= C) return;
+   __nv_bfloat16* st = state + (int64_t)c * 3;
+@@ -439,6 +459,7 @@ __global__ void tf_ml5_gdp_log_decay(
+     const __nv_bfloat16* __restrict__ dt_bias,
+     float* __restrict__ g_out,
+     int n_heads) {
++  ML5_PDL_ENTRY();
+   const int h = blockIdx.x * blockDim.x + threadIdx.x;
+   if (h >= n_heads) return;
+   const float x = __bfloat162float(decay_logit[h]) + __bfloat162float(dt_bias[h]);
+@@ -456,6 +477,7 @@ __global__ void tf_ml5_gdp_decode(
+     const __nv_bfloat16* __restrict__ beta_logit,
+     __nv_bfloat16* __restrict__ out,
+     int n_heads, int qk_dim, int v_dim, int num_h) {
++  ML5_PDL_ENTRY();
+   const int hd = blockIdx.x;
+   if (hd >= n_heads) return;
+ 
+@@ -532,6 +554,7 @@ __global__ void tf_ml5_gdp_gated_rms_norm(
+     const __nv_bfloat16* __restrict__ weight,
+     __nv_bfloat16* __restrict__ out,
+     int n_groups, int group_size, float eps) {
++  ML5_PDL_ENTRY();
+   const int g = blockIdx.x;
+   if (g >= n_groups) return;
+   extern __shared__ float smem[];
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 2667f1c236..c73564f2d5 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -44,6 +44,7 @@ __global__ void tf_ml5_quant_x_fp8_row(
+     uint8_t* __restrict__ X_fp8,
+     float* __restrict__ x_scales,
+     int M, int M_pad, int K) {
++  ML5_PDL_ENTRY();
+   const int row = blockIdx.x;
+   if (row >= M_pad) return;
+   uint8_t* dst = X_fp8 + (int64_t)row * K;
+@@ -80,6 +81,7 @@ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+     const float* __restrict__ w_scales,
+     const float* __restrict__ x_scales,
+     int M, int N) {
++  ML5_PDL_ENTRY();
+   const int n2 = N >> 1;
+   const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   const int64_t total2 = (int64_t)M * n2;
+@@ -97,6 +99,7 @@ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+ __global__ void tf_ml5_moe_sum_slots_bf16(
+     const float* __restrict__ part, const int32_t* __restrict__ top_ids, __nv_bfloat16* __restrict__ out,
+     int B, int topk, int N, int E) {
++  ML5_PDL_ENTRY();
+   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+   if (i >= (int64_t)B * N) return;
+   const int64_t b = i / N;
+@@ -117,6 +120,7 @@ __global__ void tf_ml5_mxfp4_moe_w1_vec(
+     const int32_t* __restrict__ top_ids,
+     __nv_bfloat16* __restrict__ inter,
+     int B, int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.z;
+   const int slot = blockIdx.y;
+   if (b >= B || slot >= topk) return;
+@@ -154,6 +158,7 @@ __global__ void tf_ml5_mxfp4_moe_w2_vec(
+     const float* __restrict__ top_weights,
+     __nv_bfloat16* __restrict__ out,
+     int B, int N, int K, int topk) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.y;
+   const int warp_id = threadIdx.x >> 5;
+   const int lane = threadIdx.x & 31;
+@@ -195,6 +200,7 @@ __global__ void tf_ml5_mqa_dec_scores(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk, float scale) {
++  ML5_PDL_ENTRY();
+   constexpr int HD_MAX = 256;
+   constexpr int PL_MAX = HD_MAX / 32;
+   const int b = blockIdx.y;
+@@ -271,6 +277,7 @@ __global__ void __launch_bounds__(ML5_MQA_DEC_DIMS) tf_ml5_mqa_dec_combine(
+     const int32_t* __restrict__ slot_ids,
+     const int32_t* __restrict__ positions,
+     int B, int max_seq, int n_heads, int head_dim, int topk) {
++  ML5_PDL_ENTRY();
+   const int parts = head_dim / ML5_MQA_DEC_DIMS;
+   const int h = blockIdx.x / parts;
+   const int d0 = (blockIdx.x - h * parts) * ML5_MQA_DEC_DIMS;
+@@ -416,6 +423,7 @@ __global__ void tf_ml5_sample_topp_bf16(
+     const uint64_t* __restrict__ seeds,
+     int32_t* __restrict__ out_ids,
+     int B, int V) {
++  ML5_PDL_ENTRY();
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   const int tid = threadIdx.x;
+@@ -541,6 +549,7 @@ __global__ void tf_ml5_mtp_verify_sample(
+     int32_t* __restrict__ out_tokens,               // [n_draft + 1] for sequence `seq`
+     int32_t* __restrict__ out_n_acc,                // [1] for sequence `seq`
+     int V, int n_draft, int seq, int S) {
++  ML5_PDL_ENTRY();
+   const __nv_bfloat16* base_seq = base_logits + (int64_t)seq * (n_draft + 1) * V;
+   const int tid = threadIdx.x;
+   __shared__ float sm[256];
+diff --git a/zig/src/families/mistral5/cuda_api.zig b/zig/src/families/mistral5/cuda_api.zig
+index 9580186a01..dde1a03054 100644
+--- a/zig/src/families/mistral5/cuda_api.zig
++++ b/zig/src/families/mistral5/cuda_api.zig
+@@ -11,9 +11,34 @@ pub const CUgraph = *anyopaque;
+ pub const CUgraphExec = *anyopaque;
+ pub const CUdeviceptr = u64;
+ 
++const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
++
++const CUlaunchAttribute = extern struct {
++    id: c_int,
++    pad: [4]u8 = @splat(0),
++    // CUlaunchAttributeValue, a 64-byte union; the serialization flag is its first int.
++    value: [8]u64 = @splat(0),
++};
++
++const CUlaunchConfig = extern struct {
++    gridDimX: c_uint,
++    gridDimY: c_uint,
++    gridDimZ: c_uint,
++    blockDimX: c_uint,
++    blockDimY: c_uint,
++    blockDimZ: c_uint,
++    sharedMemBytes: c_uint,
++    hStream: CUstream,
++    attrs: [*]const CUlaunchAttribute,
++    numAttrs: c_uint,
++};
++
+ pub const Cuda = struct {
+     lib: std.DynLib,
+     ctx: CUcontext,
++    /// Launch stream kernels with programmatic dependent launch, so each one's launch and prologue overlap the
++    /// previous kernel's tail (every Mistral 5 kernel opens with ML5_PDL_ENTRY). M5_PDL=0 turns it off.
++    pdl: bool = true,
+     cuInit: *const fn (c_uint) callconv(.c) CUresult,
+     cuDeviceGet: *const fn (*CUdevice, c_int) callconv(.c) CUresult,
+     cuDevicePrimaryCtxRetain: *const fn (*CUcontext, CUdevice) callconv(.c) CUresult,
+@@ -53,6 +78,7 @@ pub const Cuda = struct {
+         ?[*]?*anyopaque,
+         ?[*]?*anyopaque,
+     ) callconv(.c) CUresult,
++    cuLaunchKernelEx: *const fn (*const CUlaunchConfig, CUfunction, ?[*]?*anyopaque, ?[*]?*anyopaque) callconv(.c) CUresult,
+ 
+     pub fn init(device_ordinal: c_int) !Cuda {
+         var lib = std.DynLib.open("libcuda.so.1") catch try std.DynLib.open("libcuda.so");
+@@ -88,6 +114,7 @@ pub const Cuda = struct {
+             .cuGraphExecDestroy = lib.lookup(@TypeOf(@as(Cuda, undefined).cuGraphExecDestroy), "cuGraphExecDestroy") orelse return error.MissingCudaSymbol,
+             .cuGraphDestroy = lib.lookup(@TypeOf(@as(Cuda, undefined).cuGraphDestroy), "cuGraphDestroy") orelse return error.MissingCudaSymbol,
+             .cuLaunchKernel = lib.lookup(@TypeOf(@as(Cuda, undefined).cuLaunchKernel), "cuLaunchKernel") orelse return error.MissingCudaSymbol,
++            .cuLaunchKernelEx = lib.lookup(@TypeOf(@as(Cuda, undefined).cuLaunchKernelEx), "cuLaunchKernelEx") orelse return error.MissingCudaSymbol,
+         };
+ 
+         try check(c.cuInit(0));
+@@ -176,6 +203,22 @@ pub const Cuda = struct {
+         smem: u32,
+         params: []?*anyopaque,
+     ) !void {
++        if (self.pdl) {
++            const attr = [_]CUlaunchAttribute{.{ .id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, .value = .{ 1, 0, 0, 0, 0, 0, 0, 0 } }};
++            const cfg = CUlaunchConfig{
++                .gridDimX = grid[0],
++                .gridDimY = grid[1],
++                .gridDimZ = grid[2],
++                .blockDimX = block[0],
++                .blockDimY = block[1],
++                .blockDimZ = block[2],
++                .sharedMemBytes = smem,
++                .hStream = s,
++                .attrs = &attr,
++                .numAttrs = attr.len,
++            };
++            return check(self.cuLaunchKernelEx(&cfg, f, params.ptr, null));
++        }
+         try check(self.cuLaunchKernel(
+             f,
+             grid[0],
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index d53ac818b2..66feb56beb 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -126,6 +126,7 @@ pub const Engine = struct {
+         errdefer cfg.deinit(a);
+ 
+         var cuda = try Cuda.init(0);
++        if (std.c.getenv("M5_PDL")) |v| cuda.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+         errdefer cuda.deinit();
+         const stream = try cuda.createStream();
+ 

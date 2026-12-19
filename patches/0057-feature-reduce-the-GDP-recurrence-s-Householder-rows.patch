@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:30:00 +0100
+Subject: [PATCH 57/70] feature: reduce the GDP recurrence's Householder rows
+ with a reduce-scatter butterfly
+
+Each lane used to run the full xor butterfly on all four rows of its warp: 20 shuffles per Householder step. Splitting the first two levels so a lane keeps one row from the third level on, then broadcasting the four row deltas, takes 10. Every partial sum adds the same pairs in the same order (a + b == b + a), so the bits match. Recurrence at 16384 rows 12.31 -> 10.63 ms. Same bytes on all 16 hash cases with and without MoE overlap; 24000-word prefill 4.395 -> 4.301 s, 6000-word 1.272 -> 1.249 s, decode unchanged.
+---
+ zig/kernels/cuda/mistral5_moe_tc.cuh | 33 ++++++++++++++++------------
+ 1 file changed, 19 insertions(+), 14 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe_tc.cuh b/zig/kernels/cuda/mistral5_moe_tc.cuh
+index 5750736c7d..cabdac91ba 100644
+--- a/zig/kernels/cuda/mistral5_moe_tc.cuh
++++ b/zig/kernels/cuda/mistral5_moe_tc.cuh
+@@ -416,9 +416,10 @@ __global__ void tf_ml5_gdp_conv1d_save_state(
+ }
+ 
+ // GDP prefill recurrence: 2 blocks per head (32 value rows each), 8-token smem tiles, 4 rows per warp.
+-// The Householder row reductions use a xor butterfly: lane 0 adds the same operands in the same order as a
+-// shfl_down tree and the other lanes add the same pairs (a+b == b+a), so every lane holds the sum without a
+-// broadcast. Output reductions are batched through shared memory every 4 steps and keep the same tree.
++// The Householder row reductions add the same operands in the same order as lane 0's shfl_down tree: each xor
++// level adds the same pairs (a+b == b+a), split so that a lane reduces one row from the third level on, and
++// the four row deltas are then broadcast. Output reductions are batched through shared memory every 4 steps
++// and keep the same tree.
+ // The next tile's raw Q/K/V/decay/beta are fetched while the current one runs.
+ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+     float* __restrict__ s_pool,
+@@ -531,17 +532,21 @@ __global__ void __launch_bounds__(256) tf_ml5_gdp_prefill_recur(
+         float p1 = s[1][0] * k0 + s[1][1] * k1 + s[1][2] * k2 + s[1][3] * k3;
+         float p2 = s[2][0] * k0 + s[2][1] * k1 + s[2][2] * k2 + s[2][3] * k3;
+         float p3 = s[3][0] * k0 + s[3][1] * k1 + s[3][2] * k2 + s[3][3] * k3;
+-#pragma unroll
+-        for (int off = 16; off > 0; off >>= 1) {
+-          p0 += __shfl_xor_sync(0xffffffffu, p0, off);
+-          p1 += __shfl_xor_sync(0xffffffffu, p1, off);
+-          p2 += __shfl_xor_sync(0xffffffffu, p2, off);
+-          p3 += __shfl_xor_sync(0xffffffffu, p3, off);
+-        }
+-        const float d0 = bh * (vs[bi][h][warp * 4 + 0] - p0);
+-        const float d1 = bh * (vs[bi][h][warp * 4 + 1] - p1);
+-        const float d2 = bh * (vs[bi][h][warp * 4 + 2] - p2);
+-        const float d3 = bh * (vs[bi][h][warp * 4 + 3] - p3);
++        // Reduce-scatter over the same xor pairs as a full butterfly: after the first two levels lane l carries
++        // row l >> 3 only, and a + b == b + a keeps every partial sum bit-identical to the four-row butterfly.
++        const bool up16 = lane & 16, up8 = lane & 8;
++        float x0 = up16 ? p2 : p0, x1 = up16 ? p3 : p1;
++        x0 += __shfl_xor_sync(0xffffffffu, up16 ? p0 : p2, 16);
++        x1 += __shfl_xor_sync(0xffffffffu, up16 ? p1 : p3, 16);
++        float pr = up8 ? x1 : x0;
++        pr += __shfl_xor_sync(0xffffffffu, up8 ? x0 : x1, 8);
++#pragma unroll
++        for (int off = 4; off > 0; off >>= 1) pr += __shfl_xor_sync(0xffffffffu, pr, off);
++        const float dr = bh * (vs[bi][h][warp * 4 + (lane >> 3)] - pr);
++        const float d0 = __shfl_sync(0xffffffffu, dr, 0);
++        const float d1 = __shfl_sync(0xffffffffu, dr, 8);
++        const float d2 = __shfl_sync(0xffffffffu, dr, 16);
++        const float d3 = __shfl_sync(0xffffffffu, dr, 24);
+         s[0][0] = fmaf(d0, k0, s[0][0]); s[0][1] = fmaf(d0, k1, s[0][1]); s[0][2] = fmaf(d0, k2, s[0][2]); s[0][3] = fmaf(d0, k3, s[0][3]);
+         s[1][0] = fmaf(d1, k0, s[1][0]); s[1][1] = fmaf(d1, k1, s[1][1]); s[1][2] = fmaf(d1, k2, s[1][2]); s[1][3] = fmaf(d1, k3, s[1][3]);
+         s[2][0] = fmaf(d2, k0, s[2][0]); s[2][1] = fmaf(d2, k1, s[2][1]); s[2][2] = fmaf(d2, k2, s[2][2]); s[2][3] = fmaf(d2, k3, s[2][3]);

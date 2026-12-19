@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:00:00 +0100
+Subject: [PATCH 13/70] fix: remove unused grouped MoE and FP32 epilogue
+ kernels
+
+---
+ zig/kernels/cuda/mistral5_prefill.cuh | 180 --------------------------
+ 1 file changed, 180 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index ae07fec11b..360fb2e51d 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -93,21 +93,6 @@ __global__ void tf_ml5_epilogue_scale_bf16_inplace(
+   *yp = __floats2bfloat162_rn(yv.x * ws.x * xs, yv.y * ws.y * xs);
+ }
+ 
+-// Fallback epilogue when cuBLASLt outputs unscaled FP32: Y[m, n] = bf16(in[m, n] * w_scales[n] * x_scales[m]).
+-__global__ void tf_ml5_epilogue_scale_f32_to_bf16(
+-    const float* __restrict__ in_f32,
+-    const float* __restrict__ w_scales,
+-    const float* __restrict__ x_scales,
+-    __nv_bfloat16* __restrict__ out_bf16,
+-    int M, int N) {
+-  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+-  const int64_t total = (int64_t)M * N;
+-  if (idx >= total) return;
+-  const int m = (int)(idx / N);
+-  const int n = (int)(idx - (int64_t)m * N);
+-  out_bf16[idx] = __float2bfloat16(in_f32[idx] * __ldg(w_scales + n) * __ldg(x_scales + m));
+-}
+-
+ // Converts FP32 buffer [n] to BF16 (used after grouped MoE W2 atomic accumulation).
+ __global__ void tf_ml5_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
+   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+@@ -185,171 +170,6 @@ __global__ void tf_ml5_mxfp4_moe_w2_vec(
+   if (lane == 0) out[(int64_t)b * N + row] = __float2bfloat16(total);
+ }
+ 
+-// Single-block GPU expert bucket builder (E <= 512, blockDim.x = 512) for token-grouped MoE prefill.
+-__global__ void tf_ml5_moe_build_buckets(
+-    const int32_t* __restrict__ top_ids,
+-    int32_t* __restrict__ offsets,
+-    int32_t* __restrict__ sorted_tok,
+-    int32_t* __restrict__ sorted_slot,
+-    int B, int topk, int E) {
+-  __shared__ int32_t cnt[512];
+-  __shared__ int32_t pos[512];
+-  __shared__ int32_t warp_tot[16];
+-  const int tid = threadIdx.x;
+-  const int warp = tid >> 5;
+-  const int lane = tid & 31;
+-
+-  cnt[tid] = 0;
+-  __syncthreads();
+-  const int total = B * topk;
+-  for (int i = tid; i < total; i += 512) {
+-    const int e = top_ids[i];
+-    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+-  }
+-  __syncthreads();
+-
+-  int32_t v = (tid < E) ? cnt[tid] : 0;
+-  int32_t scan = v;
+-#pragma unroll
+-  for (int off = 1; off < 32; off <<= 1) {
+-    int32_t n = __shfl_up_sync(0xffffffffu, scan, off);
+-    if (lane >= off) scan += n;
+-  }
+-  if (lane == 31) warp_tot[warp] = scan;
+-  __syncthreads();
+-  if (warp == 0 && lane < 16) {
+-    int32_t wt = warp_tot[lane];
+-#pragma unroll
+-    for (int off = 1; off < 16; off <<= 1) {
+-      int32_t n = __shfl_up_sync(0x0000ffffu, wt, off);
+-      if (lane >= off) wt += n;
+-    }
+-    warp_tot[lane] = wt;
+-  }
+-  __syncthreads();
+-  const int32_t base = (warp > 0) ? warp_tot[warp - 1] : 0;
+-  const int32_t excl = base + scan - v;
+-  if (tid < E) {
+-    offsets[tid] = excl;
+-    pos[tid] = excl;
+-  }
+-  if (tid == 0) offsets[E] = total;
+-  __syncthreads();
+-
+-  for (int i = tid; i < total; i += 512) {
+-    const int e = top_ids[i];
+-    if (e >= 0 && e < E) {
+-      const int p = atomicAdd(&pos[e], 1);
+-      sorted_tok[p] = i / topk;
+-      sorted_slot[p] = i % topk;
+-    }
+-  }
+-}
+-
+-// Token-grouped MXFP4 MoE W1 + Clamped ReLU^2: reads each expert's weights ONCE per 16 assigned tokens!
+-__global__ void tf_ml5_mxfp4_moe_w1_grouped(
+-    const __nv_bfloat16* __restrict__ X,
+-    const uint8_t* __restrict__ w1_codes,
+-    const uint8_t* __restrict__ w1_scales,
+-    const int32_t* __restrict__ offsets,
+-    const int32_t* __restrict__ sorted_tok,
+-    const int32_t* __restrict__ sorted_slot,
+-    __nv_bfloat16* __restrict__ inter,
+-    int topk, int N, int K, float clamp_scale, float inv_clamp_scale) {
+-  const int e = blockIdx.y;
+-  const int start = offsets[e];
+-  const int end = offsets[e + 1];
+-  if (start >= end) return;
+-
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int64_t row_idx = (int64_t)e * N + row;
+-  const uint4* codes16 = reinterpret_cast<const uint4*>(w1_codes + row_idx * (K >> 1));
+-  const uint8_t* scales = w1_scales + row_idx * n_blocks;
+-
+-  for (int p0 = start; p0 < end; p0 += 16) {
+-    const int nb = (end - p0 < 16) ? (end - p0) : 16;
+-    int32_t toks[16];
+-    for (int bi = 0; bi < nb; ++bi) toks[bi] = sorted_tok[p0 + bi];
+-    float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-
+-    for (int blk = lane; blk < n_blocks; blk += 32) {
+-      const uint4 p16 = __ldg(codes16 + blk);
+-      const float sc = e8m0_to_f32(__ldg(scales + blk));
+-      for (int bi = 0; bi < nb; ++bi) {
+-        acc[bi] += ml5_dot_mxfp4_blk(p16, sc, X + (int64_t)toks[bi] * K + blk * 32);
+-      }
+-    }
+-    for (int bi = 0; bi < nb; ++bi) {
+-      float s = warp_reduce_sum(acc[bi]);
+-      if (lane == 0) {
+-        float c = clamp_scale * tanhf(s * inv_clamp_scale);
+-        float r = c > 0.0f ? c : 0.0f;
+-        const int slot = sorted_slot[p0 + bi];
+-        inter[((int64_t)toks[bi] * topk + slot) * N + row] = __float2bfloat16(r * r);
+-      }
+-    }
+-  }
+-}
+-
+-// Token-grouped MXFP4 MoE W2 + weighted atomicAdd into FP32 latent_out_f32[B, N].
+-__global__ void tf_ml5_mxfp4_moe_w2_grouped(
+-    const __nv_bfloat16* __restrict__ inter,
+-    const uint8_t* __restrict__ w2_codes,
+-    const uint8_t* __restrict__ w2_scales,
+-    const int32_t* __restrict__ offsets,
+-    const int32_t* __restrict__ sorted_tok,
+-    const int32_t* __restrict__ sorted_slot,
+-    const float* __restrict__ top_weights,
+-    float* __restrict__ out_f32,
+-    int topk, int N, int K) {
+-  const int e = blockIdx.y;
+-  const int start = offsets[e];
+-  const int end = offsets[e + 1];
+-  if (start >= end) return;
+-
+-  const int warp_id = threadIdx.x >> 5;
+-  const int lane = threadIdx.x & 31;
+-  const int row = blockIdx.x * 4 + warp_id;
+-  if (row >= N) return;
+-
+-  const int n_blocks = K >> 5;
+-  const int64_t row_idx = (int64_t)e * N + row;
+-  const uint4* codes16 = reinterpret_cast<const uint4*>(w2_codes + row_idx * (K >> 1));
+-  const uint8_t* scales = w2_scales + row_idx * n_blocks;
+-
+-  for (int p0 = start; p0 < end; p0 += 16) {
+-    const int nb = (end - p0 < 16) ? (end - p0) : 16;
+-    int32_t toks[16];
+-    int32_t slots[16];
+-    for (int bi = 0; bi < nb; ++bi) {
+-      toks[bi] = sorted_tok[p0 + bi];
+-      slots[bi] = sorted_slot[p0 + bi];
+-    }
+-    float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-
+-    for (int blk = lane; blk < n_blocks; blk += 32) {
+-      const uint4 p16 = __ldg(codes16 + blk);
+-      const float sc = e8m0_to_f32(__ldg(scales + blk));
+-      for (int bi = 0; bi < nb; ++bi) {
+-        const __nv_bfloat16* xs = inter + ((int64_t)toks[bi] * topk + slots[bi]) * K + blk * 32;
+-        acc[bi] += ml5_dot_mxfp4_blk(p16, sc, xs);
+-      }
+-    }
+-    for (int bi = 0; bi < nb; ++bi) {
+-      float s = warp_reduce_sum(acc[bi]);
+-      if (lane == 0) {
+-        const float wt = top_weights[(int64_t)toks[bi] * topk + slots[bi]];
+-        atomicAdd(&out_f32[(int64_t)toks[bi] * N + row], wt * s);
+-      }
+-    }
+-  }
+-}
+-
+ // Decode sparse MQA in two passes that reproduce the earlier tiled online-softmax kernel bit for bit. That kernel
+ // walked the keys one by one per head on 2-4 blocks. Here the per-token scores (same lane split, FMA order and warp tree)
+ // run in parallel, the running max is a prefix max, and only the two-flop o/l recurrence stays sequential, with

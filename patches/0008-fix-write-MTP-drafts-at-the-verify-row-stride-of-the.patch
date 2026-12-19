@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:07:00 +0100
+Subject: [PATCH 08/70] fix: write MTP drafts at the verify row stride of the
+ current depth
+
+tf_ml5_mtp_advance_step put draft k of sequence i at verify row
+i * 4 + 1 + k, the stride of depth 3. Below depth 3 the second and later
+sequences of a batched greedy round verified a wrong token, so an
+accepted draft emitted a bonus token predicted after that token. Both
+draft loops now go through launchAdvanceStep, which passes depth + 1.
+
+Two greedy streams now give the same text batched as alone, at depth 1
+and at depth 3 with four streams.
+---
+ zig/kernels/cuda/mistral5_fast.cuh        |  6 +++---
+ zig/src/families/mistral5/cuda_engine.zig | 10 +---------
+ zig/src/families/mistral5/cuda_mtp.zig    | 24 ++++++++++++++---------
+ 3 files changed, 19 insertions(+), 21 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 3bdadd03c5..3b48039951 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -557,20 +557,20 @@ __global__ void tf_ml5_gdp_rollback_snap(
+   if (idx < v_elems) v_conv_pool[(int64_t)sl * v_elems + idx] = v_conv_snaps[snap_slot * v_elems + idx];
+ }
+ 
+-// Packs (cur_tids[S], drafts[0..2][S]) into verify_tids[S*4] and shifts mtp_pos by +1 on GPU (zero CPU sync).
++// Writes draft step_idx of each sequence into its verify row (verify_tids[S * verify_k]) and advances mtp_pos.
+ __global__ void tf_ml5_mtp_advance_step(
+     const int32_t* __restrict__ draft_out,
+     int32_t* __restrict__ mtp_tids,
+     int32_t* __restrict__ mtp_pos,
+     int32_t* __restrict__ verify_tids,
+     int32_t* __restrict__ all_drafts,
+-    int S, int step_idx) {
++    int S, int step_idx, int verify_k) {
+   const int i = threadIdx.x;
+   if (i >= S) return;
+   const int32_t tok = draft_out[i];
+   mtp_tids[i] = tok;
+   mtp_pos[i] += 1;
+-  verify_tids[i * 4 + 1 + step_idx] = tok;
++  verify_tids[i * verify_k + 1 + step_idx] = tok;
+   all_drafts[step_idx * S + i] = tok;
+ }
+ 
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index cbcfed15fa..172528d602 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -263,15 +263,7 @@ pub const Engine = struct {
+                 const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+                 const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+                 try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
+-                var pdo = self.mtp.d_mtp_out_ids;
+-                var pmt = self.mtp.d_mtp_tids;
+-                var pmp = self.mtp.d_mtp_pos;
+-                var pvt = self.d_token_ids;
+-                var pad = self.mtp.d_all_drafts;
+-                var pS: i32 = @intCast(ns);
+-                var pst: i32 = @intCast(d);
+-                var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst };
+-                try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++                try mtp_mod.launchAdvanceStep(self, ns, d);
+             }
+             try self.recordBatch(@intCast(ns), @intCast(self.mtp_depth + 1), true, true, true);
+             var graph: cuda_api.CUgraph = undefined;
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 498fb2de7f..a76b9b5ce5 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -317,6 +317,20 @@ fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUde
+     try eng.cuda.launchOn(eng.stream, eng.k.argmax_reduce, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args2);
+ }
+ 
++/// Feeds draft `step` of each of the S sequences into its (mtp_depth+1)-token verify row and advances the MTP inputs.
++pub fn launchAdvanceStep(eng: anytype, S: usize, step: usize) !void {
++    var pdo = eng.mtp.d_mtp_out_ids;
++    var pmt = eng.mtp.d_mtp_tids;
++    var pmp = eng.mtp.d_mtp_pos;
++    var pvt = eng.d_token_ids;
++    var pad = eng.mtp.d_all_drafts;
++    var pS: i32 = @intCast(S);
++    var pst: i32 = @intCast(step);
++    var pk: i32 = @intCast(eng.mtp_depth + 1);
++    var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst, &pk };
++    try eng.cuda.launchOn(eng.stream, eng.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++}
++
+ /// Runs one batched MTP layer step on B rows: (d_mtp_tids, h_in_ptr) at (d_mtp_slots, d_mtp_pos) -> h_out_ptr.
+ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdeviceptr, B: i32, compute_argmax: bool) !void {
+     const dim: i32 = @intCast(eng.cfg.dim);
+@@ -600,15 +614,7 @@ pub fn forwardMtpSampled(
+         const dl_ptr = self.mtp.draft_logits + d * vocab_bytes;
+         try draftLogits(self, h_out, dl_ptr);
+         try types.launchSampleTopp(self, dl_ptr, &t_arr, &tp_arr, &mp_arr, &sd_arrs[d], self.mtp.d_mtp_out_ids, 1);
+-        var pdo = self.mtp.d_mtp_out_ids;
+-        var pmt = self.mtp.d_mtp_tids;
+-        var pmp = self.mtp.d_mtp_pos;
+-        var pvt = self.d_token_ids;
+-        var pad = self.mtp.d_all_drafts;
+-        var pS: i32 = 1;
+-        var pst: i32 = @intCast(d);
+-        var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst };
+-        try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
++        try launchAdvanceStep(self, 1, d);
+     }
+ 
+     // 2. Run the (depth+1)-token base verify graph writing logits_buf rows.

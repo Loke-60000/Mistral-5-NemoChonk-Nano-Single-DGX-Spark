@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:20:00 +0100
+Subject: [PATCH 62/70] feature: pick the prefill router top-k with one warp
+ per row from 128 rows
+
+---
+ zig/kernels/cuda/mistral5_moe.cuh        | 64 ++++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_types.zig | 12 ++++-
+ 2 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/mistral5_moe.cuh b/zig/kernels/cuda/mistral5_moe.cuh
+index 31b77c659b..73f70fe4f8 100644
+--- a/zig/kernels/cuda/mistral5_moe.cuh
++++ b/zig/kernels/cuda/mistral5_moe.cuh
+@@ -103,6 +103,70 @@ __global__ void __launch_bounds__(ROUTER_THREADS) tf_ml5_router_topk(
+   }
+ }
+ 
++// Same output as tf_ml5_router_topk with one warp per row, for prefill: lane l holds experts l + 32j, and topk
++// warp-wide argmax rounds pick the experts in order. Its serial rounds cost more latency than the block version
++// below about 128 rows, but it reads the logits at DRAM speed on large chunks.
++#define ROUTER_WARP_ROWS 4
++__global__ void __launch_bounds__(ROUTER_WARP_ROWS * 32) tf_ml5_router_topk_warp(
++    const float* __restrict__ logits,
++    const float* __restrict__ bias,
++    int32_t* __restrict__ top_ids,
++    float* __restrict__ top_weights,
++    int rows, int E, int topk, float routed_scale) {
++  ML5_PDL_ENTRY();
++  constexpr int PER_LANE = ROUTER_THREADS / 32;
++  const int lane = threadIdx.x & 31;
++  const int row = blockIdx.x * ROUTER_WARP_ROWS + (threadIdx.x >> 5);
++  if (row >= rows) return;
++  float s[PER_LANE], b[PER_LANE];
++#pragma unroll
++  for (int j = 0; j < PER_LANE; ++j) {
++    const int e = lane + 32 * j;
++    s[j] = 0.0f;
++    b[j] = -INFINITY;
++    if (e < E) {
++      s[j] = sigmoid_f32(__ldg(logits + (int64_t)row * E + e));
++      b[j] = s[j] + (bias ? __ldg(bias + e) : 0.0f);
++    }
++  }
++  // The lane's best remaining expert; strict > keeps the lower id on a tie.
++  float bb, bs;
++  int be;
++  auto lane_best = [&]() {
++    bb = b[0], bs = s[0], be = lane;
++#pragma unroll
++    for (int j = 1; j < PER_LANE; ++j)
++      if (b[j] > bb) bb = b[j], bs = s[j], be = lane + 32 * j;
++  };
++  lane_best();
++  float denom = 0.0f, my_s = 0.0f;
++  int my_e = 0;
++  for (int k = 0; k < topk; ++k) {
++    float wb = bb;
++    int we = be;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++      const float ob = __shfl_xor_sync(0xffffffffu, wb, o);
++      const int oe = __shfl_xor_sync(0xffffffffu, we, o);
++      if (router_ahead(ob, oe, wb, we)) wb = ob, we = oe;
++    }
++    const float ws = __shfl_sync(0xffffffffu, bs, we & 31);
++    denom += ws;  // same order as the block version's sum over ranks
++    if (lane == k) my_e = we, my_s = ws;
++    if (lane == (we & 31)) {
++#pragma unroll
++      for (int j = 0; j < PER_LANE; ++j)
++        if (we == lane + 32 * j) b[j] = -INFINITY;
++      lane_best();
++    }
++  }
++  const float inv = denom > 0.0f ? (routed_scale / denom) : 0.0f;
++  if (lane < topk) {
++    top_ids[(int64_t)row * topk + lane] = my_e;
++    top_weights[(int64_t)row * topk + lane] = my_s * inv;
++  }
++}
++
+ // Elementwise BF16 add: out[i] = a[i] + b[i].
+ __global__ void tf_ml5_add_bf16(
+     const __nv_bfloat16* __restrict__ a,
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 303a534629..bf2920e439 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -90,6 +90,7 @@ pub const Kernels = struct {
+     bf16_gemm_batch: CUfunction,
+     bf16_gemm_batch_f32out: CUfunction,
+     router_topk: CUfunction,
++    router_topk_warp: CUfunction,
+     mxfp4_moe_w1_grouped: CUfunction,
+     mxfp4_moe_w2_grouped: CUfunction,
+     moe_wsum_slots_bf16: CUfunction,
+@@ -143,6 +144,7 @@ pub const Kernels = struct {
+             .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
+             .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
+             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
++            .router_topk_warp = try c.getFn(mod, "tf_ml5_router_topk_warp"),
+             .mxfp4_moe_w1_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_grouped"),
+             .mxfp4_moe_w2_grouped = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_grouped"),
+             .moe_wsum_slots_bf16 = try c.getFn(mod, "tf_ml5_moe_wsum_slots_bf16"),
+@@ -582,6 +584,10 @@ pub const GEMV_ROWS = 16;
+ const W1_ROWS = 4;
+ /// Block size of tf_ml5_router_topk: one thread per expert.
+ pub const ROUTER_THREADS = 512;
++/// Rows per block of tf_ml5_router_topk_warp (ROUTER_WARP_ROWS), one warp per row.
++const ROUTER_WARP_ROWS = 4;
++/// From these many rows the warp-per-row router is faster; below, its serial rounds cost more than the block version.
++const ROUTER_WARP_MIN_ROWS = 128;
+ 
+ /// Rows the cuBLAS FP8 path quantizes and multiplies (plans are cached per value): B rounded up to a power of two
+ /// from 32 to 1024, and to a multiple of 1024 above, so long chunks pad at most 1023 rows. It must cover every row
+@@ -1029,7 +1035,11 @@ pub fn recordMoeRouted(self: anytype, m: *const MoeWeights, B: i32, dim: i32, sh
+         var pk = topk;
+         var psc: f32 = self.cfg.moe.routed_scale;
+         var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &rows, &pe, &pk, &psc };
+-        try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ ROUTER_THREADS, 1, 1 }, 0, &args);
++        if (B >= ROUTER_WARP_MIN_ROWS) {
++            try self.cuda.launchOn(self.stream, self.k.router_topk_warp, .{ @intCast(@divFloor(B + ROUTER_WARP_ROWS - 1, ROUTER_WARP_ROWS)), 1, 1 }, .{ ROUTER_WARP_ROWS * 32, 1, 1 }, 0, &args);
++        } else {
++            try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ ROUTER_THREADS, 1, 1 }, 0, &args);
++        }
+     }
+     try gemmFp8From(self, m.down_proj, self.shortcut_buf, Fp8Input.of(shortcut_q), self.latent_in, B, latent, dim);
+     {

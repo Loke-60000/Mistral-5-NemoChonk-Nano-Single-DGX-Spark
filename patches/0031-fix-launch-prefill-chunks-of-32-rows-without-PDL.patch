@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:05:00 +0100
+Subject: [PATCH 31/70] fix: launch prefill chunks of 32+ rows without PDL
+
+---
+ zig/src/families/mistral5/cuda_engine.zig | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index a96aed9b6a..c61a445313 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -18,6 +18,8 @@ pub const LayerWeights = types.LayerWeights;
+ pub const GdpPool = types.GdpPool;
+ pub const MqaPool = types.MqaPool;
+ pub const MAX_PREFILL_CHUNK = types.MAX_PREFILL_CHUNK;
++/// Prefill chunks of this many rows or more launch without PDL.
++const PREFILL_PDL_MAX_ROWS = 32;
+ pub const MAX_DECODE_SLOTS = types.MAX_DECODE_SLOTS;
+ pub const MTP_DEPTH = mtp_mod.MTP_DEPTH;
+ pub const VERIFY_K = mtp_mod.VERIFY_K;
+@@ -590,9 +592,14 @@ pub const Engine = struct {
+         var h_pos: [MAX_PREFILL_CHUNK]i32 = undefined;
+         const seq_slot = [_]i32{@intCast(slot)};
+         try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&seq_slot), self.stream);
++        const pdl = self.cuda.pdl;
++        defer self.cuda.pdl = pdl;
+ 
+         while (off < tokens.len) {
+             const n = @min(MAX_PREFILL_CHUNK, tokens.len - off);
++            // Every kernel releases its dependents on entry, so with multi-wave grids the next kernel's
++            // waiting blocks take SM slots from the current one: 28% slower at 32k tokens.
++            self.cuda.pdl = pdl and n < PREFILL_PDL_MAX_ROWS;
+             const is_last = (off + n == tokens.len);
+             for (0..n) |i| {
+                 h_tids[i] = @intCast(tokens[off + i]);
