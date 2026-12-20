@@ -1,7 +1,7 @@
 # Engine
 
 The image runs TensorFold's standalone Mistral 5 server, `m5-server`. It is built from davidkinnes/TensorFold
-`feat/mistral5` at `152b6032a8` with the 79 patches in `patches/` applied in order. The patches change only the
+`feat/mistral5` at `152b6032a8` with the 81 patches in `patches/` applied in order. The patches change only the
 Mistral 5 server and its CUDA kernels.
 
 ## Weights
@@ -38,6 +38,9 @@ as the checkpoint was trained to. The stock engine attends the last 2048 positio
 run on the tensor cores in FP8, and each row's top 2048 come from a sampled threshold. The MTP head drafts through
 its own indexer. Against attending the last 2048 positions, prefill is 2% slower at 2.3K tokens and 7% slower at
 38K tokens.
+
+The KV cache is read through a page table of 4096-token pages. Each slot still owns a fixed run of pages, so memory,
+replies and speed are the same as before.
 
 ## Prefill
 
@@ -78,6 +81,8 @@ time of the first request. `bin/nemochonk start` returns after about 15 seconds.
 
 - `reasoning_effort` is applied on the first turn, so `low` replies are about half as long.
 - The request `seed` is applied when sampling.
+- A request without sampling settings uses the model card's `temperature` 1.0, `top_p` 1.0 and `min_p` 0.005. The
+  stock engine decodes it greedily, and its `top_p` default of 0.95 turns MTP drafting off for sampled requests.
 
 ## Switches
 

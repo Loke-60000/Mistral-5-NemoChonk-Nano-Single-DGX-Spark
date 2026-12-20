@@ -66,7 +66,9 @@ removes it.
 The server speaks the OpenAI chat API on `PORT` (8899 by default):
 
 - `POST /v1/chat/completions`, with or without `"stream": true`. `reasoning_effort` takes `low`, `high` or `max`.
-  The reasoning text comes back in `reasoning_content`.
+  The reasoning text comes back in `reasoning_content`. Sampling takes `temperature`, `top_p`, `min_p` and `seed`.
+  A request that leaves them out gets the model card's recommended `temperature` 1.0, `top_p` 1.0 and `min_p` 0.005.
+  MTP drafting runs for sampled requests only with `top_p` 1.0. `top_k` is ignored.
 - `GET /v1/models` lists the model ids and the context length.
 - With `CYBER_DIRECTIONS` set, which is the default, a second model id, `NemoChonk-Nano-95B-A7B-Preview-cyber`, serves
   the same weights with the refusal subspace of

@@ -1,0 +1,31 @@
+From 173c7007823f948102f15ef019f47b3e91106315 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:18:00 +0100
+Subject: [PATCH 80/81] fix: requests without sampling settings use the model
+ card's temperature 1.0, top_p 1.0 and min_p 0.005, so they keep MTP
+
+---
+ zig/src/families/mistral5/server.zig | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 1ee8dbc850..1f8c7754ab 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -406,9 +406,10 @@ fn handleCompletions(
+     const o = parsed.value.object;
+ 
+     const max_tokens = getJsonU32(o, "max_tokens", getJsonU32(o, "max_completion_tokens", 1024));
+-    const temperature = getJsonF32(o, "temperature", 0.0);
+-    const top_p = getJsonF32(o, "top_p", 0.95);
+-    const min_p = getJsonF32(o, "min_p", 0.0);
++    // The model card's sampling for requests that leave it out; top_p 1.0 also keeps MTP on for sampled requests.
++    const temperature = getJsonF32(o, "temperature", 1.0);
++    const top_p = getJsonF32(o, "top_p", 1.0);
++    const min_p = getJsonF32(o, "min_p", 0.005);
+     const stream = getJsonBool(o, "stream", false);
+     // Any other model name keeps the base identity, as before the cyber id existed.
+     const identity: engine_mod.Identity = if (o.get("model")) |v|
+-- 
+2.56.1
+

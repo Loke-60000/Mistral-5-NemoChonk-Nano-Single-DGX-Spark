@@ -64,7 +64,7 @@ tok/s, 2.2 to 2.3 times as fast, so a 38K-token prompt is read in about 7 second
 `SLOTS=8`, which take the same memory, eight streams decode at 190.7 tok/s.
 
 The stock engine is davidkinnes/TensorFold `feat/mistral5` at `152b6032a8` with its default settings, on the same
-Spark, with the same weights and clock cap. See [engine](docs/engine.md) for what the 79 patches in `patches/` change.
+Spark, with the same weights and clock cap. See [engine](docs/engine.md) for what the 81 patches in `patches/` change.
 
 ### Speed per request
 
