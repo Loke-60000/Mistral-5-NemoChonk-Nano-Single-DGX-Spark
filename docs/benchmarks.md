@@ -12,16 +12,16 @@ Aggregate tokens per second, 512 generated tokens per stream, high reasoning eff
 
 | Streams | Temperature | Baseline | Recipe | Change |
 |---|---|---|---|---|
-| 1 | 1.0 | 32.4 | 53.3 | +65% |
-| 1 | 0 | 31.1 | 51.4 | +65% |
-| 2 | 1.0 | 56.7 | 81.1 | +43% |
-| 2 | 0 | 57.4 | 83.4 | +45% |
-| 3 | 1.0 | 72.9 | 104.1 | +43% |
-| 3 | 0 | 72.7 | 107.5 | +48% |
-| 4 | 1.0 | 85.5 | 124.3 | +45% |
-| 4 | 0 | 86.4 | 130.2 | +51% |
-| 8 | 1.0 | 116.4 | 167.4 | +44% |
-| 8 | 0 | 120.0 | 190.2 | +58% |
+| 1 | 1.0 | 32.4 | 54.2 | +67% |
+| 1 | 0 | 31.1 | 52.1 | +68% |
+| 2 | 1.0 | 56.7 | 84.2 | +49% |
+| 2 | 0 | 57.4 | 85.0 | +48% |
+| 3 | 1.0 | 72.9 | 107.0 | +47% |
+| 3 | 0 | 72.7 | 110.2 | +52% |
+| 4 | 1.0 | 85.5 | 130.5 | +53% |
+| 4 | 0 | 86.4 | 133.4 | +54% |
+| 8 | 1.0 | 116.4 | 170.3 | +46% |
+| 8 | 0 | 120.0 | 198.5 | +65% |
 
 Each round drafts up to three tokens per stream with the MTP head and verifies them in the same base forward. The
 depth of each round follows the acceptance of the last rounds. Sampled requests keep the exact output distribution
@@ -29,7 +29,7 @@ through rejection sampling. About half of the drafts are accepted in this bench.
 from run to run with the same drafts and acceptances.
 
 From 8 streams on the engine decodes one token per stream per step, as the baseline does, and the gain comes from
-the kernels. 16 streams decode at 258.8 tok/s greedy and 220.0 tok/s sampled. An hour of 16 streams without a pause
+the kernels. 16 streams decode at 289.0 tok/s greedy and 228.5 tok/s sampled. An hour of 16 streams without a pause
 keeps the GPU at 51-67 W and the hottest ACPI zone at 79-87 °C.
 
 ## Prefill

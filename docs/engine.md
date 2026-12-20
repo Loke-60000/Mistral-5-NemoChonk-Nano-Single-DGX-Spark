@@ -1,7 +1,7 @@
 # Engine
 
 The image runs TensorFold's standalone Mistral 5 server, `m5-server`. It is built from davidkinnes/TensorFold
-`feat/mistral5` at `152b6032a8` with the 86 patches in `patches/` applied in order. The patches change only the
+`feat/mistral5` at `152b6032a8` with the 87 patches in `patches/` applied in order. The patches change only the
 Mistral 5 server and its CUDA kernels.
 
 ## Weights
@@ -25,6 +25,9 @@ checkpoint, and the engine converts them to FP8 with one scale per row at load, 
   activations are exactly zero. The down-projection weights are stored transposed, converted in place at start
   with no extra memory, so the decode kernel skips the whole weight row of every zero activation. Decode went from
   49.0 to 52.5 tok/s at one stream and from 173.7 to 193.0 tok/s at eight streams.
+- **Hardware FP4 conversion.** The kernels are compiled for `sm_121a`, so MXFP4 weights convert to BF16 with
+  GB10's E2M1 conversion instruction, one per byte, instead of register tables. The bits are the same. 16-stream
+  decode went from 258.8 to 289.0 tok/s greedy.
 - **GEMVs.** The FP8 GEMVs read each weight row once for up to 16 rows, with two weight rows per warp from 8 rows
   up. The LM-head argmax reads the head once for up to 16 rows. Each picked expert is read once per batch.
 - **Launches.** Every decode kernel uses programmatic dependent launch. The draft steps and the first layer run as
