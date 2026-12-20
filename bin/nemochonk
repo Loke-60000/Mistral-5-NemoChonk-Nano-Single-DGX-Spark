@@ -44,9 +44,15 @@ start() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not built; run: nemochonk image"
   if docker container inspect "$NAME" >/dev/null 2>&1; then die "container $NAME exists; run: nemochonk stop"; fi
   if grep -q LISTEN < <(ss -ltn "sport = :$PORT"); then die "port $PORT is in use"; fi
+  local cyber=()
+  if [[ -n $CYBER_DIRECTIONS ]]; then
+    [[ -f $CYBER_DIRECTIONS ]] || die "CYBER_DIRECTIONS $CYBER_DIRECTIONS not found"
+    cyber=(-v "$CYBER_DIRECTIONS:/opt/nemochonk/cyber_directions.safetensors:ro"
+      -e M5_CYBER_DIRECTIONS=/opt/nemochonk/cyber_directions.safetensors)
+  fi
   docker run -d --name "$NAME" --gpus all --init --stop-signal SIGINT --stop-timeout 30 \
     --restart unless-stopped --network host --ulimit memlock=-1 \
-    -e M5_MTP_DEPTH -e M5_MTP_SEQS -e M5_POWER_LIMIT_W \
+    -e M5_MTP_DEPTH -e M5_MTP_SEQS -e M5_POWER_LIMIT_W "${cyber[@]}" \
     -v "$MODEL_DIR:$MODEL_DIR:ro" \
     "$IMAGE" "$MODEL_DIR" /opt/nemochonk/mistral5_ops.cubin "$PORT" "$MAX_SEQ" "$SLOTS" >/dev/null
   for _ in $(seq 60); do

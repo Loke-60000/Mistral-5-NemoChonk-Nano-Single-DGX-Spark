@@ -57,7 +57,12 @@ The server speaks the OpenAI chat API on `PORT` (8899 by default):
 
 - `POST /v1/chat/completions`, with or without `"stream": true`. `reasoning_effort` takes `low`, `high` or `max`.
   The reasoning text comes back in `reasoning_content`.
-- `GET /v1/models` lists the model id and the context length.
+- `GET /v1/models` lists the model ids and the context length.
+- With `CYBER_DIRECTIONS` set, a second model id, `NemoChonk-Nano-95B-A7B-Preview-cyber`, serves the same weights
+  with the refusal subspace of
+  [Loke-60000/NemoChonk-Nano-95B-A7B-abliterated-directions](https://huggingface.co/Loke-60000/NemoChonk-Nano-95B-A7B-abliterated-directions)
+  removed. Each request picks its identity through `model`, and both can run in the same batch. Requests on the base
+  id give the same output as without the setting.
 - `GET /metrics` gives Prometheus counters, including drafted and accepted MTP tokens.
 
 ## Other commands
@@ -77,5 +82,7 @@ The server speaks the OpenAI chat API on `PORT` (8899 by default):
 | `PORT` | 8899 | HTTP port |
 | `M5_MTP_DEPTH` | 3 | Most tokens the MTP head drafts per round, 1 to 3. Each round picks its depth from the acceptance of the last rounds. |
 | `M5_MTP_SEQS` | 4 | Most streams that draft together. With more streams, every stream decodes one token per step. |
+| `M5_POWER_LIMIT_W` | 70 | GPU draw the prefill stays under by pausing between layers; 0 turns the pauses off. Below the limit nothing pauses. |
+| `CYBER_DIRECTIONS` | empty | Path of `cyber_directions.safetensors`; enables the `-cyber` model id |
 
 The defaults are the fastest values measured on a GB10.
