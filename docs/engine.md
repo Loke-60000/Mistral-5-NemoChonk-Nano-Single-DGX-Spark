@@ -1,7 +1,7 @@
 # Engine
 
 The image runs TensorFold's standalone Mistral 5 server, `m5-server`. It is built from davidkinnes/TensorFold
-`feat/mistral5` at `152b6032a8` with the 70 patches in `patches/` applied in order. The patches change only the
+`feat/mistral5` at `152b6032a8` with the 79 patches in `patches/` applied in order. The patches change only the
 Mistral 5 server and its CUDA kernels.
 
 ## Weights
@@ -18,6 +18,9 @@ checkpoint, and the engine converts them to FP8 with one scale per row at load, 
   draft together. Greedy replies are the same as without drafting. Sampled replies use rejection sampling, so they
   keep the exact output distribution.
 - **Draft vocabulary.** Drafting reads 32768 of the 262144 LM-head rows. Verification reads all of them.
+- **Copy drafts.** When a lone greedy stream repeats text from earlier in its context, such as code or a quoted
+  passage, the engine drafts the tokens that followed the earlier copy, and the base model verifies them like MTP
+  drafts. A copy round needs a 12-token match until one round pays off. Greedy replies do not change.
 - **Zero activations skipped in the expert down projection.** After the clamped ReLU² about 86% of the expert
   activations are exactly zero. The down-projection weights are stored transposed, converted in place at start
   with no extra memory, so the decode kernel skips the whole weight row of every zero activation. Decode went from
@@ -27,6 +30,14 @@ checkpoint, and the engine converts them to FP8 with one scale per row at load, 
 - **Launches.** Every decode kernel uses programmatic dependent launch. The draft steps and the first layer run as
   their own CUDA graphs, so the GPU does not wait while the next graph is submitted. The GPU is idle less than 2%
   of a one-stream decode.
+
+## Attention
+
+Past 2048 tokens, each sparse MQA layer attends the 2048 positions that the model's DSA indexer scores highest,
+as the checkpoint was trained to. The stock engine attends the last 2048 positions. In prefill the indexer scores
+run on the tensor cores in FP8, and each row's top 2048 come from a sampled threshold. The MTP head drafts through
+its own indexer. Against attending the last 2048 positions, prefill is 2% slower at 2.3K tokens and 7% slower at
+38K tokens.
 
 ## Prefill
 
@@ -42,7 +53,20 @@ checkpoint, and the engine converts them to FP8 with one scale per row at load, 
 - **Fixed order.** Expert outputs are summed in a fixed order instead of with atomics, so a prompt gives the same
   output on every run.
 
-Prefill went from 2437 to 5046 tok/s at 2.3K tokens and from 2595 to 6218 tok/s at 38K tokens.
+Prefill went from 2168 to 4735 tok/s at 2.3K tokens and from 2468 to 5482 tok/s at 38K tokens, both with the GPU
+clock capped at 2200 MHz.
+
+## Power
+
+GB10 can power off near 90 W of GPU draw. During prefill the engine reads the GPU power through NVML about twice a
+second. When the draw is over `M5_POWER_LIMIT_W`, it pauses briefly after each layer, at most 40% of the time.
+Decode never pauses. With the clock capped at 2200 MHz, prefill draws about 65 W and does not pause.
+
+## Cyber identity
+
+With `M5_CYBER_DIRECTIONS` set, the server also answers as a second model id that ends in `-cyber`. For the rows of
+those requests only, the edited layers remove a refusal subspace from their residual writes. Requests on the base
+id run unchanged in the same batch.
 
 ## Start-up
 
@@ -58,7 +82,8 @@ time of the first request. `bin/nemochonk start` returns after about 15 seconds.
 ## Switches
 
 The server reads these environment variables at start. The image sets `M5_DRAFT_VOCAB`, and `bin/nemochonk start`
-passes `M5_MTP_DEPTH` and `M5_MTP_SEQS` from the config.
+passes `M5_MTP_DEPTH`, `M5_MTP_SEQS` and `M5_POWER_LIMIT_W` from the config, and `M5_CYBER_DIRECTIONS` when
+`CYBER_DIRECTIONS` is set.
 
 | Variable | Values | Default | Meaning |
 |---|---|---|---|
@@ -69,6 +94,10 @@ passes `M5_MTP_DEPTH` and `M5_MTP_SEQS` from the config.
 | `M5_PDL` | 0 or 1 | 1 | 0 launches every kernel without programmatic dependent launch. Prefill chunks of 32 rows or more never use it. |
 | `M5_MOE_OVERLAP` | 0 or 1 | 1 | 0 keeps the routed experts on the main stream during prefill |
 | `M5_W2_SPARSE` | 0 or 1 | 1 | 0 keeps the expert down projection in the checkpoint layout and turns off the zero-activation skip |
+| `M5_COPY_DRAFTS` | 0 or 1 | 1 | 0 turns copy drafts off |
+| `M5_DSA_INDEXER` | 0 or 1 | 1 | 0 attends the last 2048 positions instead of the indexer's top 2048 |
+| `M5_POWER_LIMIT_W` | watts, 0 for off | 70 | GPU draw that prefill pauses to stay under |
+| `M5_CYBER_DIRECTIONS` | path | none | Directions file for the `-cyber` model id |
 | `M5_BF16` | `scaled`, `gdp`, `latent`, `mtp`, `all`, comma-separated | none | Keeps these weight groups in BF16 instead of FP8 |
 
 ## Draft vocabulary

@@ -1,7 +1,9 @@
 # Benchmarks
 
 All numbers come from one DGX Spark (GB10). The baseline is the davidkinnes/TensorFold `feat/mistral5` branch at
-`152b6032a8` with its default settings. The recipe column is this repository's image.
+`152b6032a8` with its default settings. The recipe column is this repository's image with its defaults, a 1048576-token
+context and 4 slots. Every run had the GPU clock capped at 2200 MHz with `sudo nvidia-smi -lgc 300,2200`. Without the
+cap, decode is the same and prefill pauses to stay under 70 W, which makes it 11-39% slower.
 
 ## Decode
 
@@ -9,21 +11,23 @@ Aggregate tokens per second, 512 generated tokens per stream, high reasoning eff
 
 | Streams | Temperature | Baseline | Recipe | Change |
 |---|---|---|---|---|
-| 1 | 1.0 | 31.9 | 55.2 | +73% |
-| 1 | 0 | 30.9 | 53.1 | +72% |
-| 2 | 1.0 | 58.4 | 84.3 | +44% |
-| 2 | 0 | 59.3 | 86.4 | +46% |
-| 3 | 1.0 | 75.9 | 111.3 | +47% |
-| 3 | 0 | 75.1 | 112.0 | +49% |
-| 4 | 1.0 | 88.1 | 131.0 | +49% |
-| 4 | 0 | 89.4 | 135.3 | +51% |
-| 8 | 1.0 | 119.7 | 173.0 | +45% |
-| 8 | 0 | 123.6 | 198.5 | +61% |
+| 1 | 1.0 | 32.4 | 48.3 | +49% |
+| 1 | 0 | 31.1 | 51.7 | +66% |
+| 2 | 1.0 | 56.7 | 78.2 | +38% |
+| 2 | 0 | 57.4 | 83.7 | +46% |
+| 3 | 1.0 | 72.9 | 100.7 | +38% |
+| 3 | 0 | 72.7 | 107.7 | +48% |
+| 4 | 1.0 | 85.5 | 126.5 | +48% |
+| 4 | 0 | 86.4 | 130.6 | +51% |
 
-Up to 4 streams, each round drafts up to three tokens per stream with the MTP head and verifies them in the same
-base forward. The depth of each round follows the acceptance of the last rounds. Sampled requests keep the exact
-output distribution through rejection sampling. About half of the drafts are accepted in this bench. At 8 streams
-the engine decodes one token per stream per step, as the baseline does; the gain there comes from the kernels.
+Each round drafts up to three tokens per stream with the MTP head and verifies them in the same base forward. The
+depth of each round follows the acceptance of the last rounds. Sampled requests keep the exact output distribution
+through rejection sampling. About half of the drafts are accepted in this bench. Sampled decode moves by up to 10%
+from run to run with the same drafts and acceptances.
+
+With `MAX_SEQ=524288` and `SLOTS=8`, which take the same memory, 8 streams decode at 190.7 tok/s greedy and 167.5
+tok/s sampled, against 120.0 and 116.4 on the baseline. At 8 streams the engine decodes one token per stream per
+step, as the baseline does; the gain there comes from the kernels.
 
 ## Prefill
 
@@ -32,9 +36,30 @@ GB10 is warmer and the same prompts read 2-9% lower.
 
 | Prompt | Baseline | Recipe | Change |
 |---|---|---|---|
-| 2.3K tokens | 2437 | 5046 | +107% |
-| 9.7K tokens | 2551 | 6095 | +139% |
-| 38K tokens | 2595 | 6218 | +140% |
+| 2.3K tokens | 2168 | 4746 | +119% |
+| 9.7K tokens | 2424 | 5554 | +129% |
+| 38K tokens | 2468 | 5490 | +122% |
+
+Past 2048 tokens the recipe attends the positions the model's DSA indexer picks, and the stock engine attends the
+last 2048. The indexer costs 2% of the prefill speed at 2.3K tokens and 7% at 38K tokens.
+
+## Long prompts
+
+Each run is one greedy request. The prompt is cold filler text that ends with the prose prompt, and the reply is
+512 tokens. The table shows the mean of two runs, each on a fresh start.
+
+| Prompt | First token | Decode |
+|---|---|---|
+| 44 tokens | 0.14 s | 54.4 tok/s |
+| 32K tokens | 5.8 s | 50.3 tok/s |
+| 128K tokens | 26.5 s | 49.1 tok/s |
+| 508K tokens | 155.2 s | 45.0 tok/s |
+| 1.03M tokens | 445.0 s | 39.1 tok/s |
+
+The 508K-token prompt reads at 3,270 tok/s and the 1.03M-token prompt at 2,320 tok/s, slower than the shorter
+prompts, because the indexer scores every earlier position for each new token. Decode at 1.03M tokens is 28% slower
+than after a short prompt, because attention reads 2048 positions at any length and only the indexer pass grows. The
+peaks in this window were 66 W on the GPU and 85 °C on the hottest ACPI zone.
 
 ## Quality
 
@@ -52,10 +77,11 @@ twice as long. The recipe keeps the FP8 weight format of the baseline. Running e
 ## Reproduce
 
 ```sh
-bin/nemochonk bench --streams 1,2,3,4,8 --temps 1,0 --prefill 3000,12600,50000
+bin/nemochonk bench --streams 1,2,3,4 --temps 1,0 --prefill 3000,12600,50000
+bin/nemochonk bench --streams "" --context 0,42000,166000,660000,1340000
 python3 -I bench/gsm8k.py
 ```
 
 The bench writes JSON lines to `bench-runs.jsonl`. Each line also carries the peak GPU power, GPU temperature and
-hottest ACPI zone of its run, sampled once a second. The prefill sizes are requested sizes; the reply reports the
-real prompt length. Greedy replies are the same from run to run, also after long prompts.
+hottest ACPI zone of its run, sampled once a second. The prefill and context sizes are requested sizes; the reply
+reports the real prompt length. Greedy replies are the same from run to run, also after long prompts.

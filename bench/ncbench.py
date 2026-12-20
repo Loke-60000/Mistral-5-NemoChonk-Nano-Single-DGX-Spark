@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """NemoChonk Nano server bench: decode at N streams and cold prefill. JSON lines out.
 
-python3 -I ncbench.py [--label NAME] [--out runs.jsonl] [--streams 1,2,4,8] [--temps 1,0] [--prefill 3000,12600]
+python3 -I ncbench.py [--label NAME] [--out runs.jsonl] [--streams 1,2,3,4] [--temps 1,0] [--prefill 3000,12600]
+                      [--context 42000,166000]
+
+--context runs one greedy stream per size: a cold prompt of about that many tokens, then the decode after it.
 """
 
 import argparse
@@ -105,7 +108,7 @@ def stream_chat(url, prompt, tokens, temp, seed, effort):
     }
     t0 = time.monotonic()
     first = last = None
-    n = 0
+    n = prompt = 0
     text = []
     with post(url, "/v1/chat/completions", body) as r:
         for raw in r:
@@ -115,6 +118,7 @@ def stream_chat(url, prompt, tokens, temp, seed, effort):
             ev = json.loads(line[5:])
             if ev.get("usage"):
                 n = ev["usage"].get("completion_tokens", n)
+                prompt = ev["usage"].get("prompt_tokens", prompt)
             ch = ev.get("choices") or []
             d = (ch[0].get("delta") or {}) if ch else {}
             if d.get("content") or d.get("reasoning_content"):
@@ -125,6 +129,7 @@ def stream_chat(url, prompt, tokens, temp, seed, effort):
     return {
         "ttft": (first or t0) - t0,
         "tokens": n,
+        "prompt_tokens": prompt,
         "tps": (n - 1) / (last - first) if first and last and last > first else 0.0,
         "text": "".join(text),
     }
@@ -157,12 +162,20 @@ def decode(url, streams, tokens, temp, effort):
     }
 
 
-def prefill(url, n_tokens, seed):
+def filler(n_tokens, seed):
     rng = random.Random(seed)
     words = "alpha beta gamma delta river mountain cloud engine paper window orange silver quiet".split()
     # ~1.3 tokens a word for this list; a fresh seed keeps the prefix cache cold.
-    text = " ".join(rng.choice(words) for _ in range(int(n_tokens / 1.3)))
-    body = {"model": "x", "max_tokens": 1, "temperature": 0, "messages": [{"role": "user", "content": text}]}
+    return " ".join(rng.choice(words) for _ in range(int(n_tokens / 1.3)))
+
+
+def prefill(url, n_tokens, seed):
+    body = {
+        "model": "x",
+        "max_tokens": 1,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": filler(n_tokens, seed)}],
+    }
     t0 = time.monotonic()
     with post(url, "/v1/chat/completions", body) as r:
         out = json.loads(r.read())
@@ -171,16 +184,23 @@ def prefill(url, n_tokens, seed):
     return {"prefill_tokens": p, "seconds": dt, "prefill_tps": p / dt}
 
 
+def context(url, n_tokens, tokens, effort, seed):
+    prompt = filler(n_tokens, seed) + "\n\nIgnore the words above. " + PROMPTS["prose"]
+    r = stream_chat(url, prompt, tokens, 0.0, seed, effort)
+    return {"prompt_tokens": r["prompt_tokens"], "ttft": r["ttft"], "tokens": r["tokens"], "tps": r["tps"]}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8899")
     ap.add_argument("--label", default="bench")
     ap.add_argument("--out", default="bench-runs.jsonl")
-    ap.add_argument("--streams", default="1,2,4,8")
+    ap.add_argument("--streams", default="1,2,3,4")
     ap.add_argument("--temps", default="1,0")
     ap.add_argument("--tokens", type=int, default=512)
     ap.add_argument("--effort", default="high")
     ap.add_argument("--prefill", default="")
+    ap.add_argument("--context", default="")
     a = ap.parse_args()
     stream_chat(a.url, "Say hi.", 16, 0.0, 1, "low")  # warm
     with open(a.out, "a") as f:
@@ -198,6 +218,8 @@ def main():
                 emit("decode", decode, a.url, s, a.tokens, t, a.effort)
         for i, n in enumerate(int(x) for x in a.prefill.split(",") if x):
             emit("prefill", prefill, a.url, n, int(time.time()) + i)
+        for i, n in enumerate(int(x) for x in a.context.split(",") if x):
+            emit("context", context, a.url, n, a.tokens, a.effort, int(time.time()) + i)
 
 
 if __name__ == "__main__":

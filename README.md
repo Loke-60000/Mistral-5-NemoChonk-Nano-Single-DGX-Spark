@@ -5,27 +5,31 @@
 This recipe serves [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one DGX Spark
 with a patched TensorFold engine.
 
-![The server uses about 79 GB of the Spark's 128 GB, with 7B active parameters, 512K context per request and 8 requests at once](docs/assets/overview.jpg)
+![The server uses about 88 GB of the Spark's 128 GB, with 7B active parameters, 1M context per request and 4 requests at once](docs/assets/overview.jpg)
 
 Supported features:
 
 - MTP speculative decoding for up to 4 streams, with greedy output identical to plain decoding
 - Exact sampling through rejection sampling, with request seeds
-- 524288-token context per request, 8 requests at once
+- 1048576-token context per request, the model's full context, 4 requests at once
 - MXFP4 experts that skip zero activations during decode
 - OpenAI chat API with streaming and `reasoning_effort`
+- A second model id with the cyber refusal directions removed, picked per request
 
 ## Getting started
 
-You need one DGX Spark with Docker and the NVIDIA container runtime, and about 79 GB of free GPU memory.
+You need one DGX Spark with Docker and the NVIDIA container runtime, and about 88 GB of free GPU memory.
 
 ```sh
 git clone https://github.com/Loke-60000/Mistral-5-NemoChonk-Nano-Single-DGX-Spark.git
 cd Mistral-5-NemoChonk-Nano-Single-DGX-Spark
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/models/NemoChonk-Nano-95B-A7B-Preview
-bin/nemochonk image
-bin/nemochonk start
+./install.sh
 ```
+
+`install.sh` downloads the checkpoint (59 GB) to `~/models/NemoChonk-Nano-95B-A7B-Preview`, builds the image and starts
+the server. It also downloads the cyber directions, which add the `-cyber` model id; `--no-cyber` skips them. Run again,
+it skips the steps that are done. `--clock-cap` caps the GPU clock at every boot with a systemd unit. See
+[running](docs/running.md) for the manual steps.
 
 The server answers on port 8899 about 15 seconds after the start:
 
@@ -41,30 +45,36 @@ See [running](docs/running.md) for the settings and the other commands.
 
 ## Performance
 
-All numbers come from one DGX Spark with greedy decoding, 512 tokens per stream and high reasoning effort. Prefill
-is a cold prompt. See [benchmarks](docs/benchmarks.md) for the sampled numbers and how to run the bench.
+All numbers come from one DGX Spark with the GPU clock capped at 2200 MHz, greedy decoding, 512 tokens per stream
+and high reasoning effort. Prefill is a cold prompt. See [benchmarks](docs/benchmarks.md) for the sampled numbers
+and how to run the bench.
 
 ### Speed
 
-![Decode from 53.1 tok/s at one stream to 198.5 tok/s at eight, prefill 5,046 to 6,218 tok/s](docs/assets/speed.jpg)
+![Decode 51.7 to 130.6 tok/s and prefill 4,746 to 5,554 tok/s, 1.5 to 2.3 times the stock engine](docs/assets/speed.jpg)
 
-Decode goes from 53.1 tok/s with one stream to 198.5 tok/s with eight. Up to four streams, the MTP head drafts
-tokens that the base model verifies in the same forward pass. Prefill runs at 5,046 to 6,218 tok/s, so a 38K-token
-prompt is read in about 6 seconds.
+Decode goes from 51.7 tok/s with one stream to 130.6 tok/s with four, 1.5 to 1.7 times as fast as the stock engine.
+The MTP head drafts tokens that the base model verifies in the same forward pass. Prefill runs at 4,746 to 5,554
+tok/s, 2.2 to 2.3 times as fast, so a 38K-token prompt is read in about 7 seconds. With `MAX_SEQ=524288` and
+`SLOTS=8`, which take the same memory, eight streams decode at 190.7 tok/s.
+
+The stock engine is davidkinnes/TensorFold `feat/mistral5` at `152b6032a8` with its default settings, on the same
+Spark, with the same weights and clock cap. See [engine](docs/engine.md) for what the 79 patches in `patches/` change.
 
 ### Speed per request
 
-![Each request decodes at 53 tok/s alone and 25 tok/s with eight at once](docs/assets/streams.jpg)
+![Each request decodes at 52 tok/s alone and 33 tok/s with four at once](docs/assets/streams.jpg)
 
-One request alone decodes at 53 tok/s. With eight requests at once each one still gets about 25 tok/s.
+One request alone decodes at 52 tok/s. With four requests at once each one still gets about 33 tok/s.
 
-### Against the stock engine
+### Long prompts
 
-![The recipe decodes 1.5 to 1.7 times and prefills 2.1 to 2.4 times as fast as the stock engine](docs/assets/stock.jpg)
+![First token after 6 s at 32K tokens, 27 s at 128K, 155 s at 508K and 445 s at 1.03M, decode 39 to 54 tok/s](docs/assets/context.jpg)
 
-The stock engine is davidkinnes/TensorFold `feat/mistral5` at `152b6032a8` with its default settings, on the same
-Spark and the same weights. The recipe decodes 1.5 to 1.7 times as fast and prefills 2.1 to 2.4 times as fast. See
-[engine](docs/engine.md) for what the 70 patches in `patches/` change.
+A 128K-token prompt gets its first token after 27 seconds, a 508K-token prompt after 155 seconds and a 1.03M-token
+prompt after 445 seconds. Decode after the prompt goes from 54.4 tok/s to 39.1 tok/s at 1.03M tokens. Past 2048
+tokens attention reads just the 2048 positions that the model's DSA indexer picks, so only the indexer pass over the
+earlier positions grows with the prompt.
 
 ### Quality
 
