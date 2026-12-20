@@ -16,6 +16,11 @@ Supported features:
 - OpenAI chat API with streaming and `reasoning_effort`
 - A second model id with the cyber refusal directions removed, picked per request
 
+![Choose NemoChonk or NemoChonk-Cyber per request, both are available at the same time](docs/assets/ids.jpg)
+
+Both model ids run at the same time on the same weights. Requests for `NemoChonk-Nano-95B-A7B-Preview` and
+`NemoChonk-Nano-95B-A7B-Preview-cyber` share one batch, so the second id costs no extra slots.
+
 ## Getting started
 
 You need one DGX Spark with Docker and the NVIDIA container runtime, and about 88 GB of free GPU memory.
@@ -89,6 +94,8 @@ the BF16 trunk to FP8 at load and keeps the experts in MXFP4.
 - [TensorFold](https://github.com/ashhart/TensorFold) by ashhart, with Mistral 5 support from
   [davidkinnes/TensorFold](https://github.com/davidkinnes/TensorFold) `feat/mistral5`
 - [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) by Mistral AI
+- The Mistral 5 Nano icon by [Mistral AI](https://mistral.ai), in the model ids image with a visor added for the
+  `-cyber` id
 
 ## License
 
