@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # install.sh: set up NemoChonk Nano on this DGX Spark and start the server.
-#   ./install.sh [--cyber] [--clock-cap]
+#   ./install.sh [--no-cyber] [--clock-cap]
 # Downloads the checkpoint to MODEL_DIR, builds the image, checks that containers see the GPU and (re)starts the
 # server. Steps that are already done are skipped, so running it again after a `git pull` rebuilds and restarts.
-#   --cyber      also download the cyber directions and serve the -cyber model id (CYBER_DIRECTIONS)
+#   --no-cyber   skip the cyber directions and serve the base model id only (sets CYBER_DIRECTIONS empty)
 #   --clock-cap  install a systemd unit that caps the GPU clock at GPU_CLOCK_CAP_MHZ at every boot (needs sudo)
 set -euo pipefail
 
@@ -25,11 +25,11 @@ HF_HUB_VERSION=2.8.0
 die() { echo "install: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
 
-want_cyber=false
+want_cyber=true
 want_cap=false
 for arg in "$@"; do
   case $arg in
-    --cyber) want_cyber=true ;;
+    --no-cyber) want_cyber=false ;;
     --clock-cap) want_cap=true ;;
     *) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
@@ -86,12 +86,17 @@ else
   checkpoint_complete || die "checkpoint in $MODEL_DIR is incomplete after the download; run install.sh again"
 fi
 
-if $want_cyber; then
-  dir=$HOME/models/NemoChonk-Nano-95B-A7B-abliterated-directions
-  step "downloading the cyber directions to $dir"
-  hf_download "$dir" "$CYBER_REPO" cyber_directions.safetensors
-  set_user_env CYBER_DIRECTIONS "$dir/cyber_directions.safetensors"
-  export CYBER_DIRECTIONS=$dir/cyber_directions.safetensors
+if ! $want_cyber; then
+  set_user_env CYBER_DIRECTIONS ""
+  CYBER_DIRECTIONS=
+elif [[ -z $CYBER_DIRECTIONS ]]; then
+  step "CYBER_DIRECTIONS is empty in $user_env; serving the base model id only (delete that line for the -cyber id)"
+elif [[ -f $CYBER_DIRECTIONS ]]; then
+  step "cyber directions already in $CYBER_DIRECTIONS"
+else
+  step "downloading the cyber directions to $CYBER_DIRECTIONS"
+  hf_download "$(dirname "$CYBER_DIRECTIONS")" "$CYBER_REPO" cyber_directions.safetensors
+  [[ -f $CYBER_DIRECTIONS ]] || die "the download did not write $CYBER_DIRECTIONS; check that the path ends in cyber_directions.safetensors"
 fi
 
 if $want_cap; then

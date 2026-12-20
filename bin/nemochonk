@@ -46,7 +46,8 @@ start() {
   if grep -q LISTEN < <(ss -ltn "sport = :$PORT"); then die "port $PORT is in use"; fi
   local cyber=()
   if [[ -n $CYBER_DIRECTIONS ]]; then
-    [[ -f $CYBER_DIRECTIONS ]] || die "CYBER_DIRECTIONS $CYBER_DIRECTIONS not found"
+    [[ -f $CYBER_DIRECTIONS ]] || die "CYBER_DIRECTIONS $CYBER_DIRECTIONS not found; run ./install.sh to download it," \
+      "or set CYBER_DIRECTIONS= in ~/.config/nemochonk.env to serve the base model only"
     cyber=(-v "$CYBER_DIRECTIONS:/opt/nemochonk/cyber_directions.safetensors:ro"
       -e M5_CYBER_DIRECTIONS=/opt/nemochonk/cyber_directions.safetensors)
   fi
