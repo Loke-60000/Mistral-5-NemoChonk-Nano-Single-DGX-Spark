@@ -77,8 +77,10 @@ gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
 if checkpoint_complete; then
   step "checkpoint already in $MODEL_DIR"
 else
-  free_gb=$(df -BG --output=avail "$(dirname "$MODEL_DIR")" 2>/dev/null | tail -1 | tr -dc 0-9 || echo 0)
-  (( free_gb >= 65 )) || die "the checkpoint needs about 60 GB; only ${free_gb} GB free under $(dirname "$MODEL_DIR")"
+  parent=$(dirname "$MODEL_DIR")
+  while [[ ! -d $parent ]]; do parent=$(dirname "$parent"); done   # a fresh machine has no ~/models yet
+  free_gb=$(df -BG --output=avail "$parent" | tail -1 | tr -dc 0-9)
+  (( ${free_gb:-0} >= 65 )) || die "the checkpoint needs about 60 GB; only ${free_gb:-0} GB free under $parent"
   step "downloading $MODEL_REPO to $MODEL_DIR (59 GB)"
   hf_download "$MODEL_DIR" "$MODEL_REPO"
   checkpoint_complete || die "checkpoint in $MODEL_DIR is incomplete after the download; run install.sh again"
