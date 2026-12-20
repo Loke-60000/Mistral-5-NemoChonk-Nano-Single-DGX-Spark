@@ -2,8 +2,9 @@
 
 All numbers come from one DGX Spark (GB10). The baseline is the davidkinnes/TensorFold `feat/mistral5` branch at
 `152b6032a8` with its default settings. The recipe column is this repository's image with its defaults, a 1048576-token
-context and 4 slots. Every run had the GPU clock capped at 2200 MHz with `sudo nvidia-smi -lgc 300,2200`. Without the
-cap, decode is the same and prefill pauses to stay under 70 W, which makes it 11-39% slower.
+context, 16 slots and a 4194304-token KV page pool. Every run had the GPU clock capped at 2200 MHz with
+`sudo nvidia-smi -lgc 300,2200`. Without the cap, decode is the same and prefill pauses to stay under 70 W, which makes
+it 11-39% slower.
 
 ## Decode
 
@@ -11,23 +12,25 @@ Aggregate tokens per second, 512 generated tokens per stream, high reasoning eff
 
 | Streams | Temperature | Baseline | Recipe | Change |
 |---|---|---|---|---|
-| 1 | 1.0 | 32.4 | 48.3 | +49% |
-| 1 | 0 | 31.1 | 51.7 | +66% |
-| 2 | 1.0 | 56.7 | 78.2 | +38% |
-| 2 | 0 | 57.4 | 83.7 | +46% |
-| 3 | 1.0 | 72.9 | 100.7 | +38% |
-| 3 | 0 | 72.7 | 107.7 | +48% |
-| 4 | 1.0 | 85.5 | 126.5 | +48% |
-| 4 | 0 | 86.4 | 130.6 | +51% |
+| 1 | 1.0 | 32.4 | 53.3 | +65% |
+| 1 | 0 | 31.1 | 51.4 | +65% |
+| 2 | 1.0 | 56.7 | 81.1 | +43% |
+| 2 | 0 | 57.4 | 83.4 | +45% |
+| 3 | 1.0 | 72.9 | 104.1 | +43% |
+| 3 | 0 | 72.7 | 107.5 | +48% |
+| 4 | 1.0 | 85.5 | 124.3 | +45% |
+| 4 | 0 | 86.4 | 130.2 | +51% |
+| 8 | 1.0 | 116.4 | 167.4 | +44% |
+| 8 | 0 | 120.0 | 190.2 | +58% |
 
 Each round drafts up to three tokens per stream with the MTP head and verifies them in the same base forward. The
 depth of each round follows the acceptance of the last rounds. Sampled requests keep the exact output distribution
 through rejection sampling. About half of the drafts are accepted in this bench. Sampled decode moves by up to 10%
 from run to run with the same drafts and acceptances.
 
-With `MAX_SEQ=524288` and `SLOTS=8`, which take the same memory, 8 streams decode at 190.7 tok/s greedy and 167.5
-tok/s sampled, against 120.0 and 116.4 on the baseline. At 8 streams the engine decodes one token per stream per
-step, as the baseline does; the gain there comes from the kernels.
+From 8 streams on the engine decodes one token per stream per step, as the baseline does, and the gain comes from
+the kernels. 16 streams decode at 258.8 tok/s greedy and 220.0 tok/s sampled. An hour of 16 streams without a pause
+keeps the GPU at 51-67 W and the hottest ACPI zone at 79-87 °C.
 
 ## Prefill
 
@@ -77,7 +80,7 @@ twice as long. The recipe keeps the FP8 weight format of the baseline. Running e
 ## Reproduce
 
 ```sh
-bin/nemochonk bench --streams 1,2,3,4 --temps 1,0 --prefill 3000,12600,50000
+bin/nemochonk bench --streams 1,2,3,4,8,16 --temps 1,0 --prefill 3000,12600,50000
 bin/nemochonk bench --streams "" --context 0,42000,166000,660000,1340000
 python3 -I bench/gsm8k.py
 ```

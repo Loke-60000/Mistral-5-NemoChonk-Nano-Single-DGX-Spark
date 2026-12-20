@@ -1,0 +1,154 @@
+From 044992faf84e6d8c577cb29629fce0adae983bf8 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:20:00 +0100
+Subject: [PATCH 84/86] fix: a finished request leaves its slot before it is
+ marked done, so the server never frees state the scheduler still reads
+
+---
+ zig/src/families/mistral5/scheduler.zig | 53 ++++++++++++-------------
+ 1 file changed, 25 insertions(+), 28 deletions(-)
+
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 7e4d206b67..7c5f750e9e 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -239,8 +239,7 @@ pub const Scheduler = struct {
+                     self.mu.lockUncancelable(self.io);
+                     self.prefilling_count -= 1;
+                     self.mu.unlock(self.io);
+-                    req.markDone("error", true);
+-                    self.releaseSlot(req.slot);
++                    self.finish(req, "error", true);
+                     continue;
+                 };
+                 const t1 = std.Io.Clock.awake.now(self.io);
+@@ -264,21 +263,18 @@ pub const Scheduler = struct {
+ 
+                 if (first_tok == chat_mod.Special.eos or req.max_tokens == 0) {
+                     req.decode_end_ns = @intCast(t1.nanoseconds);
+-                    req.markDone("stop", false);
+-                    self.releaseSlot(req.slot);
++                    self.finish(req, "stop", false);
+                     continue;
+                 }
+                 req.generated = 1;
+                 req.pushToken(first_tok) catch {
+-                    req.markDone("error", true);
+-                    self.releaseSlot(req.slot);
++                    self.finish(req, "error", true);
+                     continue;
+                 };
+                 if (req.temperature <= 0.0) self.copy.start(req.slot, req.prompt_ids, first_tok);
+                 if (req.generated >= req.max_tokens or req.pos >= self.eng.max_seq) {
+                     req.decode_end_ns = @intCast(t1.nanoseconds);
+-                    req.markDone("length", false);
+-                    self.releaseSlot(req.slot);
++                    self.finish(req, "length", false);
+                 }
+             }
+ 
+@@ -303,8 +299,8 @@ pub const Scheduler = struct {
+                         const canc = r.cancelled;
+                         r.mu.unlock(self.io);
+                         if (canc) {
++                            self.releaseLocked(sl);
+                             r.markDone("cancelled", false);
+-                            self.active[sl] = null;
+                             continue;
+                         }
+                         slots[B] = @intCast(sl);
+@@ -359,8 +355,7 @@ pub const Scheduler = struct {
+                     self.eng.forwardMtpSampled(slots[0..B], tids[0..B], pos_arr[0..B], temps[0..B], top_ps[0..B], min_ps[0..B], rngs[0..B], depth, &spec_toks, &spec_cnts);
+                 mtp_res catch {
+                     for (0..B) |i| {
+-                        reqs[i].markDone("error", true);
+-                        self.releaseSlot(reqs[i].slot);
++                        self.finish(reqs[i], "error", true);
+                     }
+                     continue;
+                 };
+@@ -401,21 +396,18 @@ pub const Scheduler = struct {
+                         self.copy.push(r.slot, &.{tok});
+                         if (tok == chat_mod.Special.eos) {
+                             r.decode_end_ns = now_ns;
+-                            r.markDone("stop", false);
+-                            self.releaseSlot(r.slot);
++                            self.finish(r, "stop", false);
+                             break;
+                         }
+                         r.generated += 1;
+                         r.pushToken(tok) catch {
+                             r.decode_end_ns = now_ns;
+-                            r.markDone("error", true);
+-                            self.releaseSlot(r.slot);
++                            self.finish(r, "error", true);
+                             break;
+                         };
+                         if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
+                             r.decode_end_ns = now_ns;
+-                            r.markDone("length", false);
+-                            self.releaseSlot(r.slot);
++                            self.finish(r, "length", false);
+                             break;
+                         }
+                     }
+@@ -436,8 +428,7 @@ pub const Scheduler = struct {
+                 out_toks[0..B],
+             ) catch {
+                 for (0..B) |i| {
+-                    reqs[i].markDone("error", true);
+-                    self.releaseSlot(reqs[i].slot);
++                    self.finish(reqs[i], "error", true);
+                 }
+                 continue;
+             };
+@@ -461,21 +452,18 @@ pub const Scheduler = struct {
+                 self.copy.push(r.slot, &.{tok});
+                 if (tok == chat_mod.Special.eos) {
+                     r.decode_end_ns = now_ns;
+-                    r.markDone("stop", false);
+-                    self.releaseSlot(r.slot);
++                    self.finish(r, "stop", false);
+                     continue;
+                 }
+                 r.generated += 1;
+                 r.pushToken(tok) catch {
+                     r.decode_end_ns = now_ns;
+-                    r.markDone("error", true);
+-                    self.releaseSlot(r.slot);
++                    self.finish(r, "error", true);
+                     continue;
+                 };
+                 if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
+                     r.decode_end_ns = now_ns;
+-                    r.markDone("length", false);
+-                    self.releaseSlot(r.slot);
++                    self.finish(r, "length", false);
+                 }
+             }
+         }
+@@ -503,9 +491,18 @@ pub const Scheduler = struct {
+         return req;
+     }
+ 
+-    fn releaseSlot(self: *Scheduler, slot: usize) void {
+-        self.mu.lockUncancelable(self.io);
+-        defer self.mu.unlock(self.io);
++    /// Releases the request's slot, then hands the request back: once it is marked done its owner may free it.
++    fn finish(self: *Scheduler, r: *ReqState, reason: []const u8, failed: bool) void {
++        {
++            self.mu.lockUncancelable(self.io);
++            defer self.mu.unlock(self.io);
++            self.releaseLocked(r.slot);
++        }
++        r.markDone(reason, failed);
++    }
++
++    /// Frees the slot. Caller holds `mu`.
++    fn releaseLocked(self: *Scheduler, slot: usize) void {
+         if (self.active[slot]) |r| self.accountFinished(r);
+         self.active[slot] = null;
+         self.copy.release(slot);
+-- 
+2.56.1
+

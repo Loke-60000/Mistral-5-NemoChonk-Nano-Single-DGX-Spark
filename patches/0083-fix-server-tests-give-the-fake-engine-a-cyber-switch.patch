@@ -1,0 +1,39 @@
+From 5f21512c0c5d42e2569c946526806c134cb2b2cd Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:12:00 +0100
+Subject: [PATCH 83/86] fix: server tests give the fake engine a cyber switch,
+ so they build again
+
+---
+ zig/src/families/mistral5/tool_calls_test.zig | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/tool_calls_test.zig b/zig/src/families/mistral5/tool_calls_test.zig
+index b8048de084..6cf3465ce2 100644
+--- a/zig/src/families/mistral5/tool_calls_test.zig
++++ b/zig/src/families/mistral5/tool_calls_test.zig
+@@ -226,6 +226,12 @@ const Replay = struct {
+     }
+ };
+ 
++const NoCyber = struct {
++    pub fn on(_: NoCyber) bool {
++        return false;
++    }
++};
++
+ pub fn checkHttp(comptime handler: anytype) !void {
+     var tk = try tokenizer();
+     defer tk.deinit();
+@@ -233,7 +239,7 @@ pub fn checkHttp(comptime handler: anytype) !void {
+         .a = testing.allocator,
+         .io = testing.io,
+         .tk = &tk,
+-        .eng = .{ .max_seq = 4096 },
++        .eng = .{ .max_seq = 4096, .cyber = NoCyber{} },
+         .sched = Replay{},
+     };
+     var rng = std.Random.DefaultPrng.init(1);
+-- 
+2.56.1
+

@@ -1,0 +1,37 @@
+From bf679800051cb234aba93d0914b15d01c7a4d0e7 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:05:00 +0100
+Subject: [PATCH 82/86] fix: fused LM-head argmax gives ties to the lower token
+ id, like plain decode, so MTP verify and decode pick the same token
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 3bddfcd565..b3ba80b6b8 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -150,7 +150,7 @@ __device__ __forceinline__ void ml5_fp8_gemv_rows2(const uint8_t* __restrict__ W
+ }
+ 
+ // LM-head rows [r_lo, r_hi) of one part against NB rows of X: each warp keeps the first maximum of the bf16-rounded
+-// logits over its rows (row order r_lo + warp, + 4, ...), then the 4 warps are folded in warp order.
++// logits over its rows (row order r_lo + warp, + 4, ...), then the 4 warps are folded, ties to the lower row.
+ template <int NB>
+ __device__ __forceinline__ void ml5_lm_head_part(const uint8_t* __restrict__ W, const float* __restrict__ row_scales,
+                                                  const __nv_bfloat16* __restrict__ X, float* __restrict__ part_vals,
+@@ -192,8 +192,9 @@ __device__ __forceinline__ void ml5_lm_head_part(const uint8_t* __restrict__ W,
+     const int bi = threadIdx.x;
+     float bv = sw_v[bi][0];
+     int32_t bi_id = sw_i[bi][0];
++    // Ties go to the lower token id, as in tf_ml5_argmax_bf16_part: plain decode and MTP verify must pick alike.
+     for (int w = 1; w < 4; ++w) {
+-      if (sw_v[bi][w] > bv) { bv = sw_v[bi][w]; bi_id = sw_i[bi][w]; }
++      if (sw_v[bi][w] > bv || (sw_v[bi][w] == bv && sw_i[bi][w] < bi_id)) { bv = sw_v[bi][w]; bi_id = sw_i[bi][w]; }
+     }
+     part_vals[(int64_t)(b0 + bi) * num_parts + part] = bv;
+     part_ids[(int64_t)(b0 + bi) * num_parts + part] = bi_id;
+-- 
+2.56.1
+

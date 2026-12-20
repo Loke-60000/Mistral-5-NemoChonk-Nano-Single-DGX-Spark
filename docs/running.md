@@ -9,8 +9,8 @@
   90 W of GPU draw. Without the cap, the engine pauses briefly between layers during prefill to stay under 70 W,
   which makes prefill 11-39% slower than with the cap. Decode speed is the same either way. The cap does not survive
   a reboot; `./install.sh --clock-cap` installs a systemd unit that sets it at every boot.
-- About 88 GB of free GPU memory. The server holds the weights, a 1048576-token KV cache for each of the 4 slots
-  and the CUDA graphs. Each slot reserves its full context, so 8 slots need `MAX_SEQ=524288`.
+- About 89 GB of free GPU memory. The server holds the weights, a 4194304-token KV page pool that the 16 slots
+  share, and the CUDA graphs.
 
 ## Start the server
 
@@ -90,7 +90,8 @@ The server speaks the OpenAI chat API on `PORT` (8899 by default):
 | Key | Default | Meaning |
 |---|---|---|
 | `MAX_SEQ` | 1048576 | Context length per request, in tokens |
-| `SLOTS` | 4 | Requests that decode at the same time. More requests wait in a queue. Memory grows with `MAX_SEQ` × `SLOTS`. |
+| `SLOTS` | 16 | Requests that decode at the same time, up to 16. More requests wait in a queue. |
+| `M5_KV_TOKENS` | 4194304 | Tokens in the KV page pool that all slots share. A request reserves its prompt plus `max_tokens`, so long requests leave fewer pages for others and the rest wait. 0 gives every slot its full `MAX_SEQ`. |
 | `PORT` | 8899 | HTTP port |
 | `M5_MTP_DEPTH` | 3 | Most tokens the MTP head drafts per round, 1 to 3. Each round picks its depth from the acceptance of the last rounds. |
 | `M5_MTP_SEQS` | 4 | Most streams that draft together. With more streams, every stream decodes one token per step. |

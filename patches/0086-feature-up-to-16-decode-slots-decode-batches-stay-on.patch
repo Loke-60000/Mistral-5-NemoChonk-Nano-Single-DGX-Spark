@@ -1,0 +1,68 @@
+From 9405c1af08d2a8fc6ab3e2da16742cafd77dab16 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:40:00 +0100
+Subject: [PATCH 86/86] feature: up to 16 decode slots; decode batches stay on
+ the per-row kernels at any size, so replies do not depend on the batch
+
+---
+ zig/src/families/mistral5/cuda_engine.zig | 4 ++++
+ zig/src/families/mistral5/cuda_types.zig  | 7 ++++---
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index cdc177c680..364a8bce8e 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -155,6 +155,8 @@ pub const Engine = struct {
+     prefill_identity: ?Identity = null,
+     /// Set during a prefill chunk to the position after its last row; 0 in decode and the captured graphs.
+     prefill_end: usize = 0,
++    /// Set while recording a one-token-per-sequence batch: its GEMMs stay on the per-row kernels at any batch size.
++    decode_rows: bool = false,
+     router_logits: CUdeviceptr = 0,
+     top_ids: CUdeviceptr = 0,
+     top_weights: CUdeviceptr = 0,
+@@ -449,6 +451,8 @@ pub const Engine = struct {
+ 
+     fn recordBatch(self: *Engine, n_seqs: i32, steps_per_seq: i32, write_snaps: bool, compute_logits: bool, fused_argmax: bool) !void {
+         const B: i32 = n_seqs * steps_per_seq;
++        self.decode_rows = steps_per_seq == 1;
++        defer self.decode_rows = false;
+         const dim: i32 = @intCast(self.cfg.dim);
+         {
+             var p_emb = self.tok_embeddings;
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index d3baf22929..946f44bd5f 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -14,7 +14,7 @@ const MOE_TC_BN: i32 = 128;
+ /// Largest W1 (expert latent) and W2 (expert hidden) reduction dims the MoE TC kernels hold scales for.
+ pub const MOE_TC_K_MAX_W1 = 768; // ml5_moe_tc::K_MAX_W1
+ pub const MOE_TC_K_MAX_W2 = 4096; // ml5_moe_tc::K_MAX_W2
+-pub const MAX_DECODE_SLOTS: usize = 8;
++pub const MAX_DECODE_SLOTS: usize = 16;
+ 
+ pub const Fp8Linear = struct {
+     w: CUdeviceptr = 0,
+@@ -845,7 +845,8 @@ pub fn sparseMqaRows(eng: anytype, pool: *const MqaPool, r: MqaRows) !void {
+ }
+ 
+ /// From this many rows the dense GEMMs run on cuBLAS with FP8 activations instead of the per-row GEMV kernels, so
+-/// results differ in the last bits. Decode and MTP verify stay below it to keep greedy output batch-independent.
++/// results differ in the last bits. MTP verify stays below it and decode batches never use it (Engine.decode_rows),
++/// to keep greedy output batch-independent.
+ pub const CUBLAS_MIN_ROWS = 16;
+ /// Rows of X per pass of the decode GEMVs (ML5_GEMV_ROWS).
+ pub const GEMV_ROWS = 16;
+@@ -988,7 +989,7 @@ pub fn reluFfn(eng: anytype, w1: Fp8Linear, w2: Fp8Linear, x: CUdeviceptr, input
+ 
+ /// True when gemmFp8 on B rows takes the cuBLAS path, which reads quantized input.
+ pub fn cublasRows(eng: anytype, B: i32) bool {
+-    return B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null;
++    return !eng.decode_rows and B >= CUBLAS_MIN_ROWS and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null;
+ }
+ 
+ fn gemmFp8Raw(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, input: Fp8Input, y: CUdeviceptr, B: i32, N: i32, K: i32) !?PendingScale {
+-- 
+2.56.1
+

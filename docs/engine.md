@@ -1,7 +1,7 @@
 # Engine
 
 The image runs TensorFold's standalone Mistral 5 server, `m5-server`. It is built from davidkinnes/TensorFold
-`feat/mistral5` at `152b6032a8` with the 81 patches in `patches/` applied in order. The patches change only the
+`feat/mistral5` at `152b6032a8` with the 86 patches in `patches/` applied in order. The patches change only the
 Mistral 5 server and its CUDA kernels.
 
 ## Weights
@@ -39,8 +39,12 @@ run on the tensor cores in FP8, and each row's top 2048 come from a sampled thre
 its own indexer. Against attending the last 2048 positions, prefill is 2% slower at 2.3K tokens and 7% slower at
 38K tokens.
 
-The KV cache is read through a page table of 4096-token pages. Each slot still owns a fixed run of pages, so memory,
-replies and speed are the same as before.
+The KV cache is one pool of 4096-token pages that all slots share, read through a page table. A request reserves
+the pages its prompt and `max_tokens` can reach. When it ends, its slot keeps the pages of its cached prefix, so a
+later request with the same start skips that part of the prefill. A new request that finds too few free pages takes
+the pages of idle slots, which drops their cached prefixes, or waits in the queue. With 16 slots the default pool
+holds 4194304 tokens: one request can still use the full 1048576-token context, and 16 short requests decode at once.
+Decode batches of any size run on the same per-row kernels, so a greedy reply is the same at 1 or 16 streams.
 
 ## Prefill
 

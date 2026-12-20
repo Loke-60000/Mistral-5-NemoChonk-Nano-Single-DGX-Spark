@@ -1,0 +1,301 @@
+From 4950b39ea350b65e03b79747ab450cfb4f1f51a8 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:31:00 +0100
+Subject: [PATCH 85/86] feature: one KV page pool for all slots (M5_KV_TOKENS);
+ a request reserves pages for its prompt and max_tokens, idle slots keep their
+ cached prefix until a request needs the pages
+
+---
+ zig/src/families/mistral5/cuda_engine.zig   |   4 +-
+ zig/src/families/mistral5/cuda_kv_pages.zig | 112 +++++++++++++++++---
+ zig/src/families/mistral5/scheduler.zig     |  39 ++++++-
+ zig/src/families/mistral5/server.zig        |   6 +-
+ 4 files changed, 141 insertions(+), 20 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 0f94f7913f..cdc177c680 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -274,7 +274,8 @@ pub const Engine = struct {
+         }
+         try self.cyber.load(&self, io);
+         self.indexer.enable(self.layers);
+-        try self.kv_pages.alloc(&self);
++        const kv_tokens: u64 = if (std.c.getenv("M5_KV_TOKENS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.InvalidKvTokens else 0;
++        try self.kv_pages.alloc(&self, kv_tokens);
+         try types.allocRuntimeBuffers(&self);
+         if (self.indexer.on) try self.indexer.alloc(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+@@ -305,6 +306,7 @@ pub const Engine = struct {
+     pub fn deinit(self: *Engine) void {
+         self.power.deinit(self);
+         self.prefix.deinit(self.a);
++        self.kv_pages.deinit(self.a);
+         if (self.cublas) |*clt| clt.deinit(&self.cuda);
+         if (self.side) |*side| side.deinit(&self.cuda);
+         for (self.verify_sampled_graphs) |row| for (row) |mg| if (mg) |g| {
+diff --git a/zig/src/families/mistral5/cuda_kv_pages.zig b/zig/src/families/mistral5/cuda_kv_pages.zig
+index eb4bc74011..436e3d51ea 100644
+--- a/zig/src/families/mistral5/cuda_kv_pages.zig
++++ b/zig/src/families/mistral5/cuda_kv_pages.zig
+@@ -1,6 +1,9 @@
+ //! The KV pools' page table. Position pos of slot s lives in row table[s * per_slot + pos / PAGE] * PAGE + pos % PAGE
+ //! of every MQA and indexer pool (ml5_kv_row in mistral5_ops.cu). Kernels only see rows, so the outputs do not depend
+ //! on where a slot's pages sit.
++//!
++//! The pool holds `pages` pages shared by all slots, plus one sink page that every unmapped slot page points at: a
++//! write past a slot's reservation lands there instead of in another slot's cache.
+ const std = @import("std");
+ const cuda_api = @import("cuda_api.zig");
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+@@ -9,27 +12,110 @@ const CUdeviceptr = cuda_api.CUdeviceptr;
+ pub const PAGE_SHIFT = 12;
+ pub const PAGE: u32 = 1 << PAGE_SHIFT;
+ 
++pub fn pagesFor(tokens: u64) u32 {
++    return @intCast((tokens + PAGE - 1) / PAGE);
++}
++
+ pub const KvPages = struct {
+     /// Table entries per slot, enough for max_seq positions.
+     per_slot: u32 = 0,
+-    /// Pages in each pool.
++    /// Shared pages in each pool, the sink page not counted.
+     pages: u32 = 0,
+-    /// i32 [num_slots][per_slot]: the pool page of each slot page.
++    /// i32 [num_slots][per_slot] on the device, mirrored in `host`.
+     table: CUdeviceptr = 0,
++    host: []i32 = &.{},
++    /// Pool pages mapped to each slot, always its first ones.
++    owned: []u32 = &.{},
++    free: std.ArrayList(i32) = .empty,
++
++    /// `pool_tokens` of shared cache, at least one full max_seq request and at most every slot full; 0 gives every
++    /// slot max_seq, the layout before the cache was paged.
++    pub fn alloc(self: *KvPages, eng: anytype, pool_tokens: u64) !void {
++        const ns: u32 = eng.num_slots;
++        self.per_slot = pagesFor(eng.max_seq);
++        const all = ns * self.per_slot;
++        self.pages = if (pool_tokens == 0) all else std.math.clamp(pagesFor(pool_tokens), self.per_slot, all);
++        self.table = try eng.trackAlloc(@as(usize, all) * 4);
++        self.host = try eng.a.alloc(i32, all);
++        @memset(self.host, self.sink());
++        self.owned = try eng.a.alloc(u32, ns);
++        @memset(self.owned, 0);
++        try self.free.ensureTotalCapacity(eng.a, self.pages);
++        var p = self.pages;
++        while (p > 0) : (p -= 1) self.free.appendAssumeCapacity(@intCast(p - 1));
++        try eng.cuda.htod(self.table, std.mem.sliceAsBytes(self.host));
++    }
+ 
+-    /// Every slot owns its own run of pages, the layout the pools had before they were paged.
+-    pub fn alloc(self: *KvPages, eng: anytype) !void {
+-        self.per_slot = (eng.max_seq + PAGE - 1) / PAGE;
+-        self.pages = eng.num_slots * self.per_slot;
+-        self.table = try eng.trackAlloc(@as(usize, self.pages) * 4);
+-        const ids = try eng.a.alloc(i32, self.pages);
+-        defer eng.a.free(ids);
+-        for (ids, 0..) |*id, i| id.* = @intCast(i);
+-        try eng.cuda.htod(self.table, std.mem.sliceAsBytes(ids));
++    pub fn deinit(self: *KvPages, a: std.mem.Allocator) void {
++        a.free(self.host);
++        a.free(self.owned);
++        self.free.deinit(a);
+     }
+ 
+-    /// Rows in each pool.
++    /// Rows in each pool, the sink page included.
+     pub fn rows(self: *const KvPages) usize {
+-        return @as(usize, self.pages) * PAGE;
++        return (@as(usize, self.pages) + 1) * PAGE;
++    }
++
++    pub fn tokens(self: *const KvPages) u64 {
++        return @as(u64, self.pages) * PAGE;
++    }
++
++    pub fn available(self: *const KvPages) u32 {
++        return @intCast(self.free.items.len);
++    }
++
++    /// Pages a request with this many positions reserves, at most a whole slot.
++    pub fn need(self: *const KvPages, positions: u64) u32 {
++        return @min(pagesFor(positions), self.per_slot);
++    }
++
++    /// Maps exactly `n` pool pages to the slot's first pages; n must not exceed owned + available. The table update
++    /// is queued on `stream`, after the work already queued there.
++    pub fn resize(self: *KvPages, eng: anytype, slot: usize, n: u32, stream: cuda_api.CUstream) !void {
++        std.debug.assert(n <= self.per_slot and n <= self.owned[slot] + self.available());
++        if (n == self.owned[slot]) return;
++        const row = self.host[slot * self.per_slot ..][0..self.per_slot];
++        while (self.owned[slot] < n) : (self.owned[slot] += 1) row[self.owned[slot]] = self.free.pop().?;
++        while (self.owned[slot] > n) {
++            self.owned[slot] -= 1;
++            self.free.appendAssumeCapacity(row[self.owned[slot]]);
++            row[self.owned[slot]] = self.sink();
++        }
++        try eng.cuda.htodAsync(self.table + slot * self.per_slot * 4, std.mem.sliceAsBytes(row), stream);
++    }
++
++    fn sink(self: *const KvPages) i32 {
++        return @intCast(self.pages);
+     }
+ };
++
++test "pages move between slots and unmapped entries point at the sink" {
++    const Fake = struct {
++        num_slots: u32 = 3,
++        max_seq: u32 = 3 * PAGE,
++        a: std.mem.Allocator = std.testing.allocator,
++        cuda: struct {
++            fn htod(_: @This(), _: CUdeviceptr, _: []const u8) !void {}
++            fn htodAsync(_: @This(), _: CUdeviceptr, _: []const u8, _: cuda_api.CUstream) !void {}
++        } = .{},
++        fn trackAlloc(_: *@This(), _: usize) !CUdeviceptr {
++            return 0;
++        }
++    };
++    var eng: Fake = .{};
++    var kv: KvPages = .{};
++    try kv.alloc(&eng, 4 * PAGE);
++    defer kv.deinit(eng.a);
++    try std.testing.expectEqual(@as(u32, 4), kv.pages);
++    try std.testing.expectEqual(@as(usize, 5 * PAGE), kv.rows());
++    try kv.resize(&eng, 0, 3, null);
++    try kv.resize(&eng, 2, 1, null);
++    try std.testing.expectEqual(@as(u32, 0), kv.available());
++    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2, 4, 4, 4, 3, 4, 4 }, kv.host);
++    try kv.resize(&eng, 0, 1, null);
++    try kv.resize(&eng, 1, 2, null);
++    try std.testing.expectEqualSlices(i32, &.{ 0, 4, 4, 1, 2, 4, 3, 4, 4 }, kv.host);
++    try std.testing.expectEqual(@as(u32, 2), kv.need(PAGE + 1));
++    try std.testing.expectEqual(@as(u32, 3), kv.need(100 * PAGE));
++}
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 7c5f750e9e..17aaa95ba1 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const engine_mod = @import("cuda_engine.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
++const kv_pages_mod = @import("cuda_kv_pages.zig");
+ const chat_mod = @import("chat.zig");
+ const draft_depth = @import("draft_depth.zig");
+ const CopyDrafts = @import("copy_drafts.zig").CopyDrafts;
+@@ -135,6 +136,9 @@ pub const Scheduler = struct {
+         waiting: usize,
+         requests_started: u64,
+         used_kv_tokens: u64,
++        /// KV pool size, and the part no running request holds (cached prefixes of idle slots count as free).
++        kv_pool_tokens: u64,
++        kv_free_tokens: u64,
+         prompt_tokens_total: u64,
+         prefill_cache_tokens_total: u64,
+         prefill_seconds_total: f64,
+@@ -157,10 +161,13 @@ pub const Scheduler = struct {
+         var running: usize = 0;
+         var used_kv: u64 = 0;
+         var gen_running: u64 = 0;
+-        for (self.active) |mreq| if (mreq) |r| {
++        const kv = &self.eng.kv_pages;
++        var held: u64 = 0;
++        for (self.active, 0..) |mreq, sl| if (mreq) |r| {
+             running += 1;
+             used_kv += r.pos;
+             gen_running += r.generated;
++            held += kv.owned[sl];
+         };
+         const pref = self.prefilling_count;
+         const dec = if (running > pref) running - pref else 0;
+@@ -176,6 +183,8 @@ pub const Scheduler = struct {
+             .waiting = self.pending.items.len,
+             .requests_started = self.requests_started,
+             .used_kv_tokens = used_kv,
++            .kv_pool_tokens = kv.tokens(),
++            .kv_free_tokens = kv.tokens() - held * kv_pages_mod.PAGE,
+             .prompt_tokens_total = self.prompt_tokens_total,
+             .prefill_cache_tokens_total = self.prefill_cache_tokens_total,
+             .prefill_seconds_total = @as(f64, @floatFromInt(self.prefill_ns_total)) / 1e9,
+@@ -469,6 +478,8 @@ pub const Scheduler = struct {
+         }
+     }
+ 
++    /// Gives the oldest pending request an idle slot and the KV pages its prompt and max_tokens can reach. With too few
++    /// free pages it takes those of other idle slots, dropping their cached prefixes, or waits for running requests.
+     fn admitOne(self: *Scheduler) ?*ReqState {
+         self.mu.lockUncancelable(self.io);
+         defer self.mu.unlock(self.io);
+@@ -482,8 +493,23 @@ pub const Scheduler = struct {
+             }
+         }
+         if (!any_idle) return null;
+-        const req = self.pending.orderedRemove(0);
++        const req = self.pending.items[0];
+         const match = self.eng.prefix.findBestIdle(idle_mask[0..self.active.len], req.prompt_ids, req.identity).?;
++        const kv = &self.eng.kv_pages;
++        const need = kv.need(@as(u64, req.prompt_ids.len) + req.max_tokens + engine_mod.ROUND_K_MAX);
++        var reclaimable = kv.owned[match.slot] + kv.available();
++        for (self.active, 0..) |mreq, sl| {
++            if (mreq == null and sl != match.slot) reclaimable += kv.owned[sl];
++        }
++        if (reclaimable < need) return null;
++        for (self.active, 0..) |mreq, sl| {
++            if (kv.owned[match.slot] + kv.available() >= need) break;
++            if (mreq != null or sl == match.slot or kv.owned[sl] == 0) continue;
++            self.eng.prefix.invalidateSlot(sl);
++            kv.resize(self.eng, sl, 0, self.eng.stream) catch return null;
++        }
++        kv.resize(self.eng, match.slot, need, self.eng.stream) catch return null;
++        _ = self.pending.orderedRemove(0);
+         req.slot = match.slot;
+         req.prefix_kind = match.kind;
+         req.prefix_matched = match.matched;
+@@ -501,11 +527,18 @@ pub const Scheduler = struct {
+         r.markDone(reason, failed);
+     }
+ 
+-    /// Frees the slot. Caller holds `mu`.
++    /// Frees the slot and its KV pages past the cached prefix, which later requests can still resume. Caller holds `mu`.
+     fn releaseLocked(self: *Scheduler, slot: usize) void {
+         if (self.active[slot]) |r| self.accountFinished(r);
+         self.active[slot] = null;
+         self.copy.release(slot);
++        const sp = &self.eng.prefix.slots[slot];
++        const kv = &self.eng.kv_pages;
++        const keep = @min(kv.need(@max(sp.live_tokens.items.len, sp.snap_tokens.items.len)), kv.owned[slot]);
++        kv.resize(self.eng, slot, keep, self.eng.stream) catch {
++            // The table on the GPU may be stale: drop the prefix so nothing reads the pages again.
++            self.eng.prefix.invalidateSlot(slot);
++        };
+     }
+ 
+     /// A request left its slot: fold it into the finished-request totals. Caller holds `mu`.
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 1f8c7754ab..a134b01702 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -229,8 +229,8 @@ fn handleConn(
+     // No cumulative totals here, as upstream: a dashboard that finds them in /health skips the /metrics scrape.
+     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz"))) {
+         const st = shared.sched.snapshotStats();
+-        const pool_toks: u64 = @as(u64, shared.eng.num_slots) * shared.eng.max_seq;
+-        const free_toks: u64 = if (pool_toks > st.used_kv_tokens) pool_toks - st.used_kv_tokens else 0;
++        const pool_toks = st.kv_pool_tokens;
++        const free_toks = st.kv_free_tokens;
+         const resp = try std.fmt.allocPrint(
+             a,
+             "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[{s}],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.1},\"prefill_tokens_per_second\":{d:.1}}}}}",
+@@ -252,7 +252,7 @@ fn handleConn(
+     }
+     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/v1/metrics"))) {
+         const st = shared.sched.snapshotStats();
+-        const pool_toks: f64 = @floatFromInt(@as(u64, shared.eng.num_slots) * shared.eng.max_seq);
++        const pool_toks: f64 = @floatFromInt(st.kv_pool_tokens);
+         const kv_ratio: f64 = if (pool_toks > 0.0) @as(f64, @floatFromInt(st.used_kv_tokens)) / pool_toks else 0.0;
+         const pf_comp = st.prompt_tokens_total -| st.prefill_cache_tokens_total;
+         const f = st.fin;
+-- 
+2.56.1
+
