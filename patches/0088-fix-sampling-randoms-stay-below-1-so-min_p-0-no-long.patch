@@ -1,0 +1,29 @@
+From 1eabb6e2645bc08dedff89d49f0e58ed28b1d048 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:33:55 +0100
+Subject: [PATCH 88/89] fix: sampling randoms stay below 1, so min_p 0 no
+ longer picks an arbitrary token in 1.55% of draws
+
+---
+ zig/kernels/cuda/mistral5_prefill.cuh | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index ec435d830b..56cc000338 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -11,9 +11,10 @@ __device__ __forceinline__ uint32_t ml5_hash32(uint64_t seed, uint32_t a, uint32
+   return (uint32_t)x;
+ }
+ 
++// Uniform in (0, 1). The top value rounds to 1.0, a Gumbel score of +inf that would win from anywhere in the vocabulary.
+ __device__ __forceinline__ float ml5_u01(uint64_t seed, uint32_t a, uint32_t b) {
+   const uint32_t h = ml5_hash32(seed, a, b);
+-  return ((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
++  return fminf(((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
+ }
+ 
+ __device__ __forceinline__ float ml5_dot_mxfp4_blk(
+-- 
+2.56.1
+

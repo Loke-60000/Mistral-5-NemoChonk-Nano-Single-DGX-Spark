@@ -1,0 +1,41 @@
+From 02506b1688f9ae53d8b4b7ec6ef9449d46dd7cd5 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:33:55 +0100
+Subject: [PATCH 89/89] fix: sampled MTP needs top_p 0.9999, the verifier
+ ignores the nucleus below that
+
+---
+ zig/src/families/mistral5/cuda_mtp.zig  | 2 +-
+ zig/src/families/mistral5/scheduler.zig | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 90a8489beb..3222811bf6 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -641,7 +641,7 @@ pub fn forwardCopy(self: anytype, slot: i32, cur: i32, pos: i32, drafts: []const
+     return n_acc + 1;
+ }
+ 
+-/// Lossless sampled MTP round for S <= MAX_VERIFY_SEQS streams (temperature > 0, top_p >= 0.999, any min_p): draft
++/// Lossless sampled MTP round for S <= MAX_VERIFY_SEQS streams (temperature > 0, top_p >= 0.9999, any min_p): draft
+ /// `depth` tokens per stream from the MTP head's sampled logits, verify them in one base forward, then run exact
+ /// rejection sampling per stream on the GPU.
+ pub fn forwardMtpSampled(
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 17aaa95ba1..76bba499e8 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -340,7 +340,8 @@ pub const Scheduler = struct {
+                 if (pos_arr[i] < 1 or pos_arr[i] + @as(i32, @intCast(engine_mod.VERIFY_K)) >= @as(i32, @intCast(self.eng.max_seq)))
+                     can_mtp_pos = false;
+                 if (temps[i] > 0.0) all_greedy = false;
+-                if (temps[i] <= 0.0 or top_ps[i] < 0.999) all_sampled = false;
++                // The verifier samples without a nucleus, as the sampler itself does from top_p 0.9999 up.
++                if (temps[i] <= 0.0 or top_ps[i] < 0.9999) all_sampled = false;
+             }
+             const use_greedy_mtp = can_mtp_pos and all_greedy;
+             const use_sampled_mtp = can_mtp_pos and all_sampled;
+-- 
+2.56.1
+

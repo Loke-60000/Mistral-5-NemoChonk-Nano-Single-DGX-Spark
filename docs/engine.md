@@ -1,7 +1,7 @@
 # Engine
 
 The image runs TensorFold's standalone Mistral 5 server, `m5-server`. It is built from davidkinnes/TensorFold
-`feat/mistral5` at `152b6032a8` with the 87 patches in `patches/` applied in order. The patches change only the
+`feat/mistral5` at `152b6032a8` with the 89 patches in `patches/` applied in order. The patches change only the
 Mistral 5 server and its CUDA kernels.
 
 ## Weights
