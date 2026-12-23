@@ -1,0 +1,371 @@
+From c3370ad19542156bd54dedcfcf7f45b95f873bb3 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:52:53 +0100
+Subject: [PATCH 91/91] feature: draft head screened through the same 4-bit
+ copy, half the bytes per draft
+
+---
+ zig/kernels/cuda/mistral5_lm_screen.cuh      |  24 ++--
+ zig/src/families/mistral5/cuda_engine.zig    |   4 +-
+ zig/src/families/mistral5/cuda_lm_screen.zig | 114 ++++++++++---------
+ zig/src/families/mistral5/cuda_mtp.zig       |  19 +++-
+ 4 files changed, 88 insertions(+), 73 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_lm_screen.cuh b/zig/kernels/cuda/mistral5_lm_screen.cuh
+index 98f48e14f9..7e0ca1f37f 100644
+--- a/zig/kernels/cuda/mistral5_lm_screen.cuh
++++ b/zig/kernels/cuda/mistral5_lm_screen.cuh
+@@ -7,9 +7,6 @@ namespace ml5_lm_screen {
+ 
+ constexpr int BLOCK = 32;       // weights per 4-bit block, one u8 scale each
+ constexpr int PART_ROWS = 256;  // head rows per refine block
+-// Head rows per screen block. 256 long blocks for the whole head: with more blocks on an SM the GB10 reads slower, from
+-// too many places at once.
+-constexpr int SCREEN_ROWS = 1024;
+ constexpr float NEG = -1e30f;
+ 
+ // The copy is stored in tiles of 16 rows (one warp of the screen), four blocks of every row at a time, so that a warp
+@@ -44,22 +41,23 @@ __device__ __forceinline__ uint32_t code_pair(uint32_t w, int j) {
+   return reinterpret_cast<const uint32_t&>(v);
+ }
+ 
+-// Approximate logits of rows [part * 1024, + 1024) for H * 8 rows of X, and the best row per part. A warp takes 16 head
++// Approximate logits of rows [part * per, + per) for H * 8 rows of X, and the best row per part. A warp takes 16 head
+ // rows: lane l holds rows (l >> 2) and (l >> 2) + 8, columns 2 * (l & 3) and + 1 of each group of 8.
+ template <int H>
+ __device__ __forceinline__ void screen_part(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                             const float2* __restrict__ meta, const __nv_bfloat16* __restrict__ X,
+                                             float* __restrict__ approx, float* __restrict__ part_vals,
+-                                            int32_t* __restrict__ part_ids, int V, int K, int part, int b0, int cols) {
++                                            int32_t* __restrict__ part_ids, int V, int K, int num_parts, int part, int b0,
++                                            int cols) {
+   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+-  const int num_parts = V / SCREEN_ROWS;
++  const int per = V / num_parts;
+   float best[H][2];
+   int id[H][2];
+ #pragma unroll
+   for (int h = 0; h < H; ++h)
+ #pragma unroll
+-    for (int c = 0; c < 2; ++c) { best[h][c] = NEG; id[h][c] = part * SCREEN_ROWS; }
+-  for (int r0 = part * SCREEN_ROWS + warp * 16 + g; r0 < (part + 1) * SCREEN_ROWS; r0 += 64) {
++    for (int c = 0; c < 2; ++c) { best[h][c] = NEG; id[h][c] = part * per; }
++  for (int r0 = part * per + warp * 16 + g; r0 < (part + 1) * per; r0 += 64) {
+     float acc[H][4] = {};
+     for (int grp = 0; grp < K / (4 * BLOCK); ++grp) {
+       uint32_t w[2][4];
+@@ -245,13 +243,15 @@ __global__ void tf_ml5_lm_screen_build(const uint8_t* __restrict__ W, const floa
+   if (lane == 0) meta[r] = make_float2(unit, sqrtf(err2) * 1.001f + 6e-5f * sqrtf(norm2));
+ }
+ 
+-// Approximate logits [B][V] and the best approximate row of each part (grid.x = V / 1024 parts). margins (per row of X,
++// Approximate logits [B][V] and the best approximate row of each of the num_parts = grid.x parts. A few blocks per SM
++// are enough: with more of them the GB10 reads slower, from too many places at once. margins (per row of X,
+ // may be null): how far below the top logit rows still matter. When every row needs all its logits (inf) there is
+ // nothing to screen.
+ __global__ void tf_ml5_lm_screen(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                  const float2* __restrict__ meta, const __nv_bfloat16* __restrict__ X,
+                                  const float* __restrict__ margins, float* __restrict__ approx,
+-                                 float* __restrict__ part_vals, int32_t* __restrict__ part_ids, int B, int V, int K) {
++                                 float* __restrict__ part_vals, int32_t* __restrict__ part_ids, int B, int V, int K,
++                                 int num_parts) {
+   ML5_PDL_ENTRY();
+   const int part = blockIdx.x, b0 = blockIdx.y * ML5_GEMV_ROWS, cols = min(B - b0, ML5_GEMV_ROWS);
+   if (cols <= 0) return;
+@@ -260,8 +260,8 @@ __global__ void tf_ml5_lm_screen(const uint8_t* __restrict__ codes, const uint8_
+     for (int b = b0; b < b0 + cols; ++b) any |= margins[b] < INFINITY;
+     if (!any) return;
+   }
+-  if (cols <= 8) ml5_lm_screen::screen_part<1>(codes, scales, meta, X, approx, part_vals, part_ids, V, K, part, b0, cols);
+-  else ml5_lm_screen::screen_part<2>(codes, scales, meta, X, approx, part_vals, part_ids, V, K, part, b0, cols);
++  if (cols <= 8) ml5_lm_screen::screen_part<1>(codes, scales, meta, X, approx, part_vals, part_ids, V, K, num_parts, part, b0, cols);
++  else ml5_lm_screen::screen_part<2>(codes, scales, meta, X, approx, part_vals, part_ids, V, K, num_parts, part, b0, cols);
+ }
+ 
+ // cuts[b] = {lowest logit that still matters, |x_b|}. One 256-thread block per row of X: each warp computes the exact
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 5acaf9ccb9..98bb996db6 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -277,7 +277,7 @@ pub const Engine = struct {
+             try self.cuda.sync();
+         }
+         try self.cyber.load(&self, io);
+-        try self.lm_screen.build(&self);
++        try self.lm_screen.init(&self);
+         self.indexer.enable(self.layers);
+         const kv_tokens: u64 = if (std.c.getenv("M5_KV_TOKENS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.InvalidKvTokens else 0;
+         try self.kv_pages.alloc(&self, kv_tokens);
+@@ -548,7 +548,7 @@ pub const Engine = struct {
+ 
+     /// Logits of h [B, dim] into logits_buf for the samplers: exact wherever lm_screen's margins let a token be drawn.
+     fn sampledLogits(self: *Engine, h: CUdeviceptr, B: i32) !void {
+-        if (self.lm_screen.covers(B)) return self.lm_screen.logits(self, h, self.logits_buf, B);
++        if (self.lm_screen.head.covers(B)) return self.lm_screen.logits(self, &self.lm_screen.head, h, self.logits_buf, B);
+         try types.gemmFp8(self, self.lm_head, h, self.logits_buf, B, @intCast(self.cfg.vocab_size), @intCast(self.cfg.dim));
+     }
+ 
+diff --git a/zig/src/families/mistral5/cuda_lm_screen.zig b/zig/src/families/mistral5/cuda_lm_screen.zig
+index 659da73ede..073b17e26e 100644
+--- a/zig/src/families/mistral5/cuda_lm_screen.zig
++++ b/zig/src/families/mistral5/cuda_lm_screen.zig
+@@ -1,118 +1,126 @@
+ //! LM head reads through a 4-bit copy (kernels/cuda/mistral5_lm_screen.cuh): the copy bounds every logit, and only
+ //! rows that can still matter are computed from the FP8 weights. Same token ids as the full read, about half the bytes.
+-//! M5_LM_SCREEN=0 turns it off and frees the copy's 0.4 GiB.
++//! M5_LM_SCREEN=0 turns it off and frees the copies' 0.5 GiB.
+ const std = @import("std");
+ const cuda_api = @import("cuda_api.zig");
+ const types = @import("cuda_types.zig");
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ 
+ const MAX_ROWS: usize = types.GEMV_ROWS;
+-const SCREEN_ROWS = 1024; // ml5_lm_screen::SCREEN_ROWS
++const BUILD_ROWS = 1024;
+ const REFINE_ROWS = 256; // ml5_lm_screen::PART_ROWS
+ 
+-pub const LmScreen = struct {
++/// The 4-bit copy of one head (the full one, or the draft subset).
++pub const Copy = struct {
++    lin: types.Fp8Linear = .{},
++    vocab: i32 = 0,
++    /// Blocks of the screen pass: about three to five per SM, where the GB10 reads fastest.
++    parts: i32 = 0,
+     codes: CUdeviceptr = 0,
+     scales: CUdeviceptr = 0,
+     /// [vocab] {unit, error bound per |x|} f32 pairs.
+     meta: CUdeviceptr = 0,
++
++    /// Whether a pass of B rows can go through the copy.
++    pub fn covers(self: *const Copy, B: i32) bool {
++        return self.codes != 0 and B <= MAX_ROWS;
++    }
++};
++
++pub const LmScreen = struct {
++    head: Copy = .{},
++    draft: Copy = .{},
+     /// Approximate logits [MAX_ROWS, vocab] f32.
+     approx: CUdeviceptr = 0,
+     part_vals: CUdeviceptr = 0,
+     part_ids: CUdeviceptr = 0,
+     cuts: CUdeviceptr = 0,
+-    /// [MAX_ROWS] f32: how far below its top logit each row of the next sampled pass still needs exact logits.
++    /// [MAX_ROWS] f32: how far below its top logit each row of the next `logits` pass still needs exact logits.
+     margins: CUdeviceptr = 0,
+ 
+-    pub fn on(self: *const LmScreen) bool {
+-        return self.codes != 0;
+-    }
+-
+-    /// Builds the copy from the loaded head.
+-    pub fn build(self: *LmScreen, eng: anytype) !void {
+-        if (std.c.getenv("M5_LM_SCREEN")) |v| if (v[0] == '0') return;
++    /// Copies the loaded full head and allocates the buffers both heads share.
++    pub fn init(self: *LmScreen, eng: anytype) !void {
+         const vocab: usize = eng.cfg.vocab_size;
+-        const dim: usize = eng.cfg.dim;
+-        if (eng.lm_head.w == 0 or eng.lm_head.bf16 != 0 or vocab % SCREEN_ROWS != 0 or dim % 128 != 0) return;
+-        const codes = try eng.trackAlloc(vocab * (dim / 2));
+-        self.scales = try eng.trackAlloc(vocab * (dim / 32));
+-        self.meta = try eng.trackAlloc(vocab * 8);
++        self.head = try copyOf(eng, eng.lm_head, @intCast(vocab)) orelse return;
+         self.approx = try eng.trackAlloc(MAX_ROWS * vocab * 4);
+         self.part_vals = try eng.trackAlloc(MAX_ROWS * (vocab / REFINE_ROWS) * 4);
+         self.part_ids = try eng.trackAlloc(MAX_ROWS * (vocab / REFINE_ROWS) * 4);
+         self.cuts = try eng.trackAlloc(MAX_ROWS * 8);
+         self.margins = try eng.trackAlloc(MAX_ROWS * 4);
+-        self.codes = codes;
+-        var pw = eng.lm_head.w;
+-        var pws = eng.lm_head.scale;
+-        var pk: i32 = @intCast(dim);
+-        var args = [_]?*anyopaque{ &pw, &pws, &self.codes, &self.scales, &self.meta, &pk };
+-        try eng.cuda.launchOn(eng.stream, eng.k.lm_screen_build, .{ SCREEN_ROWS, @intCast(vocab / SCREEN_ROWS), 1 }, .{ 32, 1, 1 }, 0, &args);
+-        try eng.cuda.syncStream(eng.stream);
+     }
+ 
+-    /// Whether a pass of B rows can go through the copy.
+-    pub fn covers(self: *const LmScreen, B: i32) bool {
+-        return self.on() and B <= MAX_ROWS;
++    /// Copies the draft subset once its rows are on the device. Needs init's buffers.
++    pub fn addDraft(self: *LmScreen, eng: anytype, lin: types.Fp8Linear, vocab: i32) !void {
++        if (self.head.codes != 0) self.draft = try copyOf(eng, lin, vocab) orelse return;
++    }
++
++    fn copyOf(eng: anytype, lin: types.Fp8Linear, vocab: i32) !?Copy {
++        if (std.c.getenv("M5_LM_SCREEN")) |v| if (v[0] == '0') return null;
++        const n: usize = @intCast(vocab);
++        const dim: usize = eng.cfg.dim;
++        if (lin.w == 0 or lin.bf16 != 0 or n % BUILD_ROWS != 0 or dim % 128 != 0) return null;
++        var c = Copy{ .lin = lin, .vocab = vocab, .parts = @min(256, @divExact(vocab, REFINE_ROWS)) };
++        if (@rem(vocab, c.parts * 64) != 0) return null;
++        c.scales = try eng.trackAlloc(n * (dim / 32));
++        c.meta = try eng.trackAlloc(n * 8);
++        c.codes = try eng.trackAlloc(n * (dim / 2));
++        var pk: i32 = @intCast(dim);
++        var args = [_]?*anyopaque{ &c.lin.w, &c.lin.scale, &c.codes, &c.scales, &c.meta, &pk };
++        try eng.cuda.launchOn(eng.stream, eng.k.lm_screen_build, .{ BUILD_ROWS, @intCast(n / BUILD_ROWS), 1 }, .{ 32, 1, 1 }, 0, &args);
++        try eng.cuda.syncStream(eng.stream);
++        return c;
+     }
+ 
+     /// Queues the margins of the next `logits` pass: `rows_per_seq` consecutive rows for each request.
+     pub fn setMargins(self: *const LmScreen, eng: anytype, temps: []const f32, min_ps: []const f32, rows_per_seq: usize) !void {
+         const n = temps.len * rows_per_seq;
+-        if (!self.on() or n > MAX_ROWS) return;
++        if (self.margins == 0 or n > MAX_ROWS) return;
+         var m: [MAX_ROWS]f32 = undefined;
+         for (temps, min_ps, 0..) |t, p, i| @memset(m[i * rows_per_seq ..][0..rows_per_seq], samplerMargin(t, p));
+         try eng.cuda.htodAsync(self.margins, std.mem.sliceAsBytes(m[0..n]), eng.stream);
+     }
+ 
+-    /// Token ids of the top logits of x [B, dim], ties to the lower id.
+-    pub fn argmax(self: *const LmScreen, eng: anytype, x: CUdeviceptr, out_ids: CUdeviceptr, B: i32) !void {
+-        try self.screen(eng, x, 0, B);
++    /// Row ids of the top logits of x [B, dim], ties to the lower id.
++    pub fn argmax(self: *const LmScreen, eng: anytype, copy: *const Copy, x: CUdeviceptr, out_ids: CUdeviceptr, B: i32) !void {
++        try self.screen(eng, copy, x, 0, B);
+         var p = self.*;
+-        var pw = eng.lm_head.w;
+-        var pws = eng.lm_head.scale;
++        var c = copy.*;
+         var px = x;
+         var pb = B;
+-        var pv: i32 = @intCast(eng.cfg.vocab_size);
+         var pk: i32 = @intCast(eng.cfg.dim);
+-        var args = [_]?*anyopaque{ &pw, &pws, &p.meta, &px, &p.approx, &p.cuts, &p.part_vals, &p.part_ids, &pb, &pv, &pk };
+-        const parts = @divExact(pv, REFINE_ROWS);
++        var args = [_]?*anyopaque{ &c.lin.w, &c.lin.scale, &c.meta, &px, &p.approx, &p.cuts, &p.part_vals, &p.part_ids, &pb, &c.vocab, &pk };
++        var parts = @divExact(c.vocab, REFINE_ROWS);
+         try eng.cuda.launchOn(eng.stream, eng.k.lm_refine_argmax, .{ @intCast(parts), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+         var po = out_ids;
+-        var pnp = parts;
+-        var red = [_]?*anyopaque{ &p.part_vals, &p.part_ids, &po, &pb, &pnp };
++        var red = [_]?*anyopaque{ &p.part_vals, &p.part_ids, &po, &pb, &parts };
+         try eng.cuda.launchOn(eng.stream, eng.k.argmax_reduce, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &red);
+     }
+ 
+     /// BF16 logits [B, vocab] of x. Rows further below the top than the margins allow come out as -inf.
+-    pub fn logits(self: *const LmScreen, eng: anytype, x: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
+-        try self.screen(eng, x, self.margins, B);
++    pub fn logits(self: *const LmScreen, eng: anytype, copy: *const Copy, x: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
++        try self.screen(eng, copy, x, self.margins, B);
+         var p = self.*;
+-        var pw = eng.lm_head.w;
+-        var pws = eng.lm_head.scale;
++        var c = copy.*;
+         var px = x;
+         var po = out;
+         var pb = B;
+-        var pv: i32 = @intCast(eng.cfg.vocab_size);
+         var pk: i32 = @intCast(eng.cfg.dim);
+-        var args = [_]?*anyopaque{ &pw, &pws, &p.meta, &px, &p.approx, &p.cuts, &po, &pb, &pv, &pk };
+-        try eng.cuda.launchOn(eng.stream, eng.k.lm_refine_logits, .{ @intCast(@divExact(pv, REFINE_ROWS)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++        var args = [_]?*anyopaque{ &c.lin.w, &c.lin.scale, &c.meta, &px, &p.approx, &p.cuts, &po, &pb, &c.vocab, &pk };
++        try eng.cuda.launchOn(eng.stream, eng.k.lm_refine_logits, .{ @intCast(@divExact(c.vocab, REFINE_ROWS)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+     }
+ 
+     /// Approximate logits into approx and each row's cutoff into cuts.
+-    fn screen(self: *const LmScreen, eng: anytype, x: CUdeviceptr, margins: CUdeviceptr, B: i32) !void {
+-        std.debug.assert(self.covers(B));
++    fn screen(self: *const LmScreen, eng: anytype, copy: *const Copy, x: CUdeviceptr, margins: CUdeviceptr, B: i32) !void {
++        std.debug.assert(copy.covers(B));
+         var p = self.*;
++        var c = copy.*;
+         var pm = margins;
+-        var pw = eng.lm_head.w;
+-        var pws = eng.lm_head.scale;
+         var px = x;
+         var pb = B;
+-        var pv: i32 = @intCast(eng.cfg.vocab_size);
+         var pk: i32 = @intCast(eng.cfg.dim);
+-        var pnp = @divExact(pv, SCREEN_ROWS);
+-        var args = [_]?*anyopaque{ &p.codes, &p.scales, &p.meta, &px, &pm, &p.approx, &p.part_vals, &p.part_ids, &pb, &pv, &pk };
+-        try eng.cuda.launchOn(eng.stream, eng.k.lm_screen, .{ @intCast(pnp), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+-        var cut = [_]?*anyopaque{ &pw, &pws, &px, &p.part_vals, &p.part_ids, &pm, &p.cuts, &pb, &pk, &pnp };
++        var args = [_]?*anyopaque{ &c.codes, &c.scales, &c.meta, &px, &pm, &p.approx, &p.part_vals, &p.part_ids, &pb, &c.vocab, &pk, &c.parts };
++        try eng.cuda.launchOn(eng.stream, eng.k.lm_screen, .{ @intCast(c.parts), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
++        var cut = [_]?*anyopaque{ &c.lin.w, &c.lin.scale, &px, &p.part_vals, &p.part_ids, &pm, &p.cuts, &pb, &pk, &c.parts };
+         try eng.cuda.launchOn(eng.stream, eng.k.lm_cut, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &cut);
+     }
+ };
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index e456962d49..b50cf807b2 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -4,6 +4,7 @@ const config_mod = @import("config.zig");
+ const cuda_api = @import("cuda_api.zig");
+ const types = @import("cuda_types.zig");
+ const indexer_mod = @import("cuda_indexer.zig");
++const screen_mod = @import("cuda_lm_screen.zig");
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+ 
+ pub const MTP_DEPTH: usize = 3;
+@@ -263,6 +264,7 @@ pub fn loadDraftVocab(eng: anytype, io: std.Io, path: []const u8) !void {
+     for (0..MTP_DEPTH * MAX_VERIFY_SEQS) |k| try eng.cuda.htod(eng.mtp.draft_logits + k * vocab * 2, std.mem.sliceAsBytes(neg_inf));
+     try eng.cuda.syncStream(eng.stream);
+     d.n = @intCast(n);
++    try eng.lm_screen.addDraft(eng, d.lin, d.n);
+     std.debug.print("Draft head: {d} of {d} vocabulary rows from {s}\n", .{ n, vocab, path });
+ }
+ 
+@@ -270,7 +272,7 @@ pub fn loadDraftVocab(eng: anytype, io: std.Io, path: []const u8) !void {
+ pub fn launchDraftArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
+     const d = &eng.mtp.draft;
+     if (d.n == 0) return launchFusedLmHeadArgmax(eng, x_ptr, out_ids_ptr, B);
+-    try launchHeadArgmax(eng, d.lin, d.n, x_ptr, out_ids_ptr, B);
++    try launchHeadArgmax(eng, d.lin, &eng.lm_screen.draft, d.n, x_ptr, out_ids_ptr, B);
+     var pi = d.ids;
+     var px = out_ids_ptr;
+     var pb = B;
+@@ -278,13 +280,17 @@ pub fn launchDraftArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdevice
+     try eng.cuda.launchOn(eng.stream, eng.k.map_ids, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+ }
+ 
+-/// Sampled draft logits for one row: the subset head scattered into a full row that is -inf elsewhere.
++/// Sampled draft logits, one row per stream, for the margins set last: the subset head scattered into a full row that is -inf elsewhere.
+ pub fn draftLogits(eng: anytype, x_ptr: CUdeviceptr, out_full: CUdeviceptr, B: i32) !void {
+     const d = &eng.mtp.draft;
+     const dim: i32 = @intCast(eng.cfg.dim);
+     const vocab: i32 = @intCast(eng.cfg.vocab_size);
+     if (d.n == 0) return types.gemmFp8(eng, eng.lm_head, x_ptr, out_full, B, vocab, dim);
+-    try types.gemmFp8(eng, d.lin, x_ptr, d.sub_logits, B, d.n, dim);
++    if (eng.lm_screen.draft.covers(B)) {
++        try eng.lm_screen.logits(eng, &eng.lm_screen.draft, x_ptr, d.sub_logits, B);
++    } else {
++        try types.gemmFp8(eng, d.lin, x_ptr, d.sub_logits, B, d.n, dim);
++    }
+     var ps = d.sub_logits;
+     var pi = d.ids;
+     var po = out_full;
+@@ -295,8 +301,7 @@ pub fn draftLogits(eng: anytype, x_ptr: CUdeviceptr, out_full: CUdeviceptr, B: i
+ }
+ 
+ pub fn launchFusedLmHeadArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
+-    if (eng.lm_screen.covers(B)) return eng.lm_screen.argmax(eng, x_ptr, out_ids_ptr, B);
+-    return launchHeadArgmax(eng, eng.lm_head, @intCast(eng.cfg.vocab_size), x_ptr, out_ids_ptr, B);
++    return launchHeadArgmax(eng, eng.lm_head, &eng.lm_screen.head, @intCast(eng.cfg.vocab_size), x_ptr, out_ids_ptr, B);
+ }
+ 
+ /// Argmax over BF16 logits [B, vocab] already in memory, split across LM_ARGMAX_PARTS blocks per row.
+@@ -316,7 +321,8 @@ pub fn launchLogitsArgmax(eng: anytype, logits: CUdeviceptr, vocab: i32, out_ids
+     try eng.cuda.launchOn(eng.stream, eng.k.argmax_reduce, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args2);
+ }
+ 
+-fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, vocab: i32, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
++fn launchHeadArgmax(eng: anytype, head: types.Fp8Linear, copy: *const screen_mod.Copy, vocab: i32, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
++    if (copy.covers(B)) return eng.lm_screen.argmax(eng, copy, x_ptr, out_ids_ptr, B);
+     const dim: i32 = @intCast(eng.cfg.dim);
+     var pw = head.w;
+     var psc = head.scale;
+@@ -692,6 +698,7 @@ pub fn forwardMtpSampled(
+         for (0..S) |i| seeds[d][i] = rngs[i].random().int(u64);
+     }
+     // 1. Draft rows go to draft_logits[d][i]; the sampled ids feed the next step and the verify rows.
++    try self.lm_screen.setMargins(self, temps, min_ps, 1);
+     for (0..depth) |d| {
+         const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+         const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+-- 
+2.56.1
+
