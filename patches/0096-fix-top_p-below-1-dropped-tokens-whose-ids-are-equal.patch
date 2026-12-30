@@ -1,0 +1,116 @@
+From cc070d8211b11014b8bcaf091e6931d58113491c Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:11:40 +0100
+Subject: [PATCH 96/98] fix: top_p below 1 dropped tokens whose ids are equal
+ modulo 256
+
+Each of the 256 threads kept only its best token, and the nucleus was cut from those. The cutoff logit now comes from the mass of the whole row, and the token is drawn like without a nucleus.
+---
+ zig/kernels/cuda/mistral5_sampling.cuh | 84 +++++++++-----------------
+ 1 file changed, 29 insertions(+), 55 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_sampling.cuh b/zig/kernels/cuda/mistral5_sampling.cuh
+index bdb5b51c10..20343bb4aa 100644
+--- a/zig/kernels/cuda/mistral5_sampling.cuh
++++ b/zig/kernels/cuda/mistral5_sampling.cuh
+@@ -107,6 +107,33 @@ __device__ __forceinline__ float gumbel(uint64_t seed, uint32_t a, uint32_t toke
+ __device__ __forceinline__ float min_p_cut(float top, float temp, float min_p) {
+   return (min_p > 0.0f) ? (top + temp * logf(min_p)) : NONE;
+ }
++
++// BF16 values in numeric order as integers, and back.
++__device__ __forceinline__ int bf16_rank(float v) {
++  const int bits = __float_as_uint(v) >> 16;
++  return (bits & 0x8000) ? -(bits & 0x7fff) : bits;
++}
++__device__ __forceinline__ float bf16_at(int rank) {
++  return __uint_as_float((uint32_t)(rank < 0 ? (0x8000 | -rank) : rank) << 16);
++}
++
++// The highest logit c such that the tokens at or above c hold top_p of the mass at or above `cut`. Tokens tied at c
++// all stay in. The mass only grows as c falls, also in floats, so a bisection over the BF16 values finds it.
++__device__ __forceinline__ float nucleus_cut(const __nv_bfloat16* __restrict__ row, int V, const Reducer& red,
++                                             float top, float cut, float inv_t, float top_p) {
++  auto mass = [&](float c) {
++    float z = 0.0f;
++    scan(row, V, [&](int, float v) { if (v >= c) z += expf((v - top) * inv_t); });
++    return red.sum(z);
++  };
++  const float need = fmaxf(top_p * mass(cut), 0x1p-126f);
++  int in = bf16_rank(cut) - 1, out = bf16_rank(top) + 1;
++  while (out - in > 1) {
++    const int mid = in + (out - in) / 2;
++    if (mass(fmaxf(bf16_at(mid), cut)) >= need) in = mid; else out = mid;
++  }
++  return fmaxf(bf16_at(in), cut);
++}
+ }  // namespace ml5_sampling
+ 
+ extern "C" {
+@@ -139,61 +166,8 @@ __global__ void tf_ml5_sample_topp_bf16(
+   }
+ 
+   const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+-  const float cut = min_p_cut(top.score, temp, min_ps[b]);
+-  if (top_p < 0.9999f) {
+-    const int tid = threadIdx.x;
+-    const float thresh = cut, m_logit = top.score;
+-    const uint64_t seed = seeds[b];
+-    // Nucleus top_p < 1.0: each thread keeps its best candidate above threshold, then thread 0 sorts top-256.
+-    float t_best = -1e30f;
+-    int32_t t_id = 0;
+-    for (int i = tid; i < V; i += 256) {
+-      const float v = __bfloat162float(row[i]);
+-      if (v >= thresh && v > t_best) { t_best = v; t_id = i; }
+-    }
+-    s_val[tid] = t_best;
+-    s_tok[tid] = t_id;
+-    __syncthreads();
+-    if (tid == 0) {
+-      // Extract top-64 by selection sort (only 64x256 ops = ~10 us).
+-      float pv[64];
+-      int32_t pi[64];
+-      int cnt = 0;
+-      float psum = 0.0f;
+-      for (int k = 0; k < 64; ++k) {
+-        int best = k;
+-        for (int j = k + 1; j < 256; ++j) {
+-          if (s_val[j] > s_val[best]) best = j;
+-        }
+-        if (s_val[best] <= -1e29f) break;
+-        float tv = s_val[k]; s_val[k] = s_val[best]; s_val[best] = tv;
+-        int32_t ti = s_tok[k]; s_tok[k] = s_tok[best]; s_tok[best] = ti;
+-        pv[cnt] = expf((s_val[k] - m_logit) * inv_t);
+-        pi[cnt] = s_tok[k];
+-        psum += pv[cnt];
+-        cnt++;
+-      }
+-      if (cnt == 0 || psum <= 0.0f) { out_ids[b] = s_tok[0]; return; }
+-      float cum = 0.0f;
+-      int cut = cnt;
+-      const float lim = fminf(fmaxf(top_p, 0.01f), 1.0f) * psum;
+-      for (int k = 0; k < cnt; ++k) {
+-        cum += pv[k];
+-        if (cum >= lim) { cut = k + 1; break; }
+-      }
+-      float sub = 0.0f;
+-      for (int k = 0; k < cut; ++k) sub += pv[k];
+-      const float r = ml5_u01(seed, (uint32_t)b, 0x12345678u) * sub;
+-      float acc = 0.0f;
+-      int32_t chosen = pi[cut - 1];
+-      for (int k = 0; k < cut; ++k) {
+-        acc += pv[k];
+-        if (r <= acc) { chosen = pi[k]; break; }
+-      }
+-      out_ids[b] = chosen;
+-    }
+-    return;
+-  }
++  float cut = min_p_cut(top.score, temp, min_ps[b]);
++  if (top_p < 0.9999f) cut = nucleus_cut(row, V, red, top.score, cut, inv_t, top_p);
+ 
+   const uint64_t seed = seeds[b];
+   Candidate pick = {NONE, top.token};
+-- 
+2.56.1
+
