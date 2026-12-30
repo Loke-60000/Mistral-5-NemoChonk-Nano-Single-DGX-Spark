@@ -1,0 +1,41 @@
+From 5c595ec902a2d4530fc79829bbdef17b380aa17f Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:28:23 +0100
+Subject: [PATCH 93/98] feature: GDP state loads and stores four floats at a
+ time
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 17aa7c70dd..f77deeed5d 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -438,11 +438,10 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+ 
+   // Load this thread's row of S[DV, DK] into registers s[4][4] once.
+   const int64_t s_base = ((int64_t)sl * n_heads + hd) * DV * DK + (int64_t)vrow * DK;
+-  float s[4][4];
++  __align__(16) float s[4][4];
+ #pragma unroll
+   for (int c = 0; c < 4; ++c)
+-#pragma unroll
+-    for (int i = 0; i < 4; ++i) s[c][i] = s_pool[s_base + col[c] + i];
++    *reinterpret_cast<float4*>(s[c]) = *reinterpret_cast<const float4*>(s_pool + s_base + col[c]);
+ 
+   auto add_scaled = [](float (&x)[4], float a, const float4 y) {
+     x[0] = fmaf(a, y.x, x[0]); x[1] = fmaf(a, y.y, x[1]);
+@@ -484,8 +483,7 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+   auto store_state = [&] {
+ #pragma unroll
+     for (int c = 0; c < 4; ++c)
+-#pragma unroll
+-      for (int i = 0; i < 4; ++i) s_pool[s_base + col[c] + i] = s[c][i];
++      *reinterpret_cast<float4*>(s_pool + s_base + col[c]) = *reinterpret_cast<const float4*>(s[c]);
+     if (q_ch >= 0) {
+       __nv_bfloat16* st = q_conv_pool + ((int64_t)sl * q_dim + q_ch) * 3;
+       st[0] = __float2bfloat16(qc0); st[1] = __float2bfloat16(qc1); st[2] = __float2bfloat16(qc2);
+-- 
+2.56.1
+

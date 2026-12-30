@@ -1,0 +1,819 @@
+From 270482b0e2944576e97bc2a7a8b15bdab8c851b6 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:27:32 +0100
+Subject: [PATCH 92/98] feature: GDP state kept as a step log between rounds, a
+ ninth of the writes and no draft rollback
+
+---
+ zig/kernels/cuda/mistral5_fast.cuh         | 173 +++++++++++----------
+ zig/src/families/mistral5/cuda_engine.zig  |  87 ++++++-----
+ zig/src/families/mistral5/cuda_gdp_log.zig | 104 +++++++++++++
+ zig/src/families/mistral5/cuda_mtp.zig     |  83 +---------
+ zig/src/families/mistral5/cuda_types.zig   |   4 +-
+ 5 files changed, 254 insertions(+), 197 deletions(-)
+ create mode 100644 zig/src/families/mistral5/cuda_gdp_log.zig
+
+diff --git a/zig/kernels/cuda/mistral5_fast.cuh b/zig/kernels/cuda/mistral5_fast.cuh
+index 2b3285afa9..17aa7c70dd 100644
+--- a/zig/kernels/cuda/mistral5_fast.cuh
++++ b/zig/kernels/cuda/mistral5_fast.cuh
+@@ -361,21 +361,42 @@ __global__ void tf_ml5_argmax_reduce(
+   if (threadIdx.x == 0) out_ids[b] = si[0];
+ }
+ 
+-// Fused register-resident GDP chain (512t/head, conv1d+SiLU, L2-norm, 3-HH regs, Gated RMSNorm, snaps).
++// Everything one GDP step does to one head's state: S = decay * S, then S += delta_h * key_h for h = 0..2, and the raw
++// projections its conv1d windows take in. 3.7 KB against 32 KB for S itself.
++// The log is [slots, ML5_GDP_LOG_STEPS, heads]; the step count matches cuda_gdp_log.zig.
++struct Ml5GdpStep {
++  __align__(16) float key[3 * 128];
++  float delta[3 * 64];
++  __nv_bfloat16 k_in[3 * 128];
++  __nv_bfloat16 v_in[3 * 64];
++  __nv_bfloat16 q_in[128];
++  float decay;
++};
++constexpr int ML5_GDP_LOG_STEPS = 15;
++struct Ml5GdpPending {
++  int steps;
++  int fold;
++};
++
++// Fused register-resident GDP chain (512t/head, conv1d+SiLU, L2-norm, 3-HH regs, Gated RMSNorm).
+ // One value row per 8 lanes, as in tf_ml5_gdp_prefill_recur: the Householder and readout reductions add the same
+ // operands in the same order as lane 0's xor/shfl_down tree over 32 lanes of 4 key columns each. A thread holds the
+ // columns of four of those lanes (v, v+16, v+8, v+24 with v = lane & 7), so the first two tree levels add in
+ // registers and the last three are xor shuffles inside the row's 8 lanes, which then all hold the row sum.
+ // The next step's raw inputs are fetched while the current step runs.
++//
++// The pools hold a slot's state as of some earlier step; pending[seq] says how many logged steps to replay on top
++// before this call's own. With log_steps the call logs its steps and leaves the pools alone, unless pending[seq].fold
++// first moves them past the replayed steps. A rejected draft then costs nothing: the next call replays fewer steps.
++// Without log_steps the pools get the final state. steps_per_seq = 0 only brings them up to date.
+ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+     float* __restrict__ s_pool,
+     __nv_bfloat16* __restrict__ q_conv_pool,
+     __nv_bfloat16* __restrict__ k_conv_pool,
+     __nv_bfloat16* __restrict__ v_conv_pool,
+-    float* __restrict__ s_snaps,
+-    __nv_bfloat16* __restrict__ q_conv_snaps,
+-    __nv_bfloat16* __restrict__ k_conv_snaps,
+-    __nv_bfloat16* __restrict__ v_conv_snaps,
++    Ml5GdpStep* log_pool,
++    const Ml5GdpPending* __restrict__ pending,
++    int log_steps,
+     const __nv_bfloat16* __restrict__ Q_in,
+     const __nv_bfloat16* __restrict__ K_in,
+     const __nv_bfloat16* __restrict__ V_in,
+@@ -423,6 +444,11 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) s[c][i] = s_pool[s_base + col[c] + i];
+ 
++  auto add_scaled = [](float (&x)[4], float a, const float4 y) {
++    x[0] = fmaf(a, y.x, x[0]); x[1] = fmaf(a, y.y, x[1]);
++    x[2] = fmaf(a, y.z, x[2]); x[3] = fmaf(a, y.w, x[3]);
++  };
++
+   const int q_dim = n_heads * DK;
+   const int k_dim = n_heads * HH * DK;
+   const int v_dim = n_heads * HH * DV;
+@@ -455,6 +481,52 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+     vw0 = __bfloat162float(cw[0]); vw1 = __bfloat162float(cw[1]); vw2 = __bfloat162float(cw[2]); vw3 = __bfloat162float(cw[3]);
+   }
+ 
++  auto store_state = [&] {
++#pragma unroll
++    for (int c = 0; c < 4; ++c)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) s_pool[s_base + col[c] + i] = s[c][i];
++    if (q_ch >= 0) {
++      __nv_bfloat16* st = q_conv_pool + ((int64_t)sl * q_dim + q_ch) * 3;
++      st[0] = __float2bfloat16(qc0); st[1] = __float2bfloat16(qc1); st[2] = __float2bfloat16(qc2);
++    }
++    if (k_ch >= 0) {
++      __nv_bfloat16* st = k_conv_pool + ((int64_t)sl * k_dim + k_ch) * 3;
++      st[0] = __float2bfloat16(kc0); st[1] = __float2bfloat16(kc1); st[2] = __float2bfloat16(kc2);
++    }
++    if (v_ch >= 0) {
++      __nv_bfloat16* st = v_conv_pool + ((int64_t)sl * v_dim + v_ch) * 3;
++      st[0] = __float2bfloat16(vc0); st[1] = __float2bfloat16(vc1); st[2] = __float2bfloat16(vc2);
++    }
++  };
++  auto shift_convs = [&](float q, float k, float v) {
++    qc0 = qc1; qc1 = qc2; qc2 = q;
++    kc0 = kc1; kc1 = kc2; kc2 = k;
++    vc0 = vc1; vc1 = vc2; vc2 = v;
++  };
++
++  Ml5GdpStep* const slot_log = log_pool + ((int64_t)sl * ML5_GDP_LOG_STEPS) * n_heads + hd;
++  const int n_pending = pending[seq].steps;
++  for (int p = 0; p < n_pending; ++p) {
++    const Ml5GdpStep* e = slot_log + (int64_t)p * n_heads;
++    shift_convs(q_ch >= 0 ? __bfloat162float(e->q_in[t]) : 0.f, k_ch >= 0 ? __bfloat162float(e->k_in[t]) : 0.f,
++                v_ch >= 0 ? __bfloat162float(e->v_in[t]) : 0.f);
++    const float dec = e->decay;
++#pragma unroll
++    for (int c = 0; c < 4; ++c)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) s[c][i] *= dec;
++#pragma unroll
++    for (int h = 0; h < HH; ++h) {
++      const float delta = e->delta[h * DV + vrow];
++#pragma unroll
++      for (int c = 0; c < 4; ++c) add_scaled(s[c], delta, *reinterpret_cast<const float4*>(&e->key[h * DK + col[c]]));
++    }
++  }
++  const bool fold = log_steps && pending[seq].fold != 0;
++  if (fold) store_state();
++  Ml5GdpStep* const new_log = slot_log + (int64_t)(fold ? 0 : n_pending) * n_heads;
++
+   // Per-head constants and a step's raw global inputs, kept as BF16 until used so the loads stay in flight.
+   const __nv_bfloat16 dt_b = dt_bias[hd], a_l = a_log[hd];
+   const __nv_bfloat16 o_w = (t < DV) ? o_norm_w[hd * DV + t] : __nv_bfloat16{};
+@@ -482,18 +554,16 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+     if (q_ch >= 0) {
+       const float cur = __bfloat162float(in_q);
+       qs[t] = silu_f32(qc0 * qw0 + qc1 * qw1 + qc2 * qw2 + cur * qw3);
+-      qc0 = qc1; qc1 = qc2; qc2 = cur;
+     }
+     if (k_ch >= 0) {
+       const float cur = __bfloat162float(in_k);
+       ks[t] = silu_f32(kc0 * kw0 + kc1 * kw1 + kc2 * kw2 + cur * kw3);
+-      kc0 = kc1; kc1 = kc2; kc2 = cur;
+     }
+     if (v_ch >= 0) {
+       const float cur = __bfloat162float(in_v);
+       vs[t] = silu_f32(vc0 * vw0 + vc1 * vw1 + vc2 * vw2 + cur * vw3);
+-      vc0 = vc1; vc1 = vc2; vc2 = cur;
+     }
++    shift_convs(__bfloat162float(in_q), __bfloat162float(in_k), __bfloat162float(in_v));
+     if (t == 0) {
+       const float dx = __bfloat162float(in_d) + __bfloat162float(dt_b);
+       const float sp = (dx <= 20.0f) ? logf(1.0f + expf(dx)) : dx;
+@@ -521,6 +591,14 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+     }
+     __syncthreads();
+ 
++    Ml5GdpStep* const e = new_log + (int64_t)step * n_heads;
++    if (log_steps) {
++      if (t < HH * DK) { e->key[t] = ks[t]; e->k_in[t] = in_k; }
++      if (t < HH * DV) e->v_in[t] = in_v;
++      if (t < DK) e->q_in[t] = in_q;
++      if (t == 0) e->decay = s_decay;
++    }
++
+     // 3. Apply decay once + 3 sequential Householder updates 100% in registers!
+     const float dec = s_decay;
+ #pragma unroll
+@@ -552,10 +630,8 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+       }
+       const float delta = bh * (vs[h * DV + vrow] - tree(p));
+ #pragma unroll
+-      for (int c = 0; c < 4; ++c) {
+-        s[c][0] = fmaf(delta, kk[c].x, s[c][0]); s[c][1] = fmaf(delta, kk[c].y, s[c][1]);
+-        s[c][2] = fmaf(delta, kk[c].z, s[c][2]); s[c][3] = fmaf(delta, kk[c].w, s[c][3]);
+-      }
++      for (int c = 0; c < 4; ++c) add_scaled(s[c], delta, kk[c]);
++      if (log_steps && v == 0) e->delta[h * DV + vrow] = delta;
+     }
+ 
+     // 4. Readout with Q + Gated RMSNorm (norm_before_gate=False, silu(gate)).
+@@ -585,46 +661,10 @@ __global__ void __launch_bounds__(512) tf_ml5_gdp_chain_fused(
+       out[(int64_t)row * o_dim + hd * DV + t] = __float2bfloat16(ys[t] * s_inv_rms * wv);
+     }
+ 
+-    // 5. Optional snapshot for MTP verify rollback. The last step needs none: a full accept keeps the live state.
+-    if (s_snaps != nullptr && step + 1 < steps_per_seq) {
+-      const int64_t snap_s_base = (((int64_t)seq * steps_per_seq + step) * n_heads + hd) * DV * DK;
+-#pragma unroll
+-      for (int c = 0; c < 4; ++c)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s_snaps[snap_s_base + (int64_t)vrow * DK + col[c] + i] = s[c][i];
+-      if (q_ch >= 0) {
+-        __nv_bfloat16* ds = q_conv_snaps + (((int64_t)seq * steps_per_seq + step) * q_dim + q_ch) * 3;
+-        ds[0] = __float2bfloat16(qc0); ds[1] = __float2bfloat16(qc1); ds[2] = __float2bfloat16(qc2);
+-      }
+-      if (k_ch >= 0) {
+-        __nv_bfloat16* ds = k_conv_snaps + (((int64_t)seq * steps_per_seq + step) * k_dim + k_ch) * 3;
+-        ds[0] = __float2bfloat16(kc0); ds[1] = __float2bfloat16(kc1); ds[2] = __float2bfloat16(kc2);
+-      }
+-      if (v_ch >= 0) {
+-        __nv_bfloat16* ds = v_conv_snaps + (((int64_t)seq * steps_per_seq + step) * v_dim + v_ch) * 3;
+-        ds[0] = __float2bfloat16(vc0); ds[1] = __float2bfloat16(vc1); ds[2] = __float2bfloat16(vc2);
+-      }
+-    }
+     __syncthreads();
+   }
+ 
+-  // Write final S and conv states back to global pool once.
+-#pragma unroll
+-  for (int c = 0; c < 4; ++c)
+-#pragma unroll
+-    for (int i = 0; i < 4; ++i) s_pool[s_base + col[c] + i] = s[c][i];
+-  if (q_ch >= 0) {
+-    __nv_bfloat16* st = q_conv_pool + ((int64_t)sl * q_dim + q_ch) * 3;
+-    st[0] = __float2bfloat16(qc0); st[1] = __float2bfloat16(qc1); st[2] = __float2bfloat16(qc2);
+-  }
+-  if (k_ch >= 0) {
+-    __nv_bfloat16* st = k_conv_pool + ((int64_t)sl * k_dim + k_ch) * 3;
+-    st[0] = __float2bfloat16(kc0); st[1] = __float2bfloat16(kc1); st[2] = __float2bfloat16(kc2);
+-  }
+-  if (v_ch >= 0) {
+-    __nv_bfloat16* st = v_conv_pool + ((int64_t)sl * v_dim + v_ch) * 3;
+-    st[0] = __float2bfloat16(vc0); st[1] = __float2bfloat16(vc1); st[2] = __float2bfloat16(vc2);
+-  }
++  if (!log_steps) store_state();
+ }
+ 
+ // MTP input prep: concat(rms_norm(emb[tid], norm_e), rms_norm(h, norm_h)) -> out[B, 2*dim].
+@@ -704,41 +744,6 @@ __global__ void tf_ml5_add_rms_norm(
+   }
+ }
+ 
+-// Streams to roll back after an MTP verify: slot, round index and accepted-draft count of each.
+-struct Ml5Rollback {
+-  int slot[4];
+-  int seq[4];
+-  int acc[4];
+-};
+-
+-// Restores GDP state + conv pools from snapshot `acc` of each rolled-back stream, for every GDP layer at once.
+-// tbl holds 8 pointers per layer: s, q_conv, k_conv, v_conv pools, then their snapshots.
+-// grid = (n_heads * 64 * 128 / 256, layers, streams), block = 256.
+-__global__ void tf_ml5_gdp_rollback(const unsigned long long* __restrict__ tbl, Ml5Rollback jobs, int steps_per_seq,
+-                                    int n_heads) {
+-  ML5_PDL_ENTRY();
+-  const unsigned long long* p = tbl + blockIdx.y * 8;
+-  float* s_pool = reinterpret_cast<float*>(p[0]);
+-  __nv_bfloat16* q_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[1]);
+-  __nv_bfloat16* k_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[2]);
+-  __nv_bfloat16* v_conv_pool = reinterpret_cast<__nv_bfloat16*>(p[3]);
+-  const float* s_snaps = reinterpret_cast<const float*>(p[4]);
+-  const __nv_bfloat16* q_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[5]);
+-  const __nv_bfloat16* k_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[6]);
+-  const __nv_bfloat16* v_conv_snaps = reinterpret_cast<const __nv_bfloat16*>(p[7]);
+-  const int sl = jobs.slot[blockIdx.z];
+-  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+-  const int64_t s_elems = (int64_t)n_heads * 64 * 128;
+-  const int64_t snap_slot = (int64_t)jobs.seq[blockIdx.z] * steps_per_seq + jobs.acc[blockIdx.z];
+-  if (idx < s_elems) s_pool[(int64_t)sl * s_elems + idx] = s_snaps[snap_slot * s_elems + idx];
+-  const int64_t q_elems = (int64_t)n_heads * 128 * 3;
+-  const int64_t k_elems = (int64_t)n_heads * 3 * 128 * 3;
+-  const int64_t v_elems = (int64_t)n_heads * 3 * 64 * 3;
+-  if (idx < q_elems) q_conv_pool[(int64_t)sl * q_elems + idx] = q_conv_snaps[snap_slot * q_elems + idx];
+-  if (idx < k_elems) k_conv_pool[(int64_t)sl * k_elems + idx] = k_conv_snaps[snap_slot * k_elems + idx];
+-  if (idx < v_elems) v_conv_pool[(int64_t)sl * v_elems + idx] = v_conv_snaps[snap_slot * v_elems + idx];
+-}
+-
+ // Writes draft step_idx of each sequence into its verify row (verify_tids[S * verify_k]) and advances mtp_pos.
+ __global__ void tf_ml5_mtp_advance_step(
+     const int32_t* __restrict__ draft_out,
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 98bb996db6..647aaffae2 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -10,6 +10,7 @@ const indexer_mod = @import("cuda_indexer.zig");
+ const cyber_mod = @import("cuda_cyber.zig");
+ const power_mod = @import("cuda_power.zig");
+ const kv_pages_mod = @import("cuda_kv_pages.zig");
++const GdpLog = @import("cuda_gdp_log.zig").GdpLog;
+ const LmScreen = @import("cuda_lm_screen.zig").LmScreen;
+ pub const Identity = cyber_mod.Identity;
+ const Allocator = std.mem.Allocator;
+@@ -90,6 +91,7 @@ pub const Engine = struct {
+     final_norm: CUdeviceptr = 0,
+     lm_head: Fp8Linear = .{},
+     lm_screen: LmScreen = .{},
++    gdp_log: GdpLog = .{},
+ 
+     layers: []LayerWeights,
+     gdp_pools: []GdpPool,
+@@ -284,6 +286,7 @@ pub const Engine = struct {
+         try types.allocRuntimeBuffers(&self);
+         if (self.indexer.on) try self.indexer.alloc(&self);
+         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
++        try self.gdp_log.alloc(&self);
+         try mtp_mod.allocRuntime(&self);
+         if (std.c.getenv("M5_DRAFT_VOCAB")) |p| try mtp_mod.loadDraftVocab(&self, io, std.mem.span(p));
+         self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
+@@ -332,7 +335,6 @@ pub const Engine = struct {
+         for (self.copy_graphs) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+-        if (self.mtp.snaps.len > 0) self.a.free(self.mtp.snaps);
+         if (self.mtp.backlog.count.len > 0) {
+             self.a.free(self.mtp.backlog.tids);
+             self.a.free(self.mtp.backlog.pos);
+@@ -376,6 +378,7 @@ pub const Engine = struct {
+             try self.cuda.zero(gp.k_conv_pool + slot * k_dim * 3 * 2, k_dim * 3 * 2);
+             try self.cuda.zero(gp.v_conv_pool + slot * v_dim * 3 * 2, v_dim * 3 * 2);
+         }
++        self.gdp_log.clear(slot);
+         self.mtp.backlog.count[slot] = 0;
+     }
+ 
+@@ -452,7 +455,7 @@ pub const Engine = struct {
+         return types.resolveLayerTarget(&self.cfg, l, rest[dot + 1 ..]);
+     }
+ 
+-    fn recordBatch(self: *Engine, n_seqs: i32, steps_per_seq: i32, write_snaps: bool, compute_logits: bool, fused_argmax: bool) !void {
++    fn recordBatch(self: *Engine, n_seqs: i32, steps_per_seq: i32, verify: bool, compute_logits: bool, fused_argmax: bool) !void {
+         const B: i32 = n_seqs * steps_per_seq;
+         self.decode_rows = steps_per_seq == 1;
+         defer self.decode_rows = false;
+@@ -491,7 +494,7 @@ pub const Engine = struct {
+             if (routed_side) |lane| routed_scale = try self.forkRouted(lane, &l.moe, B, dim, pq.shortcut);
+             if (l.spec.mixer) |mixer| {
+                 const scale = switch (mixer) {
+-                    .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps, pq.norm),
++                    .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, pq.norm),
+                     .sparse_mqa => try self.recordSparseMqa(l, B, steps_per_seq, dim, pq.norm),
+                     else => null,
+                 };
+@@ -532,7 +535,7 @@ pub const Engine = struct {
+ 
+         // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+         try streams.readNormLast(self, .{ .read_logit = self.readout_logit, .norm_w = self.final_norm, .out = self.norm_buf });
+-        if (write_snaps) {
++        if (verify) {
+             try self.cuda.dtodAsync(self.mtp.verify_base_h, self.norm_buf, @as(usize, @intCast(B)) * self.cfg.dim * 2, self.stream);
+         }
+         if (!compute_logits) return;
+@@ -554,11 +557,10 @@ pub const Engine = struct {
+ 
+     /// Returns the dequant scales mixer_out still needs (see types.gemmFp8Deferred).
+     /// norm_q: norm_buf's FP8 copy, if its norm wrote one.
+-    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool, norm_q: ?types.QuantX) !?types.PendingScale {
++    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, norm_q: ?types.QuantX) !?types.PendingScale {
+         const B: i32 = n_seqs * steps_per_seq;
+         const g = &l.gdp;
+         const gp = &self.gdp_pools[l.gdp_pool_idx];
+-        const sn = &self.mtp.snaps[l.gdp_pool_idx];
+         const q_dim: i32 = @intCast(self.cfg.gdp.n_qk_heads * self.cfg.gdp.qk_head_dim);
+         const k_dim: i32 = q_dim * @as(i32, @intCast(self.cfg.gdp.num_householder));
+         const v_dim: i32 = @intCast(self.cfg.gdp.n_v_heads * self.cfg.gdp.v_head_dim * self.cfg.gdp.num_householder);
+@@ -567,7 +569,7 @@ pub const Engine = struct {
+         const nb: i32 = nh * @as(i32, @intCast(self.cfg.gdp.num_householder));
+ 
+         // The parallel path applies the projections' dequant epilogues as its kernels load them.
+-        const parallel = n_seqs == 1 and steps_per_seq >= 32 and !write_snaps;
++        const parallel = n_seqs == 1 and steps_per_seq >= 32;
+         const x_in = types.Fp8Input.of(norm_q);
+         const q_scale = try types.gemmFp8Deferred(self, g.wq, self.norm_buf, x_in, self.gdp_q, B, q_dim, dim);
+         const k_scale = try types.gemmFp8Deferred(self, g.wk, self.norm_buf, x_in.again(), self.gdp_k, B, k_dim, dim);
+@@ -624,38 +626,46 @@ pub const Engine = struct {
+                 .{ v_scale, self.gdp_v, v_dim },
+                 .{ gate_scale, self.gdp_gate, o_dim },
+             }) |p| if (p[0]) |sc| try sc.apply(self, p[1], B, p[2]);
+-            var ps = gp.s_pool;
+-            var pqc = gp.q_conv_pool;
+-            var pkc = gp.k_conv_pool;
+-            var pvc = gp.v_conv_pool;
+-            var pss: CUdeviceptr = if (write_snaps) sn.s_snaps else 0;
+-            var pqs: CUdeviceptr = if (write_snaps) sn.q_conv_snaps else 0;
+-            var pks: CUdeviceptr = if (write_snaps) sn.k_conv_snaps else 0;
+-            var pvs: CUdeviceptr = if (write_snaps) sn.v_conv_snaps else 0;
+-            var pq = self.gdp_q;
+-            var pk = self.gdp_k;
+-            var pv = self.gdp_v;
+-            var pgate = self.gdp_gate;
+-            var pdec = self.gdp_decay_logit;
+-            var pbet = self.gdp_beta_logit;
+-            var pqcw = g.q_conv1d;
+-            var pkcw = g.k_conv1d;
+-            var pvcw = g.v_conv1d;
+-            var palog = g.a_log;
+-            var pdtb = g.dt_bias;
+-            var ponw = g.o_norm;
+-            var po = self.gdp_norm_out;
+-            var psl = self.d_seq_slots;
+-            var pns = n_seqs;
+-            var pst = steps_per_seq;
+-            var pnh = nh;
+-            var peps: f32 = self.cfg.norm_eps;
+-            var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &pss, &pqs, &pks, &pvs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
+-            try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
++            try self.launchGdpChain(l, n_seqs, steps_per_seq, if (self.prefill_identity == null) .logged else .settled);
+         }
+         return types.gemmFp8Deferred(self, g.wo, self.gdp_norm_out, .{ .quantize_scales_to = self.mixer_x_scale }, self.mixer_out, B, dim, o_dim);
+     }
+ 
++    /// The step-by-step GDP recurrence, its gated norm included. .logged logs the steps for the next round to replay
++    /// (GdpLog.begin must have run), .settled writes the final state to the pools.
++    pub fn launchGdpChain(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, state: enum { logged, settled }) !void {
++        const g = &l.gdp;
++        const gp = &self.gdp_pools[l.gdp_pool_idx];
++        const nh: i32 = @intCast(self.cfg.gdp.n_v_heads);
++        var ps = gp.s_pool;
++        var pqc = gp.q_conv_pool;
++        var pkc = gp.k_conv_pool;
++        var pvc = gp.v_conv_pool;
++        var plog = gp.log;
++        var ppend = self.gdp_log.d_pending;
++        var plogs: i32 = @intFromBool(state == .logged);
++        var pq = self.gdp_q;
++        var pk = self.gdp_k;
++        var pv = self.gdp_v;
++        var pgate = self.gdp_gate;
++        var pdec = self.gdp_decay_logit;
++        var pbet = self.gdp_beta_logit;
++        var pqcw = g.q_conv1d;
++        var pkcw = g.k_conv1d;
++        var pvcw = g.v_conv1d;
++        var palog = g.a_log;
++        var pdtb = g.dt_bias;
++        var ponw = g.o_norm;
++        var po = self.gdp_norm_out;
++        var psl = self.d_seq_slots;
++        var pns = n_seqs;
++        var pst = steps_per_seq;
++        var pnh = nh;
++        var peps: f32 = self.cfg.norm_eps;
++        var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &plog, &ppend, &plogs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
++        try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
++    }
++
+     /// Causal conv1d + SiLU of one GDP projection over a prefill chunk, then the conv state update.
+     /// scale: x's pending dequant epilogue, applied as the kernels load x.
+     fn recordGdpConv(self: *Engine, x: CUdeviceptr, scale: ?types.PendingScale, state: CUdeviceptr, w: CUdeviceptr, out: CUdeviceptr, B: i32, C: i32) !void {
+@@ -768,11 +778,13 @@ pub const Engine = struct {
+             try self.resetSlot(slot);
+             self.prefix.invalidateSlot(slot);
+         } else {
++            if (match_kind == .live) try self.gdp_log.settle(self, slot);
+             // Prefill rewrites the MTP entry at start_pos-1 and everything after it.
+             if (self.mtp.w.loaded) try mtp_mod.backlogFlush(self, slot, @intCast(start_pos - 1));
+         }
+         if (match_kind == .snap) {
+             const sh = try self.prefix.restorePromptSnap(self, slot);
++            self.gdp_log.clear(slot);
+             try self.cuda.dtodAsync(self.mtp.prev_chunk_h, sh, dim_bytes, self.stream);
+         } else if (match_kind == .live) {
+             try self.cuda.dtodAsync(self.mtp.prev_chunk_h, self.mtp.slot_base_h + slot * dim_bytes, dim_bytes, self.stream);
+@@ -785,6 +797,7 @@ pub const Engine = struct {
+         var h_pos: [MAX_PREFILL_CHUNK]i32 = undefined;
+         const seq_slot = [_]i32{@intCast(slot)};
+         try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&seq_slot), self.stream);
++        try self.gdp_log.begin(self, &seq_slot, 0);
+         const pdl = self.cuda.pdl;
+         defer self.cuda.pdl = pdl;
+ 
+@@ -938,6 +951,7 @@ pub const Engine = struct {
+             for (0..B) |i| try mtp_mod.backlogPush(self, @intCast(slots[i]), token_ids[i], positions[i]);
+         }
+         try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots), self.stream);
++        try self.gdp_log.begin(self, slots, 1);
+         try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(slots), self.stream);
+         try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
+         try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(positions), self.stream);
+@@ -948,6 +962,7 @@ pub const Engine = struct {
+         for (0..B) |i| {
+             const sl: usize = @intCast(slots[i]);
+             try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.norm_buf + i * dim_bytes, dim_bytes, self.stream);
++            self.gdp_log.keep(sl, 1);
+             self.prefix.appendLiveToken(self.a, sl, @intCast(token_ids[i]));
+         }
+ 
+@@ -979,10 +994,12 @@ pub const Engine = struct {
+         var out = [_]u32{0};
+         if (!compute_logits) {
+             try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&sl), self.stream);
++            try self.gdp_log.begin(self, &sl, 1);
+             try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(&sl), self.stream);
+             try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(&tid), self.stream);
+             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(&p), self.stream);
+             try self.recordBatch(1, 1, false, false, false);
++            self.gdp_log.keep(0, 1);
+             return 0;
+         }
+         try self.forwardDecodeBatch(&sl, &tid, &p, &t, &tp, &mp, &rngs, &out);
+diff --git a/zig/src/families/mistral5/cuda_gdp_log.zig b/zig/src/families/mistral5/cuda_gdp_log.zig
+new file mode 100644
+index 0000000000..f220e5bf1e
+--- /dev/null
++++ b/zig/src/families/mistral5/cuda_gdp_log.zig
+@@ -0,0 +1,104 @@
++//! Step log of the GDP state. Decode and verify rounds log what each step does to the recurrent state instead of
++//! writing the state back, and the next round replays the logged steps as it loads the state. A step is a ninth of
++//! the state's bytes, and rejected drafts are dropped by not counting them. Replies are unchanged: the replay runs
++//! the same float operations in the same order.
++const std = @import("std");
++const cuda_api = @import("cuda_api.zig");
++const config_mod = @import("config.zig");
++const types = @import("cuda_types.zig");
++const CUdeviceptr = cuda_api.CUdeviceptr;
++
++pub const GdpLog = struct {
++    /// Matches ML5_GDP_LOG_STEPS in mistral5_fast.cuh.
++    pub const CAPACITY: usize = types.CUBLAS_MIN_ROWS - 1;
++    const DEFAULT_LIMIT: usize = 4;
++
++    // Matches Ml5GdpPending in mistral5_fast.cuh.
++    const Pending = extern struct { steps: i32, fold: i32 };
++
++    d_pending: CUdeviceptr = 0,
++    /// Logged steps the pools don't hold yet, per slot.
++    steps: [types.MAX_DECODE_SLOTS]usize = @splat(0),
++    /// A round that would leave more logged steps than this first folds the pending ones into the pools.
++    limit: usize = DEFAULT_LIMIT,
++
++    pub fn stepBytes(cfg: *const config_mod.Config) usize {
++        const keys: usize = @as(usize, cfg.gdp.qk_head_dim) * cfg.gdp.num_householder;
++        const values: usize = @as(usize, cfg.gdp.v_head_dim) * cfg.gdp.num_householder;
++        const conv_inputs = keys + values + cfg.gdp.qk_head_dim;
++        return cfg.gdp.n_qk_heads * std.mem.alignForward(usize, (keys + values) * 4 + conv_inputs * 2 + 4, 16);
++    }
++
++    pub fn alloc(self: *GdpLog, eng: anytype) !void {
++        self.d_pending = try eng.trackAlloc(types.MAX_DECODE_SLOTS * @sizeOf(Pending));
++        if (std.c.getenv("M5_GDP_LOG")) |v| {
++            self.limit = @min(std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.InvalidGdpLog, CAPACITY);
++        }
++        for (eng.gdp_pools) |*gp| gp.log = try eng.trackAlloc(eng.num_slots * CAPACITY * stepBytes(&eng.cfg));
++    }
++
++    /// Before a round of `round_steps` steps on each of `slots`.
++    pub fn begin(self: *GdpLog, eng: anytype, slots: []const i32, round_steps: usize) !void {
++        std.debug.assert(round_steps <= CAPACITY);
++        var pending: [types.MAX_DECODE_SLOTS]Pending = undefined;
++        for (slots, pending[0..slots.len]) |slot, *p| {
++            const n = &self.steps[@intCast(slot)];
++            const fold = n.* > 0 and n.* + round_steps > self.limit;
++            p.* = .{ .steps = @intCast(n.*), .fold = @intFromBool(fold) };
++            if (fold) n.* = 0;
++        }
++        try eng.cuda.htodAsync(self.d_pending, std.mem.sliceAsBytes(pending[0..slots.len]), eng.stream);
++    }
++
++    /// The slot keeps the first `n` steps of the round.
++    pub fn keep(self: *GdpLog, slot: usize, n: usize) void {
++        self.steps[slot] += n;
++    }
++
++    /// The pools were overwritten: nothing is pending.
++    pub fn clear(self: *GdpLog, slot: usize) void {
++        self.steps[slot] = 0;
++    }
++
++    /// Brings the slot's pools up to date, for readers that don't replay.
++    pub fn settle(self: *GdpLog, eng: anytype, slot: usize) !void {
++        if (self.steps[slot] == 0) return;
++        const slots = [_]i32{@intCast(slot)};
++        try eng.cuda.htodAsync(eng.d_seq_slots, std.mem.sliceAsBytes(&slots), eng.stream);
++        try self.begin(eng, &slots, 0);
++        for (eng.layers) |*l| if (l.spec.mixer) |m| if (m == .gdp) try eng.launchGdpChain(l, 1, 0, .settled);
++        self.clear(slot);
++    }
++};
++
++test "a round past the limit folds the pending steps first" {
++    const Fake = struct {
++        const Cuda = struct {
++            sent: [4]GdpLog.Pending = undefined,
++            fn htodAsync(self: *@This(), _: CUdeviceptr, bytes: []const u8, _: usize) !void {
++                @memcpy(std.mem.sliceAsBytes(&self.sent)[0..bytes.len], bytes);
++            }
++        };
++        cuda: Cuda = .{},
++        stream: usize = 0,
++    };
++    var eng = Fake{};
++    var log = GdpLog{ .limit = 8 };
++    const slots = [_]i32{ 2, 5 };
++    try log.begin(&eng, &slots, 4);
++    log.keep(2, 4);
++    log.keep(5, 1);
++    try log.begin(&eng, &slots, 4);
++    try std.testing.expectEqual(GdpLog.Pending{ .steps = 4, .fold = 0 }, eng.cuda.sent[0]);
++    try std.testing.expectEqual(GdpLog.Pending{ .steps = 1, .fold = 0 }, eng.cuda.sent[1]);
++    log.keep(2, 2);
++    log.keep(5, 2);
++    try log.begin(&eng, &slots, 4);
++    try std.testing.expectEqual(GdpLog.Pending{ .steps = 6, .fold = 1 }, eng.cuda.sent[0]);
++    try std.testing.expectEqual(GdpLog.Pending{ .steps = 3, .fold = 0 }, eng.cuda.sent[1]);
++    log.keep(2, 3);
++    try std.testing.expectEqual(3, log.steps[2]);
++    log.clear(5);
++    try log.begin(&eng, slots[1..], GdpLog.CAPACITY);
++    try std.testing.expectEqual(GdpLog.Pending{ .steps = 0, .fold = 0 }, eng.cuda.sent[0]);
++}
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index b50cf807b2..279e6a0059 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -1,4 +1,4 @@
+-//! Mistral 5 built-in MTP-3 speculative drafter, batched verify, and GDP snapshot rollback.
++//! Mistral 5 built-in MTP-3 speculative drafter and batched verify.
+ const std = @import("std");
+ const config_mod = @import("config.zig");
+ const cuda_api = @import("cuda_api.zig");
+@@ -28,13 +28,6 @@ pub const MtpWeights = struct {
+     loaded: bool = false,
+ };
+ 
+-pub const GdpSnaps = struct {
+-    s_snaps: CUdeviceptr = 0,
+-    q_conv_snaps: CUdeviceptr = 0,
+-    k_conv_snaps: CUdeviceptr = 0,
+-    v_conv_snaps: CUdeviceptr = 0,
+-};
+-
+ /// LM-head rows for a token subset, used only to draft (M5_DRAFT_VOCAB). Verification always reads the full head,
+ /// so replies are unchanged; a token outside the subset just cannot be drafted.
+ pub const DraftHead = struct {
+@@ -65,9 +58,6 @@ pub const MtpRuntime = struct {
+     kv: types.MqaPool = .{},
+     /// MTP attention goes through its own DSA indexer, as the trunk's does, over a cache warmed for the whole prompt.
+     indexed: bool = false,
+-    snaps: []GdpSnaps = &.{},
+-    // [GDP layers, 8]: each layer's s/q/k/v pools, then its snapshots, for tf_ml5_gdp_rollback.
+-    rollback_tbl: CUdeviceptr = 0,
+     // Per-slot last accepted base hidden state [num_slots, dim] (bf16).
+     slot_base_h: CUdeviceptr = 0,
+     // Scratch for MTP forward [MAX_VERIFY_SEQS * VERIFY_K, ...].
+@@ -159,25 +149,6 @@ pub fn allocRuntime(eng: anytype) !void {
+     if (eng.indexer.on and !eng.mtp.indexed) std.debug.print("MTP indexer weights missing: MTP attention reads the last topk positions\n", .{});
+     try eng.mtp.kv.alloc(eng, eng.mtp.indexed);
+ 
+-    eng.mtp.snaps = try eng.a.alloc(GdpSnaps, eng.gdp_pools.len);
+-    const q_dim: usize = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
+-    const k_dim: usize = q_dim * cfg.gdp.num_householder;
+-    const v_dim: usize = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
+-    const s_elems: usize = @as(usize, cfg.gdp.n_qk_heads) * cfg.gdp.qk_head_dim * cfg.gdp.v_head_dim;
+-    for (eng.mtp.snaps) |*sn| {
+-        sn.s_snaps = try eng.trackAlloc(max_b * s_elems * 4);
+-        sn.q_conv_snaps = try eng.trackAlloc(max_b * q_dim * 3 * 2);
+-        sn.k_conv_snaps = try eng.trackAlloc(max_b * k_dim * 3 * 2);
+-        sn.v_conv_snaps = try eng.trackAlloc(max_b * v_dim * 3 * 2);
+-    }
+-    const tbl = try eng.a.alloc(u64, eng.gdp_pools.len * 8);
+-    defer eng.a.free(tbl);
+-    for (eng.gdp_pools, eng.mtp.snaps, 0..) |gp, sn, l| {
+-        tbl[l * 8 ..][0..8].* = .{ gp.s_pool, gp.q_conv_pool, gp.k_conv_pool, gp.v_conv_pool, sn.s_snaps, sn.q_conv_snaps, sn.k_conv_snaps, sn.v_conv_snaps };
+-    }
+-    eng.mtp.rollback_tbl = try eng.trackAlloc(tbl.len * 8);
+-    try eng.cuda.htod(eng.mtp.rollback_tbl, std.mem.sliceAsBytes(tbl));
+-
+     eng.mtp.slot_base_h = try eng.trackAlloc(ns * dim * 2);
+     eng.mtp.concat_in = try eng.trackAlloc(max_m * 2 * dim * 2);
+     eng.mtp.res_buf = try eng.trackAlloc(max_m * dim * 2);
+@@ -478,43 +449,6 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
+     }
+ }
+ 
+-/// Streams of one verify round whose rejected drafts left GDP state to restore, all restored in one launch.
+-const Rollback = struct {
+-    // Matches Ml5Rollback in mistral5_fast.cuh.
+-    const Jobs = extern struct {
+-        slot: [MAX_VERIFY_SEQS]i32 = @splat(0),
+-        seq: [MAX_VERIFY_SEQS]i32 = @splat(0),
+-        acc: [MAX_VERIFY_SEQS]i32 = @splat(0),
+-    };
+-    comptime {
+-        std.debug.assert(MAX_VERIFY_SEQS == 4);
+-    }
+-
+-    jobs: Jobs = .{},
+-    n: u32 = 0,
+-    steps: usize,
+-
+-    /// Stream `seq` of the round (cache slot `slot`) kept its first `accept_idx` drafts.
+-    fn add(self: *Rollback, slot: usize, seq: usize, accept_idx: usize) void {
+-        if (accept_idx + 1 >= self.steps) return;
+-        self.jobs.slot[self.n] = @intCast(slot);
+-        self.jobs.seq[self.n] = @intCast(seq);
+-        self.jobs.acc[self.n] = @intCast(accept_idx);
+-        self.n += 1;
+-    }
+-
+-    fn launch(self: *Rollback, eng: anytype) !void {
+-        if (self.n == 0) return;
+-        const nh: u32 = eng.cfg.gdp.n_qk_heads;
+-        var ptbl = eng.mtp.rollback_tbl;
+-        var pst: i32 = @intCast(self.steps);
+-        var pnh: i32 = @intCast(nh);
+-        var args = [_]?*anyopaque{ &ptbl, &self.jobs, &pst, &pnh };
+-        const gx = (nh * 64 * 128 + 255) / 256;
+-        try eng.cuda.launchOn(eng.stream, eng.k.gdp_rollback, .{ gx, @intCast(eng.gdp_pools.len), self.n }, .{ 256, 1, 1 }, 0, &args);
+-    }
+-};
+-
+ /// Runs `depth` MTP draft steps and the (depth+1)-token base verify in one CUDA Graph launch for S<=4 greedy slots.
+ pub fn forwardMtpBatch(
+     self: anytype,
+@@ -548,6 +482,7 @@ pub fn forwardMtpBatch(
+     try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(cur_tokens), self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(step_pos[0..S]), self.stream);
+     try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots), self.stream);
++    try self.gdp_log.begin(self, slots, K);
+     try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(v_tids[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(v_slots[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(v_pos[0..total]), self.stream);
+@@ -565,7 +500,6 @@ pub fn forwardMtpBatch(
+     var r_slots: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_pos: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_cnt: usize = 0;
+-    var rollback = Rollback{ .steps = K };
+ 
+     for (0..S) |i| {
+         const sl: usize = @intCast(slots[i]);
+@@ -578,7 +512,7 @@ pub fn forwardMtpBatch(
+         out_tokens[i][n_acc] = @intCast(preds[i * K + n_acc]);
+         out_counts[i] = n_acc + 1;
+ 
+-        rollback.add(sl, i, n_acc);
++        self.gdp_log.keep(sl, n_acc + 1);
+         const base_h_src = self.mtp.verify_base_h + (i * K + n_acc) * dim_bytes;
+         try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, base_h_src, dim_bytes, self.stream);
+ 
+@@ -595,7 +529,6 @@ pub fn forwardMtpBatch(
+             r_cnt += 1;
+         }
+     }
+-    try rollback.launch(self);
+     if (r_cnt > 0) {
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+@@ -619,6 +552,7 @@ pub fn forwardCopy(self: anytype, slot: i32, cur: i32, pos: i32, drafts: []const
+     for (drafts, 1..) |d, k| tids[k] = @intCast(d);
+     for (0..K) |k| pos_v[k] = pos + @as(i32, @intCast(k));
+     try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots[0..1]), self.stream);
++    try self.gdp_log.begin(self, slots[0..1], K);
+     try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(tids[0..K]), self.stream);
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(slots[0..K]), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(pos_v[0..K]), self.stream);
+@@ -637,9 +571,7 @@ pub fn forwardCopy(self: anytype, slot: i32, cur: i32, pos: i32, drafts: []const
+     for (0..n_acc) |j| r_pos[j + 1] = pos + @as(i32, @intCast(j));
+     try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.slot_base_h + sl * dim_bytes, dim_bytes, self.stream);
+     try self.cuda.dtodAsync(self.mtp.h_cur + dim_bytes, self.mtp.verify_base_h, n_acc * dim_bytes, self.stream);
+-    var rollback = Rollback{ .steps = K };
+-    rollback.add(sl, 0, n_acc);
+-    try rollback.launch(self);
++    self.gdp_log.keep(sl, n_acc + 1);
+     try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + n_acc * dim_bytes, dim_bytes, self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(tids[0 .. n_acc + 1]), self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(slots[0 .. n_acc + 1]), self.stream);
+@@ -689,6 +621,7 @@ pub fn forwardMtpSampled(
+     try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(cur_tokens), self.stream);
+     try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(step_pos[0..S]), self.stream);
+     try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots), self.stream);
++    try self.gdp_log.begin(self, slots, K);
+     try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(v_tids[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(v_slots[0..total]), self.stream);
+     try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(v_pos[0..total]), self.stream);
+@@ -741,14 +674,13 @@ pub fn forwardMtpSampled(
+     var r_slots: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_pos: [MAX_VERIFY_SEQS * MTP_DEPTH]i32 = undefined;
+     var r_cnt: usize = 0;
+-    var rollback = Rollback{ .steps = K };
+     for (0..S) |i| {
+         const sl: usize = @intCast(slots[i]);
+         const n_acc: usize = @intCast(@max(0, @min(h_nacc[i], @as(i32, @intCast(depth)))));
+         for (0..n_acc + 1) |k| out_tokens[i][k] = @intCast(h_toks[i][k]);
+         out_counts[i] = n_acc + 1;
+ 
+-        rollback.add(sl, i, n_acc);
++        self.gdp_log.keep(sl, n_acc + 1);
+         try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + (i * K + n_acc) * dim_bytes, dim_bytes, self.stream);
+         for (0..n_acc) |j| {
+             r_tids[r_cnt] = h_toks[i][j];
+@@ -758,7 +690,6 @@ pub fn forwardMtpSampled(
+             r_cnt += 1;
+         }
+     }
+-    try rollback.launch(self);
+     if (r_cnt > 0) {
+         try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..r_cnt]), self.stream);
+         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 93cbb63df8..0cf8d54889 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -111,7 +111,6 @@ pub const Kernels = struct {
+     gdp_log_decay_batch: CUfunction,
+     gdp_prefill_recur: CUfunction,
+     gdp_gated_rms_norm_batch: CUfunction,
+-    gdp_rollback: CUfunction,
+     kv_write_fp8_batch: CUfunction,
+     mqa_dec_scores: CUfunction,
+     mqa_dec_combine: CUfunction,
+@@ -182,7 +181,6 @@ pub const Kernels = struct {
+             .gdp_log_decay_batch = try c.getFn(mod, "tf_ml5_gdp_log_decay_batch"),
+             .gdp_prefill_recur = try c.getFn(mod, "tf_ml5_gdp_prefill_recur"),
+             .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
+-            .gdp_rollback = try c.getFn(mod, "tf_ml5_gdp_rollback"),
+             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
+             .mqa_dec_scores = try c.getFn(mod, "tf_ml5_mqa_dec_scores"),
+             .mqa_dec_combine = try c.getFn(mod, "tf_ml5_mqa_dec_combine"),
+@@ -332,6 +330,8 @@ pub const GdpPool = struct {
+     q_conv_pool: CUdeviceptr = 0,
+     k_conv_pool: CUdeviceptr = 0,
+     v_conv_pool: CUdeviceptr = 0,
++    /// Steps the pools don't hold yet (see cuda_gdp_log.zig).
++    log: CUdeviceptr = 0,
+ };
+ 
+ pub const MqaPool = struct {
+-- 
+2.56.1
+
