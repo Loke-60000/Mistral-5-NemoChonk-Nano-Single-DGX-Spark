@@ -1,0 +1,656 @@
+From a4b7f76f52262bbc3d7d27eb747c101944aeeb3c Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:05:12 +0100
+Subject: [PATCH 95/98] feature: samplers read 32 logits ahead and verify all
+ sampled streams in one launch
+
+The scans waited for one DRAM read at a time, and the draft verifier ran once per stream, one after another. The samplers move to their own file. Same tokens for the same seeds.
+---
+ zig/kernels/cuda/mistral5_ops.cu       |   1 +
+ zig/kernels/cuda/mistral5_prefill.cuh  | 278 +-----------------------
+ zig/kernels/cuda/mistral5_sampling.cuh | 287 +++++++++++++++++++++++++
+ zig/src/families/mistral5/cuda_mtp.zig |  23 +-
+ 4 files changed, 302 insertions(+), 287 deletions(-)
+ create mode 100644 zig/kernels/cuda/mistral5_sampling.cuh
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index fa834d0eb6..e35698323b 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -452,6 +452,7 @@ __device__ __forceinline__ int64_t ml5_kv_row(const int32_t* __restrict__ pages,
+ #include "mistral5_batch.cuh"
+ #include "mistral5_fast.cuh"
+ #include "mistral5_prefill.cuh"
++#include "mistral5_sampling.cuh"
+ #include "mistral5_moe_tc.cuh"
+ #include "mistral5_moe_pf.cuh"
+ #include "mistral5_moe_sparse.cuh"
+diff --git a/zig/kernels/cuda/mistral5_prefill.cuh b/zig/kernels/cuda/mistral5_prefill.cuh
+index 56cc000338..2c1317f947 100644
+--- a/zig/kernels/cuda/mistral5_prefill.cuh
++++ b/zig/kernels/cuda/mistral5_prefill.cuh
+@@ -1,22 +1,6 @@
+-// Mistral 5 high-throughput prefill, vectorized MXFP4 MoE, tiled MQA, and GPU sampling kernels.
++// Mistral 5 high-throughput prefill, vectorized MXFP4 MoE, and tiled MQA kernels.
+ #pragma once
+ 
+-__device__ __forceinline__ uint32_t ml5_hash32(uint64_t seed, uint32_t a, uint32_t b) {
+-  uint64_t x = seed ^ ((uint64_t)a * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)b * 0xbf58476d1ce4e5b9ULL);
+-  x ^= x >> 30;
+-  x *= 0xbf58476d1ce4e5b9ULL;
+-  x ^= x >> 27;
+-  x *= 0x94d049bb133111ebULL;
+-  x ^= x >> 31;
+-  return (uint32_t)x;
+-}
+-
+-// Uniform in (0, 1). The top value rounds to 1.0, a Gumbel score of +inf that would win from anywhere in the vocabulary.
+-__device__ __forceinline__ float ml5_u01(uint64_t seed, uint32_t a, uint32_t b) {
+-  const uint32_t h = ml5_hash32(seed, a, b);
+-  return fminf(((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
+-}
+-
+ __device__ __forceinline__ float ml5_dot_mxfp4_blk(
+     const uint4 packed16, float sc, const __nv_bfloat16* __restrict__ x32) {
+   const uint4* xv = reinterpret_cast<const uint4*>(x32);
+@@ -658,264 +642,4 @@ __global__ void __launch_bounds__(ML5_MQA_DEC_DIMS) tf_ml5_mqa_dec_combine(
+   out[((int64_t)b * n_heads + h) * head_dim + d0 + tid] = __float2bfloat16(o * inv_l);
+ }
+ 
+-// Exact GPU temperature + min_p + top_p sampling over BF16 logits [B, V] -> out_ids[B] (copies 4B/seq!).
+-__global__ void tf_ml5_sample_topp_bf16(
+-    const __nv_bfloat16* __restrict__ logits,
+-    const float* __restrict__ temps,
+-    const float* __restrict__ top_ps,
+-    const float* __restrict__ min_ps,
+-    const uint64_t* __restrict__ seeds,
+-    int32_t* __restrict__ out_ids,
+-    int B, int V) {
+-  ML5_PDL_ENTRY();
+-  const int b = blockIdx.x;
+-  if (b >= B) return;
+-  const int tid = threadIdx.x;
+-  const __nv_bfloat16* row = logits + (int64_t)b * V;
+-  const float temp = temps[b];
+-  const float top_p = top_ps[b];
+-  const float min_p = min_ps[b];
+-  const uint64_t seed = seeds[b];
+-
+-  __shared__ float s_val[256];
+-  __shared__ int32_t s_idx[256];
+-
+-  // Pass 1: find exact max logit and argmax.
+-  float max_v = -1e30f;
+-  int32_t max_i = 0;
+-  for (int i = tid; i < V; i += 256) {
+-    const float v = __bfloat162float(row[i]);
+-    if (v > max_v) { max_v = v; max_i = i; }
+-  }
+-  s_val[tid] = max_v;
+-  s_idx[tid] = max_i;
+-  __syncthreads();
+-  for (int s = 128; s > 0; s >>= 1) {
+-    if (tid < s && s_val[tid + s] > s_val[tid]) {
+-      s_val[tid] = s_val[tid + s];
+-      s_idx[tid] = s_idx[tid + s];
+-    }
+-    __syncthreads();
+-  }
+-  if (temp <= 0.0f) {
+-    if (tid == 0) out_ids[b] = s_idx[0];
+-    return;
+-  }
+-
+-  const float m_logit = s_val[0];
+-  const int32_t m_id = s_idx[0];
+-  __syncthreads();
+-  const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+-  const float thresh = (min_p > 0.0f) ? (m_logit + temp * logf(min_p)) : -1e30f;
+-
+-  // Exact Gumbel-max over all tokens >= min_p threshold when top_p >= 0.9999 (Mistral default!).
+-  if (top_p >= 0.9999f) {
+-    float best_g = -1e30f;
+-    int32_t best_i = m_id;
+-    for (int i = tid; i < V; i += 256) {
+-      const float v = __bfloat162float(row[i]);
+-      if (v >= thresh) {
+-        const float u = ml5_u01(seed, (uint32_t)b, (uint32_t)i);
+-        const float g = (v - m_logit) * inv_t - logf(-logf(u));
+-        if (g > best_g) { best_g = g; best_i = i; }
+-      }
+-    }
+-    s_val[tid] = best_g;
+-    s_idx[tid] = best_i;
+-    __syncthreads();
+-    for (int s = 128; s > 0; s >>= 1) {
+-      if (tid < s && s_val[tid + s] > s_val[tid]) {
+-        s_val[tid] = s_val[tid + s];
+-        s_idx[tid] = s_idx[tid + s];
+-      }
+-      __syncthreads();
+-    }
+-    if (tid == 0) out_ids[b] = s_idx[0];
+-    return;
+-  }
+-
+-  // Nucleus top_p < 1.0: each thread keeps its best candidate above threshold, then thread 0 sorts top-256.
+-  float t_best = -1e30f;
+-  int32_t t_id = 0;
+-  for (int i = tid; i < V; i += 256) {
+-    const float v = __bfloat162float(row[i]);
+-    if (v >= thresh && v > t_best) { t_best = v; t_id = i; }
+-  }
+-  s_val[tid] = t_best;
+-  s_idx[tid] = t_id;
+-  __syncthreads();
+-  if (tid == 0) {
+-    // Extract top-64 by selection sort (only 64x256 ops = ~10 us).
+-    float pv[64];
+-    int32_t pi[64];
+-    int cnt = 0;
+-    float psum = 0.0f;
+-    for (int k = 0; k < 64; ++k) {
+-      int best = k;
+-      for (int j = k + 1; j < 256; ++j) {
+-        if (s_val[j] > s_val[best]) best = j;
+-      }
+-      if (s_val[best] <= -1e29f) break;
+-      float tv = s_val[k]; s_val[k] = s_val[best]; s_val[best] = tv;
+-      int32_t ti = s_idx[k]; s_idx[k] = s_idx[best]; s_idx[best] = ti;
+-      pv[cnt] = expf((s_val[k] - m_logit) * inv_t);
+-      pi[cnt] = s_idx[k];
+-      psum += pv[cnt];
+-      cnt++;
+-    }
+-    if (cnt == 0 || psum <= 0.0f) { out_ids[b] = s_idx[0]; return; }
+-    float cum = 0.0f;
+-    int cut = cnt;
+-    const float lim = fminf(fmaxf(top_p, 0.01f), 1.0f) * psum;
+-    for (int k = 0; k < cnt; ++k) {
+-      cum += pv[k];
+-      if (cum >= lim) { cut = k + 1; break; }
+-    }
+-    float sub = 0.0f;
+-    for (int k = 0; k < cut; ++k) sub += pv[k];
+-    const float r = ml5_u01(seed, (uint32_t)b, 0x12345678u) * sub;
+-    float acc = 0.0f;
+-    int32_t chosen = pi[cut - 1];
+-    for (int k = 0; k < cut; ++k) {
+-      acc += pv[k];
+-      if (r <= acc) { chosen = pi[k]; break; }
+-    }
+-    out_ids[b] = chosen;
+-  }
+-}
+-
+-// Lossless GPU speculative rejection verifier for sampled MTP, one 256-thread block per sequence.
+-__global__ void tf_ml5_mtp_verify_sample(
+-    const __nv_bfloat16* __restrict__ draft_logits, // [n_draft, S, V]
+-    const __nv_bfloat16* __restrict__ base_logits,  // [S, n_draft + 1, V]
+-    const int32_t* __restrict__ draft_ids,          // [n_draft, S]
+-    float temp, float min_p, uint64_t seed,
+-    int32_t* __restrict__ out_tokens,               // [n_draft + 1] for sequence `seq`
+-    int32_t* __restrict__ out_n_acc,                // [1] for sequence `seq`
+-    int V, int n_draft, int seq, int S) {
+-  ML5_PDL_ENTRY();
+-  const __nv_bfloat16* base_seq = base_logits + (int64_t)seq * (n_draft + 1) * V;
+-  const int tid = threadIdx.x;
+-  __shared__ float sm[256];
+-  __shared__ int32_t si[256];
+-  __shared__ int s_accept;
+-  const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+-
+-  for (int k = 0; k < n_draft; ++k) {
+-    const __nv_bfloat16* bl = base_seq + (int64_t)k * V;
+-    const __nv_bfloat16* dl = draft_logits + ((int64_t)k * S + seq) * V;
+-    const int32_t d_id = draft_ids[k * S + seq];
+-
+-    // Max of base and draft logits.
+-    float mb = -1e30f, md = -1e30f;
+-    for (int i = tid; i < V; i += 256) {
+-      mb = fmaxf(mb, __bfloat162float(bl[i]));
+-      md = fmaxf(md, __bfloat162float(dl[i]));
+-    }
+-    sm[tid] = mb; __syncthreads();
+-    for (int s = 128; s > 0; s >>= 1) { if (tid < s) sm[tid] = fmaxf(sm[tid], sm[tid + s]); __syncthreads(); }
+-    const float max_b = sm[0];
+-    __syncthreads();
+-    sm[tid] = md; __syncthreads();
+-    for (int s = 128; s > 0; s >>= 1) { if (tid < s) sm[tid] = fmaxf(sm[tid], sm[tid + s]); __syncthreads(); }
+-    const float max_d = sm[0];
+-    __syncthreads();
+-
+-    const float tb = (min_p > 0.0f) ? (max_b + temp * logf(min_p)) : -1e30f;
+-    const float td = (min_p > 0.0f) ? (max_d + temp * logf(min_p)) : -1e30f;
+-
+-    float zb = 0.0f, zd = 0.0f;
+-    for (int i = tid; i < V; i += 256) {
+-      const float vb = __bfloat162float(bl[i]);
+-      const float vd = __bfloat162float(dl[i]);
+-      if (vb >= tb) zb += expf((vb - max_b) * inv_t);
+-      if (vd >= td) zd += expf((vd - max_d) * inv_t);
+-    }
+-    sm[tid] = zb; __syncthreads();
+-    for (int s = 128; s > 0; s >>= 1) { if (tid < s) sm[tid] += sm[tid + s]; __syncthreads(); }
+-    const float Zb = sm[0];
+-    __syncthreads();
+-    sm[tid] = zd; __syncthreads();
+-    for (int s = 128; s > 0; s >>= 1) { if (tid < s) sm[tid] += sm[tid + s]; __syncthreads(); }
+-    const float Zd = sm[0];
+-    __syncthreads();
+-
+-    if (tid == 0) {
+-      const float vb = __bfloat162float(bl[d_id]);
+-      const float vd = __bfloat162float(dl[d_id]);
+-      const float pb = (vb >= tb && Zb > 0.0f) ? (expf((vb - max_b) * inv_t) / Zb) : 0.0f;
+-      const float pd = (vd >= td && Zd > 0.0f) ? (expf((vd - max_d) * inv_t) / Zd) : 0.0f;
+-      const float u = ml5_u01(seed, (uint32_t)k, 0x9999u);
+-      s_accept = (pd > 0.0f && u * pd <= pb) ? 1 : 0;
+-      if (s_accept) out_tokens[k] = d_id;
+-    }
+-    __syncthreads();
+-
+-    if (!s_accept) {
+-      // Sample exact residual distribution norm(max(0, p(i) - q(i))) via Gumbel-max in log-space!
+-      float best_g = -1e30f;
+-      int32_t best_i = 0;
+-      for (int i = tid; i < V; i += 256) {
+-        const float vb = __bfloat162float(bl[i]);
+-        const float vd = __bfloat162float(dl[i]);
+-        const float pb = (vb >= tb && Zb > 0.0f) ? (expf((vb - max_b) * inv_t) / Zb) : 0.0f;
+-        const float pd = (vd >= td && Zd > 0.0f) ? (expf((vd - max_d) * inv_t) / Zd) : 0.0f;
+-        const float diff = pb - pd;
+-        if (diff > 0.0f) {
+-          const float u = ml5_u01(seed, (uint32_t)(k + 16), (uint32_t)i);
+-          const float g = logf(diff) - logf(-logf(u));
+-          if (g > best_g) { best_g = g; best_i = i; }
+-        }
+-      }
+-      sm[tid] = best_g; si[tid] = best_i; __syncthreads();
+-      for (int s = 128; s > 0; s >>= 1) {
+-        if (tid < s && sm[tid + s] > sm[tid]) { sm[tid] = sm[tid + s]; si[tid] = si[tid + s]; }
+-        __syncthreads();
+-      }
+-      if (tid == 0) {
+-        out_tokens[k] = si[0];
+-        out_n_acc[0] = k;
+-      }
+-      return;
+-    }
+-  }
+-
+-  // Every draft accepted: sample the bonus token from base_logits[n_draft].
+-  const __nv_bfloat16* bl = base_seq + (int64_t)n_draft * V;
+-  float mb = -1e30f;
+-  int32_t mi = 0;
+-  for (int i = tid; i < V; i += 256) {
+-    const float v = __bfloat162float(bl[i]);
+-    if (v > mb) { mb = v; mi = i; }
+-  }
+-  sm[tid] = mb; si[tid] = mi; __syncthreads();
+-  for (int s = 128; s > 0; s >>= 1) {
+-    if (tid < s && sm[tid + s] > sm[tid]) { sm[tid] = sm[tid + s]; si[tid] = si[tid + s]; }
+-    __syncthreads();
+-  }
+-  const float max_b = sm[0];
+-  const int32_t m_id = si[0];
+-  __syncthreads();
+-  const float tb = (min_p > 0.0f) ? (max_b + temp * logf(min_p)) : -1e30f;
+-  float best_g = -1e30f;
+-  int32_t best_i = m_id;
+-  for (int i = tid; i < V; i += 256) {
+-    const float v = __bfloat162float(bl[i]);
+-    if (v >= tb) {
+-      const float u = ml5_u01(seed, 31u, (uint32_t)i);
+-      const float g = (v - max_b) * inv_t - logf(-logf(u));
+-      if (g > best_g) { best_g = g; best_i = i; }
+-    }
+-  }
+-  sm[tid] = best_g; si[tid] = best_i; __syncthreads();
+-  for (int s = 128; s > 0; s >>= 1) {
+-    if (tid < s && sm[tid + s] > sm[tid]) { sm[tid] = sm[tid + s]; si[tid] = si[tid + s]; }
+-    __syncthreads();
+-  }
+-  if (tid == 0) {
+-    out_tokens[n_draft] = si[0];
+-    out_n_acc[0] = n_draft;
+-  }
+-}
+-
+ }  // extern "C"
+diff --git a/zig/kernels/cuda/mistral5_sampling.cuh b/zig/kernels/cuda/mistral5_sampling.cuh
+new file mode 100644
+index 0000000000..bdb5b51c10
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_sampling.cuh
+@@ -0,0 +1,287 @@
++// Samplers of the decode step: temperature + min_p + top_p over one row of logits, and the rejection verifier of
++// sampled MTP drafts. One 256-thread block per row or stream; thread t owns the tokens t, t + 256, ...
++#pragma once
++
++__device__ __forceinline__ uint32_t ml5_hash32(uint64_t seed, uint32_t a, uint32_t b) {
++  uint64_t x = seed ^ ((uint64_t)a * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)b * 0xbf58476d1ce4e5b9ULL);
++  x ^= x >> 30;
++  x *= 0xbf58476d1ce4e5b9ULL;
++  x ^= x >> 27;
++  x *= 0x94d049bb133111ebULL;
++  x ^= x >> 31;
++  return (uint32_t)x;
++}
++
++// Uniform in (0, 1). The top value rounds to 1.0, a Gumbel score of +inf that would win from anywhere in the vocabulary.
++__device__ __forceinline__ float ml5_u01(uint64_t seed, uint32_t a, uint32_t b) {
++  const uint32_t h = ml5_hash32(seed, a, b);
++  return fminf(((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
++}
++
++namespace ml5_sampling {
++constexpr int LANES = 256;
++// Logits a thread reads ahead. One read at a time leaves the block waiting on DRAM latency for the whole scan.
++constexpr int AHEAD = 32;
++constexpr float NONE = -1e30f;
++
++// Calls f(token, logit) for the thread's tokens in increasing order, which fixes the order of float sums and ties.
++template <class F>
++__device__ __forceinline__ void scan(const __nv_bfloat16* __restrict__ row, int V, F f) {
++  int i = threadIdx.x;
++  for (; i + (AHEAD - 1) * LANES < V; i += AHEAD * LANES) {
++    __nv_bfloat16 v[AHEAD];
++#pragma unroll
++    for (int u = 0; u < AHEAD; ++u) v[u] = row[i + u * LANES];
++#pragma unroll
++    for (int u = 0; u < AHEAD; ++u) f(i + u * LANES, __bfloat162float(v[u]));
++  }
++  for (; i < V; i += LANES) f(i, __bfloat162float(row[i]));
++}
++
++// scan over two rows of the same vocabulary: f(token, a's logit, b's logit).
++template <class F>
++__device__ __forceinline__ void scan_pair(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
++                                          int V, F f) {
++  int i = threadIdx.x;
++  for (; i + (AHEAD - 1) * LANES < V; i += AHEAD * LANES) {
++    __nv_bfloat16 va[AHEAD], vb[AHEAD];
++#pragma unroll
++    for (int u = 0; u < AHEAD; ++u) { va[u] = a[i + u * LANES]; vb[u] = b[i + u * LANES]; }
++#pragma unroll
++    for (int u = 0; u < AHEAD; ++u) f(i + u * LANES, __bfloat162float(va[u]), __bfloat162float(vb[u]));
++  }
++  for (; i < V; i += LANES) f(i, __bfloat162float(a[i]), __bfloat162float(b[i]));
++}
++
++struct Candidate {
++  float score;
++  int32_t token;
++  __device__ __forceinline__ void offer(float s, int32_t t) {
++    if (s > score) { score = s; token = t; }
++  }
++};
++
++// Block-wide reductions over one value per thread, in a fixed tree.
++struct Reducer {
++  float* vals;     // [LANES] shared
++  int32_t* toks;   // [LANES] shared
++
++  template <class Op>
++  __device__ __forceinline__ float fold(float x, Op op) const {
++    const int tid = threadIdx.x;
++    vals[tid] = x;
++    __syncthreads();
++    for (int s = LANES / 2; s > 0; s >>= 1) {
++      if (tid < s) vals[tid] = op(vals[tid], vals[tid + s]);
++      __syncthreads();
++    }
++    const float r = vals[0];
++    __syncthreads();
++    return r;
++  }
++  __device__ __forceinline__ float max(float x) const {
++    return fold(x, [](float a, float b) { return fmaxf(a, b); });
++  }
++  __device__ __forceinline__ float sum(float x) const {
++    return fold(x, [](float a, float b) { return a + b; });
++  }
++  __device__ __forceinline__ Candidate best(Candidate c) const {
++    const int tid = threadIdx.x;
++    vals[tid] = c.score;
++    toks[tid] = c.token;
++    __syncthreads();
++    for (int s = LANES / 2; s > 0; s >>= 1) {
++      if (tid < s && vals[tid + s] > vals[tid]) { vals[tid] = vals[tid + s]; toks[tid] = toks[tid + s]; }
++      __syncthreads();
++    }
++    const Candidate r = {vals[0], toks[0]};
++    __syncthreads();
++    return r;
++  }
++};
++
++__device__ __forceinline__ float gumbel(uint64_t seed, uint32_t a, uint32_t token) {
++  return -logf(-logf(ml5_u01(seed, a, token)));
++}
++
++__device__ __forceinline__ float min_p_cut(float top, float temp, float min_p) {
++  return (min_p > 0.0f) ? (top + temp * logf(min_p)) : NONE;
++}
++}  // namespace ml5_sampling
++
++extern "C" {
++
++// Temperature + min_p + top_p sampling over BF16 logits [B, V] -> out_ids[B] by Gumbel-max; temperature 0 is argmax.
++__global__ void tf_ml5_sample_topp_bf16(
++    const __nv_bfloat16* __restrict__ logits,
++    const float* __restrict__ temps,
++    const float* __restrict__ top_ps,
++    const float* __restrict__ min_ps,
++    const uint64_t* __restrict__ seeds,
++    int32_t* __restrict__ out_ids,
++    int B, int V) {
++  using namespace ml5_sampling;
++  ML5_PDL_ENTRY();
++  const int b = blockIdx.x;
++  if (b >= B) return;
++  const __nv_bfloat16* row = logits + (int64_t)b * V;
++  const float temp = temps[b], top_p = top_ps[b];
++  __shared__ float s_val[LANES];
++  __shared__ int32_t s_tok[LANES];
++  const Reducer red = {s_val, s_tok};
++
++  Candidate top = {NONE, 0};
++  scan(row, V, [&](int i, float v) { top.offer(v, i); });
++  top = red.best(top);
++  if (temp <= 0.0f) {
++    if (threadIdx.x == 0) out_ids[b] = top.token;
++    return;
++  }
++
++  const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
++  const float cut = min_p_cut(top.score, temp, min_ps[b]);
++  if (top_p < 0.9999f) {
++    const int tid = threadIdx.x;
++    const float thresh = cut, m_logit = top.score;
++    const uint64_t seed = seeds[b];
++    // Nucleus top_p < 1.0: each thread keeps its best candidate above threshold, then thread 0 sorts top-256.
++    float t_best = -1e30f;
++    int32_t t_id = 0;
++    for (int i = tid; i < V; i += 256) {
++      const float v = __bfloat162float(row[i]);
++      if (v >= thresh && v > t_best) { t_best = v; t_id = i; }
++    }
++    s_val[tid] = t_best;
++    s_tok[tid] = t_id;
++    __syncthreads();
++    if (tid == 0) {
++      // Extract top-64 by selection sort (only 64x256 ops = ~10 us).
++      float pv[64];
++      int32_t pi[64];
++      int cnt = 0;
++      float psum = 0.0f;
++      for (int k = 0; k < 64; ++k) {
++        int best = k;
++        for (int j = k + 1; j < 256; ++j) {
++          if (s_val[j] > s_val[best]) best = j;
++        }
++        if (s_val[best] <= -1e29f) break;
++        float tv = s_val[k]; s_val[k] = s_val[best]; s_val[best] = tv;
++        int32_t ti = s_tok[k]; s_tok[k] = s_tok[best]; s_tok[best] = ti;
++        pv[cnt] = expf((s_val[k] - m_logit) * inv_t);
++        pi[cnt] = s_tok[k];
++        psum += pv[cnt];
++        cnt++;
++      }
++      if (cnt == 0 || psum <= 0.0f) { out_ids[b] = s_tok[0]; return; }
++      float cum = 0.0f;
++      int cut = cnt;
++      const float lim = fminf(fmaxf(top_p, 0.01f), 1.0f) * psum;
++      for (int k = 0; k < cnt; ++k) {
++        cum += pv[k];
++        if (cum >= lim) { cut = k + 1; break; }
++      }
++      float sub = 0.0f;
++      for (int k = 0; k < cut; ++k) sub += pv[k];
++      const float r = ml5_u01(seed, (uint32_t)b, 0x12345678u) * sub;
++      float acc = 0.0f;
++      int32_t chosen = pi[cut - 1];
++      for (int k = 0; k < cut; ++k) {
++        acc += pv[k];
++        if (r <= acc) { chosen = pi[k]; break; }
++      }
++      out_ids[b] = chosen;
++    }
++    return;
++  }
++
++  const uint64_t seed = seeds[b];
++  Candidate pick = {NONE, top.token};
++  scan(row, V, [&](int i, float v) {
++    if (v >= cut) pick.offer((v - top.score) * inv_t + gumbel(seed, (uint32_t)b, (uint32_t)i), i);
++  });
++  pick = red.best(pick);
++  if (threadIdx.x == 0) out_ids[b] = pick.token;
++}
++
++// Lossless speculative rejection verifier for sampled MTP, one block per stream.
++__global__ void tf_ml5_mtp_verify_sample(
++    const __nv_bfloat16* __restrict__ draft_logits, // [n_draft, S, V]
++    const __nv_bfloat16* __restrict__ base_logits,  // [S, n_draft + 1, V]
++    const int32_t* __restrict__ draft_ids,          // [n_draft, S]
++    const float* __restrict__ temps,                // [S]
++    const float* __restrict__ min_ps,               // [S]
++    const uint64_t* __restrict__ seeds,             // [S]
++    int32_t* __restrict__ out_tokens,               // [S, out_stride]
++    int32_t* __restrict__ out_n_acc,                // [S]
++    int V, int n_draft, int S, int out_stride) {
++  using namespace ml5_sampling;
++  ML5_PDL_ENTRY();
++  const int seq = blockIdx.x;
++  if (seq >= S) return;
++  const float temp = temps[seq], min_p = min_ps[seq];
++  const uint64_t seed = seeds[seq];
++  const __nv_bfloat16* base_seq = base_logits + (int64_t)seq * (n_draft + 1) * V;
++  int32_t* out = out_tokens + (int64_t)seq * out_stride;
++  const int tid = threadIdx.x;
++  __shared__ float s_val[LANES];
++  __shared__ int32_t s_tok[LANES];
++  __shared__ int s_accept;
++  const Reducer red = {s_val, s_tok};
++  const float inv_t = 1.0f / fmaxf(temp, 1e-5f);
++
++  for (int k = 0; k < n_draft; ++k) {
++    const __nv_bfloat16* bl = base_seq + (int64_t)k * V;
++    const __nv_bfloat16* dl = draft_logits + ((int64_t)k * S + seq) * V;
++    const int32_t d_id = draft_ids[k * S + seq];
++
++    float mb = NONE, md = NONE;
++    scan_pair(bl, dl, V, [&](int, float vb, float vd) { mb = fmaxf(mb, vb); md = fmaxf(md, vd); });
++    const float max_b = red.max(mb), max_d = red.max(md);
++    const float tb = min_p_cut(max_b, temp, min_p), td = min_p_cut(max_d, temp, min_p);
++
++    float zb = 0.0f, zd = 0.0f;
++    scan_pair(bl, dl, V, [&](int, float vb, float vd) {
++      if (vb >= tb) zb += expf((vb - max_b) * inv_t);
++      if (vd >= td) zd += expf((vd - max_d) * inv_t);
++    });
++    const float Zb = red.sum(zb), Zd = red.sum(zd);
++    auto base_p = [&](float v) { return (v >= tb && Zb > 0.0f) ? (expf((v - max_b) * inv_t) / Zb) : 0.0f; };
++    auto draft_p = [&](float v) { return (v >= td && Zd > 0.0f) ? (expf((v - max_d) * inv_t) / Zd) : 0.0f; };
++
++    if (tid == 0) {
++      const float pb = base_p(__bfloat162float(bl[d_id])), pd = draft_p(__bfloat162float(dl[d_id]));
++      s_accept = (pd > 0.0f && ml5_u01(seed, (uint32_t)k, 0x9999u) * pd <= pb) ? 1 : 0;
++      if (s_accept) out[k] = d_id;
++    }
++    __syncthreads();
++
++    if (!s_accept) {
++      // Gumbel-max over the residual distribution norm(max(0, p - q)).
++      Candidate pick = {NONE, 0};
++      scan_pair(bl, dl, V, [&](int i, float vb, float vd) {
++        if (vb < tb) return;
++        const float diff = base_p(vb) - draft_p(vd);
++        if (diff > 0.0f) pick.offer(logf(diff) + gumbel(seed, (uint32_t)(k + 16), (uint32_t)i), i);
++      });
++      pick = red.best(pick);
++      if (tid == 0) { out[k] = pick.token; out_n_acc[seq] = k; }
++      return;
++    }
++  }
++
++  // Every draft accepted: sample the bonus token from the last base row.
++  const __nv_bfloat16* bl = base_seq + (int64_t)n_draft * V;
++  Candidate top = {NONE, 0};
++  scan(bl, V, [&](int i, float v) { top.offer(v, i); });
++  top = red.best(top);
++  const float tb = min_p_cut(top.score, temp, min_p);
++  Candidate pick = {NONE, top.token};
++  scan(bl, V, [&](int i, float v) {
++    if (v >= tb) pick.offer((v - top.score) * inv_t + gumbel(seed, 31u, (uint32_t)i), i);
++  });
++  pick = red.best(pick);
++  if (tid == 0) { out[n_draft] = pick.token; out_n_acc[seq] = n_draft; }
++}
++
++}  // extern "C"
+diff --git a/zig/src/families/mistral5/cuda_mtp.zig b/zig/src/families/mistral5/cuda_mtp.zig
+index 279e6a0059..2bafb95ac7 100644
+--- a/zig/src/families/mistral5/cuda_mtp.zig
++++ b/zig/src/families/mistral5/cuda_mtp.zig
+@@ -646,22 +646,25 @@ pub fn forwardMtpSampled(
+     try self.lm_screen.setMargins(self, temps, min_ps, K);
+     try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_sampled_graphs[depth - 1][S - 1].?, self.stream));
+ 
+-    // 3. Exact rejection sampling per stream.
+-    for (0..S) |i| {
++    // 3. Exact rejection sampling, one block per stream. The last draft step left temps and min_ps on the device.
++    {
++        var verify_seeds: [MAX_VERIFY_SEQS]u64 = undefined;
++        for (0..S) |i| verify_seeds[i] = rngs[i].random().int(u64);
++        try self.cuda.htodAsync(self.d_seeds, std.mem.sliceAsBytes(verify_seeds[0..S]), self.stream);
+         var pdl = self.mtp.draft_logits;
+         var pbl = self.logits_buf;
+         var pdi = self.mtp.d_all_drafts;
+-        var pt = temps[i];
+-        var pmp = min_ps[i];
+-        var psd: u64 = rngs[i].random().int(u64);
+-        var pot = self.mtp.d_sample_out + i * VERIFY_K * 4;
+-        var pna = self.mtp.d_sample_nacc + i * 4;
++        var pt = self.d_temps;
++        var pmp = self.d_min_ps;
++        var psd = self.d_seeds;
++        var pot = self.mtp.d_sample_out;
++        var pna = self.mtp.d_sample_nacc;
+         var pv: i32 = @intCast(vocab);
+         var pnd: i32 = @intCast(depth);
+-        var pseq: i32 = @intCast(i);
+         var pS: i32 = @intCast(S);
+-        var args = [_]?*anyopaque{ &pdl, &pbl, &pdi, &pt, &pmp, &psd, &pot, &pna, &pv, &pnd, &pseq, &pS };
+-        try self.cuda.launchOn(self.stream, self.k.mtp_verify_sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        var pstride: i32 = VERIFY_K;
++        var args = [_]?*anyopaque{ &pdl, &pbl, &pdi, &pt, &pmp, &psd, &pot, &pna, &pv, &pnd, &pS, &pstride };
++        try self.cuda.launchOn(self.stream, self.k.mtp_verify_sample, .{ @intCast(S), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+ 
+     var h_toks: [MAX_VERIFY_SEQS][VERIFY_K]i32 = undefined;
+-- 
+2.56.1
+
