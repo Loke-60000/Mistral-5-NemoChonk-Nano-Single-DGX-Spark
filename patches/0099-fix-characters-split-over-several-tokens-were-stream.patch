@@ -1,0 +1,275 @@
+From 2c4e1ce133eebfe0fd2cadd07cfb6a3fa3867203 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 18:20:00 +0100
+Subject: [PATCH] fix: characters split over several tokens were streamed in
+ pieces, which is invalid UTF-8
+
+---
+ zig/src/families/mistral5/server.zig          | 22 +++--
+ zig/src/families/mistral5/tool_calls_test.zig | 87 +++++++++++++++----
+ zig/src/families/mistral5/utf8_joiner.zig     | 65 ++++++++++++++
+ 3 files changed, 150 insertions(+), 24 deletions(-)
+ create mode 100644 zig/src/families/mistral5/utf8_joiner.zig
+
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index ba0e48becf..cbf05a10f2 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -5,6 +5,7 @@ const sched_mod = @import("scheduler.zig");
+ const chat_mod = @import("chat.zig");
+ const tool_calls = @import("tool_calls.zig");
+ const Pictures = @import("pictures.zig").Pictures;
++const Utf8Joiner = @import("utf8_joiner.zig").Utf8Joiner;
+ const tekken = @import("tekken");
+ const Allocator = std.mem.Allocator;
+ 
+@@ -509,14 +510,21 @@ fn handleCompletions(
+     var gen_reason: std.ArrayList(u8) = .empty;
+     defer gen_reason.deinit(a);
+ 
++    var joiner = Utf8Joiner{};
+     var comp_tokens: u32 = 0;
+     while (req_state.popToken()) |tok| {
+         comp_tokens += 1;
+-        if (is_chat and try tools.control(tok)) continue;
++        if (is_chat and try tools.control(tok)) {
++            joiner.drop();
++            continue;
++        }
+         const single = [_]u32{tok};
+         const piece = try tk.decode(&single, true);
+         defer a.free(piece);
+         if (is_chat and try tools.consume(piece)) continue;
++        const text = try joiner.feed(a, piece);
++        defer a.free(text);
++        if (text.len == 0) continue;
+         const in_think = tools.reasoning();
+         if (stream) {
+             var chunk: std.ArrayList(u8) = .empty;
+@@ -531,7 +539,7 @@ fn handleCompletions(
+                 try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"delta\":{\"");
+                 try chunk.appendSlice(a, field);
+                 try chunk.appendSlice(a, "\":");
+-                try appendJsonEscaped(a, &chunk, piece);
++                try appendJsonEscaped(a, &chunk, text);
+                 try chunk.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
+             } else {
+                 try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+@@ -540,7 +548,7 @@ fn handleCompletions(
+                 try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"");
+                 try chunk.appendSlice(a, model);
+                 try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"text\":");
+-                try appendJsonEscaped(a, &chunk, piece);
++                try appendJsonEscaped(a, &chunk, text);
+                 try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
+             }
+             writeAll(fd, chunk.items) catch {
+@@ -549,9 +557,9 @@ fn handleCompletions(
+             };
+         } else {
+             if (in_think) {
+-                try gen_reason.appendSlice(a, piece);
++                try gen_reason.appendSlice(a, text);
+             } else {
+-                try gen_content.appendSlice(a, piece);
++                try gen_content.appendSlice(a, text);
+             }
+         }
+     }
+@@ -630,3 +638,7 @@ fn handleCompletions(
+ test "chat completion HTTP response with tools, both transports" {
+     try @import("tool_calls_test.zig").checkHttp(handleCompletions);
+ }
++
++test "characters split over tokens reach the client whole, both transports" {
++    try @import("tool_calls_test.zig").checkSplitCharacters(handleCompletions);
++}
+diff --git a/zig/src/families/mistral5/tool_calls_test.zig b/zig/src/families/mistral5/tool_calls_test.zig
+index a38bbd7295..ca3676d0cd 100644
+--- a/zig/src/families/mistral5/tool_calls_test.zig
++++ b/zig/src/families/mistral5/tool_calls_test.zig
+@@ -270,7 +270,8 @@ const NoCyber = struct {
+     }
+ };
+ 
+-pub fn checkHttp(comptime handler: anytype) !void {
++/// Run one request through the handler over a pipe and return the response body.
++fn respond(comptime handler: anytype, sched: anytype, body: []const u8, buffer: []u8) ![]const u8 {
+     var tk = try tokenizer();
+     defer tk.deinit();
+     const shared = .{
+@@ -278,30 +279,34 @@ pub fn checkHttp(comptime handler: anytype) !void {
+         .io = testing.io,
+         .tk = &tk,
+         .eng = .{ .max_seq = 4096, .cyber = NoCyber{}, .vision = @as(?u8, null) },
+-        .sched = Replay{},
++        .sched = sched,
+     };
+     var rng = std.Random.DefaultPrng.init(1);
++    var pipe: [2]std.c.fd_t = undefined;
++    try testing.expect(std.c.pipe(&pipe) == 0);
++    defer _ = std.c.close(pipe[0]);
++    {
++        defer _ = std.c.close(pipe[1]);
++        try handler(&shared, pipe[1], &rng, 1, body, true);
++    }
++    var n: usize = 0;
++    while (n < buffer.len) {
++        const count = std.c.read(pipe[0], buffer[n..].ptr, buffer.len - n);
++        try testing.expect(count >= 0);
++        if (count == 0) break;
++        n += @intCast(count);
++    }
++    const response = buffer[0..n];
++    try testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
++    return response[(std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoHeaders) + 4 ..];
++}
++
++pub fn checkHttp(comptime handler: anytype) !void {
+     for ([_]bool{ false, true }) |stream| {
+-        var pipe: [2]std.c.fd_t = undefined;
+-        try testing.expect(std.c.pipe(&pipe) == 0);
+-        defer _ = std.c.close(pipe[0]);
+         const body = try std.fmt.allocPrint(testing.allocator, "{{\"stream\":{}, {s}", .{ stream, fixture[1..] });
+         defer testing.allocator.free(body);
+-        {
+-            defer _ = std.c.close(pipe[1]);
+-            try handler(&shared, pipe[1], &rng, 1, body, true);
+-        }
+         var buffer: [4096]u8 = undefined;
+-        var n: usize = 0;
+-        while (n < buffer.len) {
+-            const count = std.c.read(pipe[0], buffer[n..].ptr, buffer.len - n);
+-            try testing.expect(count >= 0);
+-            if (count == 0) break;
+-            n += @intCast(count);
+-        }
+-        const response = buffer[0..n];
+-        try testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+-        const payload = response[(std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoHeaders) + 4 ..];
++        const payload = try respond(handler, Replay{}, body, &buffer);
+         var frames = std.mem.splitSequence(u8, payload, "\n\n");
+         var arena = std.heap.ArenaAllocator.init(testing.allocator);
+         defer arena.deinit();
+@@ -318,3 +323,47 @@ pub fn checkHttp(comptime handler: anytype) !void {
+         if (stream) try testing.expectEqualStrings("data: [DONE]", frames.next().?);
+     }
+ }
++
++// Every byte is a token of its own, so each character below arrives in pieces.
++const ByteReplay = struct {
++    const REASON = "é漢";
++    const REPLY = "🚀 naïve 👩‍💻";
++
++    pub fn submit(_: ByteReplay, req: anytype) !void {
++        defer req.markDone("stop", false);
++        req.decode_end_ns = 1_000_000_000;
++        try req.pushToken(S.think);
++        for (REASON ++ "\xF0\x9F") |ch| try req.pushToken(1000 + @as(u32, ch));
++        try req.pushToken(S.think_end);
++        for (REPLY ++ "\xE6") |ch| try req.pushToken(1000 + @as(u32, ch));
++    }
++};
++
++pub fn checkSplitCharacters(comptime handler: anytype) !void {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var buffer: [16384]u8 = undefined;
++    const messages = "\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}";
++
++    const whole = try respond(handler, ByteReplay{}, "{" ++ messages, &buffer);
++    const result = try std.json.parseFromSliceLeaky(Value, a, whole, .{});
++    const message = result.object.get("choices").?.array.items[0].object.get("message").?.object;
++    try testing.expectEqualStrings(ByteReplay.REPLY, message.get("content").?.string);
++    try testing.expectEqualStrings(ByteReplay.REASON, message.get("reasoning_content").?.string);
++
++    const events = try respond(handler, ByteReplay{}, "{\"stream\":true," ++ messages, &buffer);
++    var reply: std.ArrayList(u8) = .empty;
++    var reason: std.ArrayList(u8) = .empty;
++    var frames = std.mem.splitSequence(u8, events, "\n\n");
++    while (frames.next()) |frame| {
++        try testing.expect(std.unicode.utf8ValidateSlice(frame));
++        if (std.mem.eql(u8, frame, "data: [DONE]")) break;
++        const event = try std.json.parseFromSliceLeaky(Value, a, frame["data: ".len..], .{});
++        const delta = event.object.get("choices").?.array.items[0].object.get("delta").?.object;
++        if (delta.get("content")) |v| try reply.appendSlice(a, v.string);
++        if (delta.get("reasoning_content")) |v| try reason.appendSlice(a, v.string);
++    }
++    try testing.expectEqualStrings(ByteReplay.REPLY, reply.items);
++    try testing.expectEqualStrings(ByteReplay.REASON, reason.items);
++}
+diff --git a/zig/src/families/mistral5/utf8_joiner.zig b/zig/src/families/mistral5/utf8_joiner.zig
+new file mode 100644
+index 0000000000..09d8eda036
+--- /dev/null
++++ b/zig/src/families/mistral5/utf8_joiner.zig
+@@ -0,0 +1,65 @@
++//! One token can end inside a character, and a client decodes every event on its own, so text leaves in whole characters.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const Utf8Joiner = struct {
++    held: [4]u8 = undefined,
++    len: usize = 0,
++
++    const REPLACEMENT = "\u{FFFD}";
++
++    /// The characters `piece` completes. The start of an unfinished one is held for the next piece; bytes that can never
++    /// form a character become U+FFFD. Caller frees.
++    pub fn feed(self: *Utf8Joiner, a: Allocator, piece: []const u8) ![]u8 {
++        var out: std.ArrayList(u8) = .empty;
++        errdefer out.deinit(a);
++        for (piece) |b| {
++            if (self.len > 0 and b & 0xC0 != 0x80) {
++                try out.appendSlice(a, REPLACEMENT);
++                self.len = 0;
++            }
++            self.held[self.len] = b;
++            self.len += 1;
++            const need = std.unicode.utf8ByteSequenceLength(self.held[0]) catch 1;
++            if (self.len < need) continue;
++            const char = self.held[0..self.len];
++            try out.appendSlice(a, if (std.unicode.utf8ValidateSlice(char)) char else REPLACEMENT);
++            self.len = 0;
++        }
++        return out.toOwnedSlice(a);
++    }
++
++    /// Forget an unfinished character where its text ends, so it cannot run into the next channel.
++    pub fn drop(self: *Utf8Joiner) void {
++        self.len = 0;
++    }
++};
++
++fn expectJoined(want: []const u8, bytes: []const u8, size: usize) !void {
++    const a = std.testing.allocator;
++    var joiner = Utf8Joiner{};
++    var all: std.ArrayList(u8) = .empty;
++    defer all.deinit(a);
++    var i: usize = 0;
++    while (i < bytes.len) : (i += size) {
++        const text = try joiner.feed(a, bytes[i..@min(i + size, bytes.len)]);
++        defer a.free(text);
++        try std.testing.expect(std.unicode.utf8ValidateSlice(text));
++        try all.appendSlice(a, text);
++    }
++    try std.testing.expectEqualStrings(want, all.items);
++}
++
++test "every split of a text gives the same text in valid parts" {
++    const text = "aé漢🚀 👩‍💻\n";
++    for (1..text.len + 1) |size| try expectJoined(text, text, size);
++}
++
++test "bytes that form no character are replaced and the text after them is kept" {
++    for (1..5) |size| {
++        try expectJoined("\u{FFFD}a", "\xF0\x9Fa", size);
++        try expectJoined("\u{FFFD}é", "\x80é", size);
++        try expectJoined("\u{FFFD}b", "\xED\xA0\x80b", size);
++        try expectJoined("x", "x\xF0\x9F", size);
++    }
++}
+-- 
+2.56.1
+
