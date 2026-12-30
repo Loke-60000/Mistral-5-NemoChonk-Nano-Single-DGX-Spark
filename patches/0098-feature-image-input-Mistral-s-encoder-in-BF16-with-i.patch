@@ -1,0 +1,1260 @@
+From 3815ab85364a43ddddb440da48810bb2562a89b9 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:19:18 +0100
+Subject: [PATCH 98/98] feature: image input, Mistral's encoder in BF16 with
+ its embeddings in spare rows of the token table
+
+---
+ zig/kernels/cuda/mistral5_ops.cu              |   1 +
+ zig/kernels/cuda/mistral5_vision.cuh          |  79 +++++
+ zig/src/families/mistral5/chat.zig            |  83 ++++-
+ zig/src/families/mistral5/config.zig          |  32 ++
+ zig/src/families/mistral5/copy_drafts.zig     |   6 +-
+ zig/src/families/mistral5/cuda_engine.zig     |  22 +-
+ zig/src/families/mistral5/cuda_types.zig      |  18 +
+ zig/src/families/mistral5/cuda_vision.zig     | 314 ++++++++++++++++++
+ zig/src/families/mistral5/image.zig           |  68 ++++
+ zig/src/families/mistral5/pictures.zig        | 191 +++++++++++
+ zig/src/families/mistral5/scheduler.zig       |   4 +
+ zig/src/families/mistral5/server.zig          |  23 +-
+ zig/src/families/mistral5/tool_calls_test.zig |  40 ++-
+ 13 files changed, 867 insertions(+), 14 deletions(-)
+ create mode 100644 zig/kernels/cuda/mistral5_vision.cuh
+ create mode 100644 zig/src/families/mistral5/cuda_vision.zig
+ create mode 100644 zig/src/families/mistral5/image.zig
+ create mode 100644 zig/src/families/mistral5/pictures.zig
+
+diff --git a/zig/kernels/cuda/mistral5_ops.cu b/zig/kernels/cuda/mistral5_ops.cu
+index e35698323b..5ea9037793 100644
+--- a/zig/kernels/cuda/mistral5_ops.cu
++++ b/zig/kernels/cuda/mistral5_ops.cu
+@@ -461,3 +461,4 @@ __device__ __forceinline__ int64_t ml5_kv_row(const int32_t* __restrict__ pages,
+ #include "mistral5_lm_screen.cuh"
+ #include "mistral5_cyber.cuh"
+ #include "mistral5_power.cuh"
++#include "mistral5_vision.cuh"
+diff --git a/zig/kernels/cuda/mistral5_vision.cuh b/zig/kernels/cuda/mistral5_vision.cuh
+new file mode 100644
+index 0000000000..9804f368e2
+--- /dev/null
++++ b/zig/kernels/cuda/mistral5_vision.cuh
+@@ -0,0 +1,79 @@
++// The image encoder's kernels: 2-D RoPE, attention over a whole image, SwiGLU, the 2x2 patch merge and the
++// projector's GELU. Inputs and outputs are BF16 with FP32 math in between, as in Mistral's vLLM reference.
++#pragma once
++
++#include "prefill_attention.cuh"
++
++extern "C" {
++
++// Rotates q and k of qkv [P, 3, heads, 2 * pairs] in place. Patch p sits at row p / gw, column p % gw of its grid; the
++// first half of the pairs turns with the row, the second half with the column. freqs holds `pairs` frequencies, the
++// even ones for rows and the odd ones for columns. One block per patch.
++__global__ void __launch_bounds__(256) tf_ml5_vis_rope(
++    __nv_bfloat16* __restrict__ qkv, const float* __restrict__ freqs, int P, int gw, int heads, int pairs) {
++  ML5_PDL_ENTRY();
++  const int p = blockIdx.x;
++  if (p >= P) return;
++  __shared__ float2 turn[128];
++  if (threadIdx.x < (unsigned)pairs) {
++    const int j = threadIdx.x, half = pairs / 2;
++    const float angle = j < half ? (float)(p / gw) * freqs[2 * j] : (float)(p % gw) * freqs[2 * (j - half) + 1];
++    sincosf(angle, &turn[j].y, &turn[j].x);
++  }
++  __syncthreads();
++  __nv_bfloat162* z = reinterpret_cast<__nv_bfloat162*>(qkv + (int64_t)p * 3 * heads * 2 * pairs);
++  for (int i = threadIdx.x; i < 2 * heads * pairs; i += blockDim.x) {
++    const float2 v = __bfloat1622float2(z[i]);
++    const float2 t = turn[i % pairs];
++    z[i] = __floats2bfloat162_rn(v.x * t.x - v.y * t.y, v.x * t.y + v.y * t.x);
++  }
++}
++
++// Softmax attention of every patch over all W patches of its image, head dim 128: qkv [W, 3, HO, 128] -> out [W, HO, 128].
++// Grid (ceil(W / 128), HO), 69632 bytes of dynamic shared memory.
++__global__ void __launch_bounds__(256) tf_ml5_vis_attention(
++    const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out, int W, int HO, float scale) {
++  ML5_PDL_ENTRY();
++  using namespace tf_prefill_attention;
++  constexpr int D = 128, WARPS = 8;
++#include "prefill_attention_vision.cuh"
++}
++
++// out[r, c] = silu(gate) * up over gate_up [rows, 2 * H], the two halves side by side.
++__global__ void tf_ml5_vis_swiglu(
++    const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int H) {
++  ML5_PDL_ENTRY();
++  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= (int64_t)rows * H) return;
++  const int64_t r = i / H, c = i % H;
++  const __nv_bfloat16* g = gate_up + r * 2 * H + c;
++  out[i] = __float2bfloat16(silu_f32(__bfloat162float(g[0])) * __bfloat162float(g[H]));
++}
++
++// Each 2x2 block of patches becomes one row of 4 * D, channel-major: out[m, 4 * d + k] = x[patch k of block m, d], with
++// k running over the block row by row. x [gh * gw, D], out [gh / 2 * gw / 2, 4 * D], one block of threads per row.
++__global__ void tf_ml5_vis_merge(
++    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int gh, int gw, int D) {
++  ML5_PDL_ENTRY();
++  const int m = blockIdx.x, mw = gw / 2;
++  if (m >= gh / 2 * mw) return;
++  const int64_t top = (int64_t)(m / mw * 2) * gw + m % mw * 2;
++  const __nv_bfloat16* row[4] = {x + top * D, x + (top + 1) * D, x + (top + gw) * D, x + (top + gw + 1) * D};
++  __nv_bfloat16* dst = out + (int64_t)m * 4 * D;
++  for (int d = threadIdx.x; d < D; d += blockDim.x) {
++#pragma unroll
++    for (int k = 0; k < 4; ++k) dst[4 * d + k] = row[k][d];
++  }
++}
++
++// GELU with the tanh approximation, in place (the checkpoint sets projector_gelu_tanh_approximate).
++__global__ void tf_ml5_vis_gelu(__nv_bfloat16* __restrict__ x, int64_t n) {
++  ML5_PDL_ENTRY();
++  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= n) return;
++  const float v = __bfloat162float(x[i]);
++  const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
++  x[i] = __float2bfloat16(0.5f * v * (1.0f + tanhf(inner)));
++}
++
++}  // extern "C"
+diff --git a/zig/src/families/mistral5/chat.zig b/zig/src/families/mistral5/chat.zig
+index 24a5a637ee..4b40305aa5 100644
+--- a/zig/src/families/mistral5/chat.zig
++++ b/zig/src/families/mistral5/chat.zig
+@@ -1,6 +1,7 @@
+ //! Tekken v15 prompt formatter with control tokens inserted only by the server.
+ const std = @import("std");
+ const Tekken = @import("tekken").Tekken;
++const Pictures = @import("pictures.zig").Pictures;
+ const Allocator = std.mem.Allocator;
+ const Value = std.json.Value;
+ const Ids = std.ArrayList(u32);
+@@ -39,6 +40,8 @@ pub const Options = struct {
+     parallel: bool = true,
+     /// tekken.json's model_settings_builder: low, high or max, "high" when the request leaves it out.
+     effort: []const u8 = "high",
++    /// Takes the images of user and tool messages; null refuses them.
++    pictures: ?*Pictures = null,
+ 
+     pub fn parse(arena: Allocator, request: std.json.ObjectMap) !Options {
+         var opts = try parseTools(arena, request);
+@@ -140,6 +143,73 @@ fn text(a: Allocator, tk: *const Tekken, ids: *Ids, s: []const u8) !void {
+     try ids.appendSlice(a, enc);
+ }
+ 
++const Part = enum {
++    text,
++    image,
++    /// Skipped, as before images existed: refusals, thinking and other parts without text.
++    other,
++
++    fn of(part: Value) !Part {
++        if (part != .object) return error.InvalidMessage;
++        if (part.object.contains("text")) return .text;
++        const kind = part.object.get("type") orelse return .other;
++        if (kind != .string) return error.InvalidMessage;
++        if (eq(kind.string, "image_url")) return .image;
++        for ([_][]const u8{ "image", "input_image", "input_audio", "audio_url", "video_url", "file", "input_file", "document" }) |media|
++            if (eq(kind.string, media)) return error.UnsupportedMedia;
++        return .other;
++    }
++};
++
++/// The content of a message that holds text only.
++fn plain(arena: Allocator, msg: Value) ![]const u8 {
++    if (msg.object.get("content")) |v| if (v == .array) for (v.array.items) |part| {
++        if (try Part.of(part) == .image) return error.UnsupportedMedia;
++    };
++    return content(arena, msg);
++}
++
++/// A user or tool message's content: runs of text parts joined, each image in its place between them. As in
++/// mistral-common, one image after nothing but text goes first.
++fn mixed(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, msg: Value, pictures: ?*Pictures) !void {
++    const v = msg.object.get("content") orelse return;
++    if (v != .array) return text(a, tk, ids, try content(arena, msg));
++    var parts = v.array.items;
++    if (try closingImage(parts)) |last| {
++        try addImage(a, ids, last, pictures);
++        parts = parts[0 .. parts.len - 1];
++    }
++    var run: std.ArrayList(u8) = .empty;
++    for (parts) |part| switch (try Part.of(part)) {
++        .text => try run.appendSlice(arena, try field(part, "text")),
++        .image => {
++            if (run.items.len > 0) try text(a, tk, ids, run.items);
++            run.clearRetainingCapacity();
++            try addImage(a, ids, part, pictures);
++        },
++        .other => {},
++    };
++    if (run.items.len > 0) try text(a, tk, ids, run.items);
++}
++
++fn closingImage(parts: []const Value) !?Value {
++    if (parts.len < 2 or try Part.of(parts[parts.len - 1]) != .image) return null;
++    for (parts[0 .. parts.len - 1]) |p| if (try Part.of(p) != .text) return null;
++    return parts[parts.len - 1];
++}
++
++fn addImage(a: Allocator, ids: *Ids, part: Value, pictures: ?*Pictures) !void {
++    const pics = pictures orelse return error.UnsupportedMedia;
++    const u = part.object.get("image_url") orelse return error.InvalidMessage;
++    try pics.add(a, ids, if (u == .string) u.string else try field(u, "url"));
++}
++
++fn mixedBlock(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, start: u32, end: u32, msg: Value, pictures: ?*Pictures) !void {
++    try ids.append(a, start);
++    try mixed(a, arena, tk, ids, msg, pictures);
++    try ids.append(a, end);
++}
++
+ fn block(a: Allocator, tk: *const Tekken, ids: *Ids, start: u32, end: u32, s: []const u8) !void {
+     try ids.append(a, start);
+     try text(a, tk, ids, s);
+@@ -147,7 +217,7 @@ fn block(a: Allocator, tk: *const Tekken, ids: *Ids, start: u32, end: u32, s: []
+ }
+ 
+ /// V15 uses positional results, so restore call order from API IDs before omitting them.
+-fn history(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, calls: []const Value, following: []const Value) !void {
++fn history(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, calls: []const Value, following: []const Value, pictures: ?*Pictures) !void {
+     if (following.len < calls.len) return error.MissingToolResult;
+     var results: std.StringHashMapUnmanaged(Value) = .empty;
+     for (following[0..calls.len]) |result| {
+@@ -171,7 +241,7 @@ fn history(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, calls:
+     try ids.append(a, Special.eos);
+     for (calls) |call| {
+         const pair = results.fetchRemove(try field(call, "id")) orelse return error.InvalidToolId;
+-        try block(a, tk, ids, Special.results, Special.results_end, try content(arena, pair.value));
++        try mixedBlock(a, arena, tk, ids, Special.results, Special.results_end, pair.value, pictures);
+     }
+ }
+ 
+@@ -187,15 +257,14 @@ pub fn formatMessages(a: Allocator, tk: *const Tekken, messages: []const Value,
+     while (i < messages.len) : (i += 1) {
+         const m = messages[i];
+         const role = try field(m, "role");
+-        const body = try content(arena, m);
+         if (eq(role, "system") or eq(role, "developer")) {
+-            try block(a, tk, &ids, Special.system, Special.system_end, body);
++            try block(a, tk, &ids, Special.system, Special.system_end, try plain(arena, m));
+         } else if (eq(role, "assistant")) {
+-            try text(a, tk, &ids, body);
++            try text(a, tk, &ids, try plain(arena, m));
+             if (m.object.get("tool_calls")) |calls| {
+                 if (calls != .null) {
+                     if (calls != .array) return error.InvalidToolCall;
+-                    try history(a, arena, tk, &ids, calls.array.items, messages[i + 1 ..]);
++                    try history(a, arena, tk, &ids, calls.array.items, messages[i + 1 ..], opts.pictures);
+                     i += calls.array.items.len;
+                     continue;
+                 }
+@@ -212,7 +281,7 @@ pub fn formatMessages(a: Allocator, tk: *const Tekken, messages: []const Value,
+                 try block(a, tk, &ids, Special.settings, Special.settings_end, settings);
+             }
+             first_user = false;
+-            try block(a, tk, &ids, Special.inst, Special.inst_end, body);
++            try mixedBlock(a, arena, tk, &ids, Special.inst, Special.inst_end, m, opts.pictures);
+         }
+     }
+     if (first_user and opts.tools.len != 0) return error.MissingUser;
+diff --git a/zig/src/families/mistral5/config.zig b/zig/src/families/mistral5/config.zig
+index 5874e27e5c..39027de252 100644
+--- a/zig/src/families/mistral5/config.zig
++++ b/zig/src/families/mistral5/config.zig
+@@ -61,6 +61,19 @@ pub const MtpConfig = struct {
+     shortcut_moe: bool = true,
+ };
+ 
++pub const VisionConfig = struct {
++    hidden_size: u32,
++    intermediate_size: u32,
++    num_hidden_layers: u32,
++    num_attention_heads: u32,
++    patch_size: u32,
++    spatial_merge_size: u32,
++    image_size: u32,
++    rope_theta: f32,
++    pre_projector_norm: bool,
++    gelu_tanh: bool,
++};
++
+ pub const Config = struct {
+     dim: u32,
+     n_layers: u32, // sublayers in hybrid_layer_pattern (72 for Nano)
+@@ -77,6 +90,8 @@ pub const Config = struct {
+     moe: MoeConfig,
+     wide_residual: WideResidualConfig,
+     mtp: ?MtpConfig,
++    /// Null when the checkpoint has no image encoder.
++    vision: ?VisionConfig = null,
+     pattern: []const u8,
+     layers: []const LayerSpec,
+ 
+@@ -161,6 +176,22 @@ pub const Config = struct {
+             };
+         };
+ 
++        var vision: ?VisionConfig = null;
++        if (o.get("vision_encoder")) |vv| if (vv == .object) {
++            vision = .{
++                .hidden_size = getU32(vv.object, "hidden_size", 2048),
++                .intermediate_size = getU32(vv.object, "intermediate_size", 6144),
++                .num_hidden_layers = getU32(vv.object, "num_hidden_layers", 30),
++                .num_attention_heads = getU32(vv.object, "num_attention_heads", 16),
++                .patch_size = getU32(vv.object, "patch_size", 14),
++                .spatial_merge_size = getU32(vv.object, "spatial_merge_size", 2),
++                .image_size = getU32(vv.object, "image_size", 1540),
++                .rope_theta = getF32(vv.object, "rope_theta", 10000.0),
++                .pre_projector_norm = getBool(vv.object, "add_pre_mm_projector_layer_norm", false),
++                .gelu_tanh = getBool(vv.object, "projector_gelu_tanh_approximate", false),
++            };
++        };
++
+         return .{
+             .dim = getU32(o, "dim", 3072),
+             .n_layers = getU32(o, "n_layers", @intCast(pattern.len)),
+@@ -177,6 +208,7 @@ pub const Config = struct {
+             .moe = moe,
+             .wide_residual = wr,
+             .mtp = mtp,
++            .vision = vision,
+             .pattern = pattern,
+             .layers = layers,
+         };
+diff --git a/zig/src/families/mistral5/copy_drafts.zig b/zig/src/families/mistral5/copy_drafts.zig
+index 0b6d4edb6b..2d87d57e82 100644
+--- a/zig/src/families/mistral5/copy_drafts.zig
++++ b/zig/src/families/mistral5/copy_drafts.zig
+@@ -6,6 +6,7 @@
+ const std = @import("std");
+ const copy_index = @import("copy_index");
+ const engine_mod = @import("cuda_engine.zig");
++const image = @import("image.zig");
+ 
+ const STRICT_KEY = 12;
+ /// A copy round accepting this many drafts beats an MTP round (about 1.8 on chat), so the reply is copying.
+@@ -59,7 +60,10 @@ pub const CopyDrafts = struct {
+     pub fn drafts(self: *const CopyDrafts, slot: usize, buf: *[engine_mod.ROUND_K_MAX - 1]u32) []const u32 {
+         const x = if (self.slots[slot]) |*x| x else return &.{};
+         if (!self.trusted[slot] and x.longest(STRICT_KEY).n < STRICT_KEY) return &.{};
+-        return x.chain(buf);
++        const chain = x.chain(buf);
++        // Image keys in the prompt are not tokens: a copy stops where one follows.
++        for (chain, 0..) |t, i| if (t & image.KEY_BIT != 0) return if (i < copy_index.min_match) &.{} else chain[0..i];
++        return chain;
+     }
+ 
+     /// Records how many drafts a copy round of the slot accepted.
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index 647aaffae2..609367accb 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -10,6 +10,8 @@ const indexer_mod = @import("cuda_indexer.zig");
+ const cyber_mod = @import("cuda_cyber.zig");
+ const power_mod = @import("cuda_power.zig");
+ const kv_pages_mod = @import("cuda_kv_pages.zig");
++const image_mod = @import("image.zig");
++const vision_mod = @import("cuda_vision.zig");
+ const GdpLog = @import("cuda_gdp_log.zig").GdpLog;
+ const LmScreen = @import("cuda_lm_screen.zig").LmScreen;
+ pub const Identity = cyber_mod.Identity;
+@@ -120,6 +122,8 @@ pub const Engine = struct {
+     /// Allocated with cuBLAS.
+     mixer_x_scale: CUdeviceptr = 0,
+     prefix: prefix_mod.PrefixCache = .{},
++    /// The image encoder; null when the checkpoint has none or M5_VISION=0.
++    vision: ?vision_mod.Vision = null,
+     allocs: std.ArrayList(CUdeviceptr) = .empty,
+ 
+     d_token_ids: CUdeviceptr = 0,
+@@ -266,7 +270,9 @@ pub const Engine = struct {
+             }
+         }
+         try mtp_mod.preallocExperts(&self);
++        if (vision_mod.Vision.wanted(&self.cfg)) self.vision = try vision_mod.Vision.init(&self);
+         try types.loadShards(&self, io, dir);
++        if (self.vision) |*v| try v.finishLoad(&self);
+         // Expert W2 goes K-major in place, so decode W2 skips the weight rows of zero activations (most of them after
+         // the clamped ReLU^2) and prefill reads the same copy; same bytes out. The kernels are written for expert
+         // hidden 4096 and latent a multiple of 256. M5_W2_SPARSE=0 keeps the N-major layout.
+@@ -317,6 +323,7 @@ pub const Engine = struct {
+         self.kv_pages.deinit(self.a);
+         if (self.cublas) |*clt| clt.deinit(&self.cuda);
+         if (self.side) |*side| side.deinit(&self.cuda);
++        if (self.vision) |*v| v.deinit(self);
+         for (self.verify_sampled_graphs) |row| for (row) |mg| if (mg) |g| {
+             _ = self.cuda.cuGraphExecDestroy(g);
+         };
+@@ -441,7 +448,11 @@ pub const Engine = struct {
+     }
+ 
+     pub fn resolveTarget(self: *Engine, name: []const u8) ?types.Target {
+-        if (std.mem.eql(u8, name, "tok_embeddings.weight")) return .{ .alloc_into = &self.tok_embeddings };
++        if (std.mem.eql(u8, name, "tok_embeddings.weight")) {
++            const spare: usize = if (self.vision != null) vision_mod.Vision.SPARE_ROWS * self.cfg.dim * 2 else 0;
++            return .{ .alloc_with_room = .{ .ptr = &self.tok_embeddings, .spare = spare } };
++        }
++        if (self.vision) |*v| if (v.target(name)) |t| return t;
+         if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) return .{ .alloc_into = &self.readout_logit };
+         if (std.mem.eql(u8, name, "norm.weight")) return .{ .alloc_into = &self.final_norm };
+         if (std.mem.eql(u8, name, "output.weight")) return .{ .quant_fp8 = &self.lm_head };
+@@ -755,13 +766,15 @@ pub const Engine = struct {
+         top_p: f32,
+         rng: ?*std.Random.DefaultPrng,
+     ) !u32 {
+-        return self.forwardPrefillFrom(slot, tokens, .base, 0, .none, temperature, top_p, 0.0, rng);
++        return self.forwardPrefillFrom(slot, tokens, &.{}, .base, 0, .none, temperature, top_p, 0.0, rng);
+     }
+ 
++    /// `tokens` hold image keys (image.KEY_BIT) at the places of `images`.
+     pub fn forwardPrefillFrom(
+         self: *Engine,
+         slot: usize,
+         tokens: []const u32,
++        images: []const image_mod.Image,
+         identity: Identity,
+         start_pos: usize,
+         match_kind: prefix_mod.MatchKind,
+@@ -802,16 +815,17 @@ pub const Engine = struct {
+         defer self.cuda.pdl = pdl;
+ 
+         while (off < tokens.len) {
+-            const n = @min(MAX_PREFILL_CHUNK, tokens.len - off);
++            const n = image_mod.chunkRows(images, off, @min(MAX_PREFILL_CHUNK, tokens.len - off));
+             // Every kernel releases its dependents on entry, so with multi-wave grids the next kernel's
+             // waiting blocks take SM slots from the current one: 28% slower at 32k tokens.
+             self.cuda.pdl = pdl and n < PREFILL_PDL_MAX_ROWS;
+             const is_last = (off + n == tokens.len);
+             for (0..n) |i| {
+-                h_tids[i] = @intCast(tokens[off + i]);
++                h_tids[i] = @bitCast(tokens[off + i]);
+                 h_slots[i] = @intCast(slot);
+                 h_pos[i] = @intCast(off + i);
+             }
++            if (images.len > 0) try self.vision.?.placeImages(self, images, off, h_tids[0..n]);
+             try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(h_tids[0..n]), self.stream);
+             try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(h_slots[0..n]), self.stream);
+             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(h_pos[0..n]), self.stream);
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 0cf8d54889..9d3c7a9228 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const config_mod = @import("config.zig");
+ const cuda_api = @import("cuda_api.zig");
+ const mtp_mod = @import("cuda_mtp.zig");
++const vision_mod = @import("cuda_vision.zig");
+ const indexer_mod = @import("cuda_indexer.zig");
+ const Cuda = cuda_api.Cuda;
+ const CUdeviceptr = cuda_api.CUdeviceptr;
+@@ -123,6 +124,11 @@ pub const Kernels = struct {
+     idx_topk: CUfunction,
+     cyber_project: CUfunction,
+     power_pace: CUfunction,
++    vis_rope: CUfunction,
++    vis_attention: CUfunction,
++    vis_swiglu: CUfunction,
++    vis_merge: CUfunction,
++    vis_gelu: CUfunction,
+     mtp_prep_input: CUfunction,
+     mtp_advance_step: CUfunction,
+     map_ids: CUfunction,
+@@ -193,6 +199,11 @@ pub const Kernels = struct {
+             .idx_topk = try c.getFn(mod, "tf_ml5_idx_topk"),
+             .cyber_project = try c.getFn(mod, "tf_ml5_cyber_project"),
+             .power_pace = try c.getFn(mod, "tf_ml5_power_pace"),
++            .vis_rope = try c.getFn(mod, "tf_ml5_vis_rope"),
++            .vis_attention = try c.getFn(mod, "tf_ml5_vis_attention"),
++            .vis_swiglu = try c.getFn(mod, "tf_ml5_vis_swiglu"),
++            .vis_merge = try c.getFn(mod, "tf_ml5_vis_merge"),
++            .vis_gelu = try c.getFn(mod, "tf_ml5_vis_gelu"),
+             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+             .map_ids = try c.getFn(mod, "tf_ml5_map_ids"),
+@@ -205,6 +216,7 @@ pub const Kernels = struct {
+         };
+         try c.setMaxDynamicSmem(k.sparse_mqa_fp8_tc, MQA_TC_SMEM);
+         try c.setMaxDynamicSmem(k.idx_topk, indexer_mod.TOPK_SMEM);
++        try c.setMaxDynamicSmem(k.vis_attention, vision_mod.ATTENTION_SMEM);
+         return k;
+     }
+ };
+@@ -357,6 +369,8 @@ pub const MqaPool = struct {
+ 
+ pub const Target = union(enum) {
+     alloc_into: *CUdeviceptr,
++    /// As alloc_into, with `spare` more bytes behind the tensor.
++    alloc_with_room: struct { ptr: *CUdeviceptr, spare: usize },
+     copy_at: CUdeviceptr,
+     quant_fp8: *Fp8Linear,
+ };
+@@ -598,6 +612,10 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
+                         try eng.cuda.htod(gpu, bytes);
+                         slot_ptr.* = gpu;
+                     },
++                    .alloc_with_room => |t_room| {
++                        t_room.ptr.* = try eng.trackAlloc(nbytes + t_room.spare);
++                        try eng.cuda.htod(t_room.ptr.*, bytes);
++                    },
+                     .copy_at => |dst_ptr| try eng.cuda.htod(dst_ptr, bytes),
+                     .quant_fp8 => |lin_ptr| {
+                         const qkey = try std.fmt.allocPrint(eng.a, "{s}qscale_weight", .{name[0 .. name.len - "weight".len]});
+diff --git a/zig/src/families/mistral5/cuda_vision.zig b/zig/src/families/mistral5/cuda_vision.zig
+new file mode 100644
+index 0000000000..bb6700c6e9
+--- /dev/null
++++ b/zig/src/families/mistral5/cuda_vision.zig
+@@ -0,0 +1,314 @@
++//! The image encoder: Mistral's 30-layer Pixtral tower, the 2x2 patch merge and the projector to the model's width, in
++//! BF16 through cuBLASLt. An image's embeddings land in spare rows after the token embedding table, so a prompt refers
++//! to them by row number like any token and the text kernels stay as they are. M5_VISION=0 leaves the encoder out
++//! (about 3.6 GB of weights and buffers).
++const std = @import("std");
++const cuda_api = @import("cuda_api.zig");
++const types = @import("cuda_types.zig");
++const cublas_mod = @import("cuda_cublas.zig");
++const config_mod = @import("config.zig");
++const image = @import("image.zig");
++const CUdeviceptr = cuda_api.CUdeviceptr;
++pub const Image = image.Image;
++
++/// GEMM row counts are padded to this, which bounds the cuBLASLt plans an image size can add.
++const ROW_STEP = 512;
++/// Rows of the SwiGLU block computed at once: its hidden layer is 6x the model width.
++const FFN_ROWS = 2048;
++/// tf_ml5_vis_attention: two stages of 64 K and 64 V rows of 17 x 16 bytes.
++pub const ATTENTION_SMEM = 2 * 2 * 64 * 17 * 16;
++const HEAD_DIM = 128;
++
++const Layer = struct {
++    attn_norm: CUdeviceptr = 0,
++    /// wq, wk and wv stacked, so one GEMM writes q, k and v side by side.
++    qkv: CUdeviceptr = 0,
++    wo: CUdeviceptr = 0,
++    ffn_norm: CUdeviceptr = 0,
++    /// The gate (w1) over the value projection (w3).
++    w13: CUdeviceptr = 0,
++    w2: CUdeviceptr = 0,
++};
++
++pub const Vision = struct {
++    cfg: config_mod.VisionConfig,
++    out_dim: usize,
++    vocab: usize,
++    layers: []Layer,
++    patch_conv: CUdeviceptr,
++    ln_pre: CUdeviceptr,
++    ln_post: CUdeviceptr,
++    merge: CUdeviceptr,
++    proj_in: CUdeviceptr,
++    proj_out: CUdeviceptr,
++    freqs: CUdeviceptr,
++    /// [MAX_PATCHES][hidden] each: the residual stream, a layer's normed input, and its output.
++    x: CUdeviceptr,
++    h: CUdeviceptr,
++    y: CUdeviceptr,
++    /// [MAX_PATCHES][3 * hidden]: q, k and v; also the pixels on their way in and the merged patches on their way out.
++    qkv: CUdeviceptr,
++    gate_up: CUdeviceptr,
++    ffn: CUdeviceptr,
++    cublas: cublas_mod.CublasLt,
++    resolved: usize = 0,
++
++    /// Embedding rows the token table needs after its own: a chunk's images, plus one it may have started inside.
++    pub const SPARE_ROWS = types.MAX_PREFILL_CHUNK + image.MAX_ROWS;
++
++    pub fn wanted(cfg: *const config_mod.Config) bool {
++        const on = if (std.c.getenv("M5_VISION")) |v| v[0] != '0' else true;
++        return on and cfg.vision != null;
++    }
++
++    pub fn init(eng: anytype) !Vision {
++        const cfg = eng.cfg.vision.?;
++        const D: usize = cfg.hidden_size;
++        const F: usize = cfg.intermediate_size;
++        if (cfg.patch_size != image.PATCH or cfg.spatial_merge_size != image.MERGE or cfg.image_size != image.MAX_SIDE or
++            D != @as(usize, cfg.num_attention_heads) * HEAD_DIM or !cfg.gelu_tanh or !cfg.pre_projector_norm) return error.UnsupportedVisionShape;
++        const layers = try eng.a.alloc(Layer, cfg.num_hidden_layers);
++        errdefer eng.a.free(layers);
++        for (layers) |*l| l.* = .{
++            .attn_norm = try eng.trackAlloc(D * 2),
++            .qkv = try eng.trackAlloc(3 * D * D * 2),
++            .wo = try eng.trackAlloc(D * D * 2),
++            .ffn_norm = try eng.trackAlloc(D * 2),
++            .w13 = try eng.trackAlloc(2 * F * D * 2),
++            .w2 = try eng.trackAlloc(F * D * 2),
++        };
++        const rows = padded(image.MAX_PATCHES);
++        const out_dim: usize = eng.cfg.dim;
++        var self = Vision{
++            .cfg = cfg,
++            .out_dim = out_dim,
++            .vocab = eng.cfg.vocab_size,
++            .layers = layers,
++            .patch_conv = try eng.trackAlloc(D * image.PATCH_COLS * 2),
++            .ln_pre = try eng.trackAlloc(D * 2),
++            .ln_post = try eng.trackAlloc(D * 2),
++            .merge = try eng.trackAlloc(D * 4 * D * 2),
++            .proj_in = try eng.trackAlloc(out_dim * D * 2),
++            .proj_out = try eng.trackAlloc(out_dim * out_dim * 2),
++            .freqs = try eng.trackAlloc(HEAD_DIM / 2 * 4),
++            .x = try eng.trackAlloc(rows * D * 2),
++            .h = try eng.trackAlloc(rows * D * 2),
++            .y = try eng.trackAlloc(rows * D * 2),
++            .qkv = try eng.trackAlloc(rows * 3 * D * 2),
++            .gate_up = try eng.trackAlloc(FFN_ROWS * 2 * F * 2),
++            .ffn = try eng.trackAlloc(FFN_ROWS * F * 2),
++            .cublas = cublas_mod.CublasLt.tryInit(&eng.cuda, 1, 1) orelse return error.VisionNeedsCublasLt,
++        };
++        errdefer self.cublas.deinit(&eng.cuda);
++        var freqs: [HEAD_DIM / 2]f32 = undefined;
++        for (&freqs, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, cfg.rope_theta, @as(f32, @floatFromInt(2 * i)) / HEAD_DIM);
++        try eng.cuda.htod(self.freqs, std.mem.sliceAsBytes(&freqs));
++        return self;
++    }
++
++    pub fn deinit(self: *Vision, eng: anytype) void {
++        self.cublas.deinit(&eng.cuda);
++        eng.a.free(self.layers);
++    }
++
++    /// Where a checkpoint tensor of the encoder goes; null for any other name.
++    pub fn target(self: *Vision, name: []const u8) ?types.Target {
++        const at = self.address(name) orelse return null;
++        self.resolved += 1;
++        return .{ .copy_at = at };
++    }
++
++    fn address(self: *const Vision, name: []const u8) ?CUdeviceptr {
++        const D: usize = self.cfg.hidden_size;
++        const F: usize = self.cfg.intermediate_size;
++        const eql = std.mem.eql;
++        // Read into scratch: finishLoad widens its rows.
++        if (eql(u8, name, "vision_encoder.patch_conv.weight")) return self.qkv;
++        if (eql(u8, name, "vision_encoder.ln_pre.weight")) return self.ln_pre;
++        if (eql(u8, name, "pre_mm_projector_norm.weight")) return self.ln_post;
++        if (eql(u8, name, "patch_merger.merging_layer.weight")) return self.merge;
++        if (eql(u8, name, "vision_language_adapter.w_in.weight")) return self.proj_in;
++        if (eql(u8, name, "vision_language_adapter.w_out.weight")) return self.proj_out;
++        const prefix = "vision_encoder.transformer.layers.";
++        if (!std.mem.startsWith(u8, name, prefix)) return null;
++        const rest = name[prefix.len..];
++        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
++        const i = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
++        if (i >= self.layers.len) return null;
++        const l = &self.layers[i];
++        const sub = rest[dot + 1 ..];
++        if (eql(u8, sub, "attention_norm.weight")) return l.attn_norm;
++        if (eql(u8, sub, "attention.wq.weight")) return l.qkv;
++        if (eql(u8, sub, "attention.wk.weight")) return l.qkv + D * D * 2;
++        if (eql(u8, sub, "attention.wv.weight")) return l.qkv + 2 * D * D * 2;
++        if (eql(u8, sub, "attention.wo.weight")) return l.wo;
++        if (eql(u8, sub, "ffn_norm.weight")) return l.ffn_norm;
++        if (eql(u8, sub, "feed_forward.w1.weight")) return l.w13;
++        if (eql(u8, sub, "feed_forward.w3.weight")) return l.w13 + F * D * 2;
++        if (eql(u8, sub, "feed_forward.w2.weight")) return l.w2;
++        return null;
++    }
++
++    /// After the shards: every tensor must have arrived, and the patch embedding's rows get their zero padding.
++    pub fn finishLoad(self: *Vision, eng: anytype) !void {
++        if (self.resolved != 6 + 9 * self.layers.len) return error.MissingVisionTensor;
++        const D: usize = self.cfg.hidden_size;
++        const cols = 3 * image.PATCH * image.PATCH;
++        const raw = try eng.a.alloc(u16, D * cols);
++        defer eng.a.free(raw);
++        try eng.cuda.dtoh(std.mem.sliceAsBytes(raw), self.qkv);
++        const wide = try eng.a.alloc(u16, D * image.PATCH_COLS);
++        defer eng.a.free(wide);
++        @memset(wide, 0);
++        for (0..D) |r| @memcpy(wide[r * image.PATCH_COLS ..][0..cols], raw[r * cols ..][0..cols]);
++        try eng.cuda.htod(self.patch_conv, std.mem.sliceAsBytes(wide));
++    }
++
++    /// Encodes the images a prefill chunk covers and writes the embedding row of each of their places to `tids`, the
++    /// chunk's token ids from prompt position `off` on.
++    pub fn placeImages(self: *Vision, eng: anytype, images: []const Image, off: usize, tids: []i32) !void {
++        const table = eng.tok_embeddings + self.vocab * self.out_dim * 2;
++        var used: usize = 0;
++        for (images) |im| {
++            const lo = @max(im.first, off);
++            const hi = @min(im.first + im.len(), off + tids.len);
++            if (lo >= hi) continue;
++            try self.encode(eng, im, table + used * self.out_dim * 2);
++            for (lo..hi) |at| tids[at - off] = switch (im.place(at - im.first)) {
++                .embedding => |row| @intCast(self.vocab + used + row),
++                .token => |id| @intCast(id),
++            };
++            used += im.embeddings();
++        }
++    }
++
++    /// Runs the encoder over one image and writes its embeddings [rows * cols][out_dim] to `dst`. The patches must stay
++    /// in host memory until the stream has read them.
++    pub fn encode(self: *Vision, eng: anytype, im: Image, dst: CUdeviceptr) !void {
++        // The grids here take many waves, where early launches only steal SMs (see forwardPrefillFrom).
++        const pdl = eng.cuda.pdl;
++        eng.cuda.pdl = false;
++        defer eng.cuda.pdl = pdl;
++        const D: usize = self.cfg.hidden_size;
++        const gh: usize = im.rows * image.MERGE;
++        const gw: usize = im.cols * image.MERGE;
++        const n = gh * gw;
++        try eng.power.pace(eng, .chunk_start);
++
++        try eng.cuda.htodAsync(self.qkv, std.mem.sliceAsBytes(im.patches), eng.stream);
++        try self.gemm(eng, self.patch_conv, self.qkv, self.x, n, D, image.PATCH_COLS);
++        try norm(eng, self.x, self.ln_pre, self.x, n, D);
++        for (self.layers) |*l| {
++            try norm(eng, self.x, l.attn_norm, self.h, n, D);
++            try self.gemm(eng, l.qkv, self.h, self.qkv, n, 3 * D, D);
++            try self.rope(eng, n, gw);
++            try self.attention(eng, n);
++            try self.gemm(eng, l.wo, self.h, self.y, n, D, D);
++            try add(eng, self.x, self.y, n * D);
++            try norm(eng, self.x, l.ffn_norm, self.h, n, D);
++            try self.feedForward(eng, l, n);
++            try add(eng, self.x, self.y, n * D);
++            try eng.power.pace(eng, .after_layer);
++        }
++
++        const tokens = im.embeddings();
++        try norm(eng, self.x, self.ln_post, self.h, n, D);
++        try self.mergePatches(eng, gh, gw);
++        try self.gemm(eng, self.merge, self.qkv, self.x, tokens, D, 4 * D);
++        try self.gemm(eng, self.proj_in, self.x, self.h, tokens, self.out_dim, D);
++        try gelu(eng, self.h, tokens * self.out_dim);
++        // Through a buffer: the padded rows of a GEMM would run into the next image's.
++        try self.gemm(eng, self.proj_out, self.h, self.y, tokens, self.out_dim, self.out_dim);
++        try eng.cuda.dtodAsync(dst, self.y, tokens * self.out_dim * 2, eng.stream);
++    }
++
++    fn padded(rows: usize) usize {
++        return std.mem.alignForward(usize, rows, ROW_STEP);
++    }
++
++    /// y [rows, n] = x [rows, k] @ w [n, k]^T.
++    fn gemm(self: *Vision, eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, rows: usize, n: usize, k: usize) !void {
++        if (!self.cublas.runBf16(w, x, y, @intCast(padded(rows)), @intCast(n), @intCast(k), false, eng.stream)) return error.VisionGemmFailed;
++    }
++
++    /// y = w2(silu(w1 h) * w3 h), FFN_ROWS rows at a time.
++    fn feedForward(self: *Vision, eng: anytype, l: *const Layer, n: usize) !void {
++        const D: usize = self.cfg.hidden_size;
++        const F: usize = self.cfg.intermediate_size;
++        var at: usize = 0;
++        while (at < n) : (at += FFN_ROWS) {
++            const rows = @min(FFN_ROWS, n - at);
++            try self.gemm(eng, l.w13, self.h + at * D * 2, self.gate_up, rows, 2 * F, D);
++            var pg = self.gate_up;
++            var po = self.ffn;
++            var pr: i32 = @intCast(rows);
++            var pf: i32 = @intCast(F);
++            var args = [_]?*anyopaque{ &pg, &po, &pr, &pf };
++            try launchElements(eng, eng.k.vis_swiglu, rows * F, &args);
++            try self.gemm(eng, l.w2, self.ffn, self.y + at * D * 2, rows, D, F);
++        }
++    }
++
++    fn rope(self: *const Vision, eng: anytype, n: usize, gw: usize) !void {
++        var pq = self.qkv;
++        var pf = self.freqs;
++        var pn: i32 = @intCast(n);
++        var pw: i32 = @intCast(gw);
++        var ph: i32 = @intCast(self.cfg.num_attention_heads);
++        var pp: i32 = HEAD_DIM / 2;
++        var args = [_]?*anyopaque{ &pq, &pf, &pn, &pw, &ph, &pp };
++        try eng.cuda.launchOn(eng.stream, eng.k.vis_rope, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    fn attention(self: *const Vision, eng: anytype, n: usize) !void {
++        var pq = self.qkv;
++        var po = self.h;
++        var pn: i32 = @intCast(n);
++        var ph: i32 = @intCast(self.cfg.num_attention_heads);
++        var ps: f32 = 1.0 / @sqrt(@as(f32, HEAD_DIM));
++        var args = [_]?*anyopaque{ &pq, &po, &pn, &ph, &ps };
++        try eng.cuda.launchOn(eng.stream, eng.k.vis_attention, .{ @intCast((n + 127) / 128), self.cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, ATTENTION_SMEM, &args);
++    }
++
++    fn mergePatches(self: *const Vision, eng: anytype, gh: usize, gw: usize) !void {
++        var px = self.h;
++        var po = self.qkv;
++        var ph: i32 = @intCast(gh);
++        var pw: i32 = @intCast(gw);
++        var pd: i32 = @intCast(self.cfg.hidden_size);
++        var args = [_]?*anyopaque{ &px, &po, &ph, &pw, &pd };
++        try eng.cuda.launchOn(eng.stream, eng.k.vis_merge, .{ @intCast(gh * gw / 4), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++    }
++
++    fn norm(eng: anytype, x: CUdeviceptr, w: CUdeviceptr, out: CUdeviceptr, rows: usize, dim: usize) !void {
++        var px = x;
++        var pw = w;
++        var po = out;
++        var pr: i32 = @intCast(rows);
++        var pd: i32 = @intCast(dim);
++        var pe: f32 = 1e-5;
++        var args = [_]?*anyopaque{ &px, &pw, &po, &pr, &pd, &pe };
++        try eng.cuda.launchOn(eng.stream, eng.k.rms_norm, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
++    }
++
++    /// x += y.
++    fn add(eng: anytype, x: CUdeviceptr, y: CUdeviceptr, n: usize) !void {
++        var pa = x;
++        var pb = y;
++        var po = x;
++        var pn: i64 = @intCast(n);
++        var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
++        try launchElements(eng, eng.k.add_bf16, n, &args);
++    }
++
++    fn gelu(eng: anytype, x: CUdeviceptr, n: usize) !void {
++        var px = x;
++        var pn: i64 = @intCast(n);
++        var args = [_]?*anyopaque{ &px, &pn };
++        try launchElements(eng, eng.k.vis_gelu, n, &args);
++    }
++
++    fn launchElements(eng: anytype, f: cuda_api.CUfunction, n: usize, args: []?*anyopaque) !void {
++        try eng.cuda.launchOn(eng.stream, f, .{ @intCast((n + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, args);
++    }
++};
+diff --git a/zig/src/families/mistral5/image.zig b/zig/src/families/mistral5/image.zig
+new file mode 100644
+index 0000000000..6af973e2a6
+--- /dev/null
++++ b/zig/src/families/mistral5/image.zig
+@@ -0,0 +1,68 @@
++//! An image of a prompt: where its tokens sit and the pixels the encoder reads. As in mistral-common, a grid of `rows`
++//! by `cols` image tokens takes rows * (cols + 1) places: every row ends in [IMG_BREAK], the last one in [IMG_END].
++const std = @import("std");
++
++pub const BREAK_ID: u32 = 12;
++pub const END_ID: u32 = 13;
++/// Every place of an image holds this bit plus 31 bits of the image's hash instead of its token id, so two prompts only
++/// share a cached prefix when their images are the same. The engine turns the places back into rows or token ids.
++pub const KEY_BIT: u32 = 1 << 31;
++
++pub const PATCH = 14;
++/// Patches an image token covers per side (spatial_merge_size).
++pub const MERGE = 2;
++/// Longest side in pixels before an image is scaled down (max_image_size).
++pub const MAX_SIDE = 1540;
++/// BF16 values of one patch, channel by channel, padded with zeros from 3 * 14 * 14 to a multiple of 16.
++pub const PATCH_COLS = 592;
++pub const MAX_TOKENS_PER_SIDE = MAX_SIDE / (PATCH * MERGE);
++pub const MAX_ROWS = MAX_TOKENS_PER_SIDE * MAX_TOKENS_PER_SIDE;
++pub const MAX_PATCHES = MAX_ROWS * MERGE * MERGE;
++
++pub const Image = struct {
++    first: usize,
++    rows: u32,
++    cols: u32,
++    /// [rows * MERGE * cols * MERGE][PATCH_COLS] BF16, normalized, patches in reading order.
++    patches: []const u16,
++
++    pub fn len(self: Image) usize {
++        return @as(usize, self.rows) * (self.cols + 1);
++    }
++
++    pub fn embeddings(self: Image) usize {
++        return @as(usize, self.rows) * self.cols;
++    }
++
++    pub const Place = union(enum) { embedding: usize, token: u32 };
++
++    /// What the image's i-th place holds: one of its embeddings, or a row-end token.
++    pub fn place(self: Image, i: usize) Place {
++        const stride: usize = self.cols + 1;
++        if (i % stride < self.cols) return .{ .embedding = i / stride * self.cols + i % stride };
++        return .{ .token = if (i + 1 == self.len()) END_ID else BREAK_ID };
++    }
++};
++
++/// The rows of a prefill chunk of up to `n` starting at `off`, cut back so it never ends inside an image it began.
++pub fn chunkRows(images: []const Image, off: usize, n: usize) usize {
++    for (images) |im| {
++        if (im.first > off and im.first < off + n and im.first + im.len() > off + n) return im.first - off;
++    }
++    return n;
++}
++
++test "an image's places are its embeddings in order, with a break after each row and an end at the last" {
++    const im = Image{ .first = 3, .rows = 2, .cols = 3, .patches = &.{} };
++    const want = [_]Image.Place{ .{ .embedding = 0 }, .{ .embedding = 1 }, .{ .embedding = 2 }, .{ .token = BREAK_ID }, .{ .embedding = 3 }, .{ .embedding = 4 }, .{ .embedding = 5 }, .{ .token = END_ID } };
++    try std.testing.expectEqual(want.len, im.len());
++    for (want, 0..) |w, i| try std.testing.expectEqual(w, im.place(i));
++}
++
++test "a chunk stops before an image that would not fit in it" {
++    const images = [_]Image{.{ .first = 10, .rows = 2, .cols = 3, .patches = &.{} }}; // places 10..18
++    try std.testing.expectEqual(@as(usize, 10), chunkRows(&images, 0, 12));
++    try std.testing.expectEqual(@as(usize, 18), chunkRows(&images, 0, 18));
++    try std.testing.expectEqual(@as(usize, 5), chunkRows(&images, 0, 5));
++    try std.testing.expectEqual(@as(usize, 4), chunkRows(&images, 10, 4)); // started inside it: no empty chunk
++}
+diff --git a/zig/src/families/mistral5/pictures.zig b/zig/src/families/mistral5/pictures.zig
+new file mode 100644
+index 0000000000..e7431e6bf2
+--- /dev/null
++++ b/zig/src/families/mistral5/pictures.zig
+@@ -0,0 +1,191 @@
++//! Request images to encoder input, as mistral-common prepares them: decode (EXIF-oriented, alpha over white), scale the
++//! longest side to 1540 at most, round each side up to whole image tokens of 28 pixels with OpenCV's area resize, then
++//! normalize and cut into 14-pixel patches.
++const std = @import("std");
++const picture = @import("picture");
++const image = @import("image.zig");
++const Image = image.Image;
++const Allocator = std.mem.Allocator;
++
++/// Most images in one request; a full-size one holds about 14 MB of patches until its prompt has run.
++const MAX_IMAGES = 50;
++const MEAN = [3]f32{ 0.48145466, 0.4578275, 0.40821073 };
++const STD = [3]f32{ 0.26862954, 0.26130258, 0.27577711 };
++
++/// The images of one request, in prompt order. Everything lives in `arena`.
++pub const Pictures = struct {
++    arena: Allocator,
++    io: std.Io,
++    images: std.ArrayList(Image) = .empty,
++    /// Why the last add failed, for the client.
++    problem: []const u8 = "",
++
++    /// Reads the image behind `url` and appends its places to the prompt.
++    pub fn add(self: *Pictures, a: Allocator, ids: *std.ArrayList(u32), url: []const u8) !void {
++        if (self.images.items.len == MAX_IMAGES) return self.refuse("a request can hold at most 50 images");
++        const bytes = try self.payload(url);
++        var rgb = picture.decode(self.io, self.arena, bytes) catch |err| return self.refuse(picture.problem(err));
++        defer rgb.deinit(self.arena);
++        const grid = tokenGrid(rgb.width, rgb.height);
++        const im = Image{
++            .first = ids.items.len,
++            .rows = grid.rows,
++            .cols = grid.cols,
++            .patches = try patches(self.arena, rgb.pixels, rgb.width, rgb.height, grid),
++        };
++        var digest: [32]u8 = undefined;
++        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
++        for (0..im.len()) |i| {
++            const word = std.mem.readInt(u32, digest[i % 8 * 4 ..][0..4], .little);
++            try ids.append(a, image.KEY_BIT | word);
++        }
++        try self.images.append(self.arena, im);
++    }
++
++    fn refuse(self: *Pictures, why: []const u8) error{BadImage} {
++        self.problem = why;
++        return error.BadImage;
++    }
++
++    fn payload(self: *Pictures, url: []const u8) ![]const u8 {
++        if (!std.mem.startsWith(u8, url, "data:")) return self.refuse("image_url must be a base64 data URL; this server does not fetch links");
++        const comma = std.mem.indexOfScalar(u8, url, ',') orelse return self.refuse("image data URL has no payload");
++        if (!std.mem.endsWith(u8, url[0..comma], ";base64")) return self.refuse("image data URL must be base64");
++        const decoder = std.base64.standard.decoderWithIgnore("\r\n \t");
++        const out = try self.arena.alloc(u8, decoder.calcSizeUpperBound(url.len - comma - 1));
++        const n = decoder.decode(out, url[comma + 1 ..]) catch return self.refuse("image data URL is not valid base64");
++        if (n == 0) return self.refuse("image data URL has no payload");
++        return out[0..n];
++    }
++};
++
++const Grid = struct { rows: u32, cols: u32 };
++
++fn tokenGrid(width: usize, height: usize) Grid {
++    const max_side: f64 = image.MAX_SIDE;
++    const w: f64 = @floatFromInt(width);
++    const h: f64 = @floatFromInt(height);
++    const ratio = @max(h / max_side, w / max_side);
++    return .{ .rows = sideTokens(h, ratio), .cols = sideTokens(w, ratio) };
++}
++
++fn sideTokens(side: f64, ratio: f64) u32 {
++    const px: u32 = @intFromFloat(if (ratio > 1) @max(roundHalfEven(side / ratio), 1) else side);
++    return (px - 1) / (image.PATCH * image.MERGE) + 1;
++}
++
++/// Python's round().
++fn roundHalfEven(x: f64) f64 {
++    const down = @floor(x);
++    const rest = x - down;
++    if (rest != 0.5) return if (rest < 0.5) down else down + 1;
++    return if (@mod(down, 2) == 0) down else down + 1;
++}
++
++/// One output sample along an axis: the inputs from `first` on, times `w`.
++const Tap = struct { first: usize, w: []const f32 };
++
++/// OpenCV's INTER_AREA for float images. When neither axis grows, an output pixel is the average of the input area it
++/// covers. Otherwise both axes blend two neighbours, by how far the output pixel reaches into the second one.
++fn areaTaps(a: Allocator, in: usize, out: usize, shrink: bool) ![]Tap {
++    const taps = try a.alloc(Tap, out);
++    const inverse = @as(f64, @floatFromInt(out)) / @as(f64, @floatFromInt(in));
++    const scale = 1.0 / inverse;
++    for (taps, 0..) |*tap, i| tap.* = if (shrink) try covered(a, in, i, scale) else try blended(a, in, i, scale, inverse);
++    return taps;
++}
++
++fn covered(a: Allocator, in: usize, i: usize, scale: f64) !Tap {
++    const sliver = 1e-3; // OpenCV drops a neighbour that covers less than this
++    const lo = @as(f64, @floatFromInt(i)) * scale;
++    const hi = lo + scale;
++    const size: f64 = @floatFromInt(in);
++    const cell = @min(scale, size - lo);
++    const last = @min(@floor(hi), size - 1);
++    const first = @min(@ceil(lo), last);
++    var w: std.ArrayList(f32) = .empty;
++    const head = first - lo > sliver;
++    if (head) try w.append(a, @floatCast((first - lo) / cell));
++    for (0..@intFromFloat(last - first)) |_| try w.append(a, @floatCast(1.0 / cell));
++    if (hi - last > sliver) try w.append(a, @floatCast(@min(@min(hi - last, 1.0), cell) / cell));
++    return .{ .first = @as(usize, @intFromFloat(first)) - @intFromBool(head), .w = w.items };
++}
++
++fn blended(a: Allocator, in: usize, i: usize, scale: f64, inverse: f64) !Tap {
++    const x: f64 = @floatFromInt(i);
++    const at = @floor(x * scale);
++    const reach: f32 = @floatCast((x + 1) - (at + 1) * inverse);
++    const first: usize = @intFromFloat(at);
++    if (first + 1 >= in) return .{ .first = in - 1, .w = try a.dupe(f32, &.{1}) };
++    const second = if (reach <= 0) 0 else reach - @floor(reach);
++    return .{ .first = first, .w = try a.dupe(f32, &.{ 1 - second, second }) };
++}
++
++/// RGB bytes resized to the grid's pixels, normalized and laid out as Image.patches.
++fn patches(arena: Allocator, rgb: []const u8, width: usize, height: usize, grid: Grid) ![]u16 {
++    const token = image.PATCH * image.MERGE;
++    const w = @as(usize, grid.cols) * token;
++    const h = @as(usize, grid.rows) * token;
++    const pw = w / image.PATCH;
++    const out = try arena.alloc(u16, pw * (h / image.PATCH) * image.PATCH_COLS);
++    @memset(out, 0);
++
++    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer scratch.deinit();
++    const a = scratch.allocator();
++    const shrink = width >= w and height >= h;
++    const across = try areaTaps(a, width, w, shrink);
++    const down = try areaTaps(a, height, h, shrink);
++    const wide = try a.alloc(f32, height * w * 3);
++    for (0..height) |y| {
++        const src = rgb[y * width * 3 ..][0 .. width * 3];
++        const dst = wide[y * w * 3 ..][0 .. w * 3];
++        for (across, 0..) |tap, x| for (0..3) |c| {
++            var v: f32 = 0;
++            for (tap.w, tap.first..) |t, p| v += @as(f32, @floatFromInt(src[p * 3 + c])) * t;
++            dst[x * 3 + c] = v;
++        };
++    }
++    for (down, 0..) |tap, y| for (0..w) |x| for (0..3) |c| {
++        var v: f32 = 0;
++        for (tap.w, tap.first..) |t, p| v += wide[(p * w + x) * 3 + c] * t;
++        const patch = y / image.PATCH * pw + x / image.PATCH;
++        const px = (c * image.PATCH + y % image.PATCH) * image.PATCH + x % image.PATCH;
++        out[patch * image.PATCH_COLS + px] = bf16((v / 255.0 - MEAN[c]) / STD[c]);
++    };
++    return out;
++}
++
++/// Nearest BF16, ties to even.
++fn bf16(v: f32) u16 {
++    const bits: u32 = @bitCast(v);
++    return @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
++}
++
++test "token grids follow mistral-common" {
++    // (width, height) -> (cols, rows), from mistral_common 1.12.0's ImageEncoder._image_to_num_tokens at 14 px, merge 2.
++    const cases = [_][4]u32{ .{ 1, 1, 1, 1 }, .{ 28, 28, 1, 1 }, .{ 29, 28, 2, 1 }, .{ 1540, 1540, 55, 55 }, .{ 4000, 3000, 55, 42 }, .{ 640, 480, 23, 18 }, .{ 10000, 3, 55, 1 }, .{ 1, 8000, 1, 55 } };
++    for (cases) |c| try std.testing.expectEqual(Grid{ .cols = c[2], .rows = c[3] }, tokenGrid(c[0], c[1]));
++}
++
++test "an image becomes keyed places, and only the same bytes give the same keys" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const png = try picture.test_png.solid(a, 60, 30);
++    const text = try a.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
++    const url = try std.mem.concat(a, u8, &.{ "data:image/png;base64,", std.base64.standard.Encoder.encode(text, png) });
++    var pics = Pictures{ .arena = a, .io = std.testing.io };
++    var ids: std.ArrayList(u32) = .empty;
++    try ids.append(a, 3);
++    try pics.add(a, &ids, url);
++    try pics.add(a, &ids, url);
++    const im = pics.images.items[0];
++    try std.testing.expectEqual(@as(usize, 1), im.first);
++    try std.testing.expectEqual(@as(usize, 2 * (3 + 1)), im.len());
++    try std.testing.expectEqual(im.len() * 2 + 1, ids.items.len);
++    try std.testing.expectEqualSlices(u32, ids.items[1..][0..im.len()], ids.items[1 + im.len() ..]);
++    for (ids.items[1..]) |id| try std.testing.expect(id & image.KEY_BIT != 0);
++    try std.testing.expectError(error.BadImage, pics.add(a, &ids, "https://example.com/a.png"));
++    try std.testing.expectError(error.BadImage, pics.add(a, &ids, "data:image/png;base64,AAAA"));
++}
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 3c247faca7..42913e5c87 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -4,6 +4,7 @@ const engine_mod = @import("cuda_engine.zig");
+ const prefix_mod = @import("cuda_prefix.zig");
+ const kv_pages_mod = @import("cuda_kv_pages.zig");
+ const chat_mod = @import("chat.zig");
++const image_mod = @import("image.zig");
+ const draft_depth = @import("draft_depth.zig");
+ const CopyDrafts = @import("copy_drafts.zig").CopyDrafts;
+ const Allocator = std.mem.Allocator;
+@@ -14,6 +15,8 @@ pub const ReqState = struct {
+     mu: std.Io.Mutex = .init,
+     cond: std.Io.Condition = .init,
+     prompt_ids: []const u32,
++    /// The images whose keys prompt_ids holds. They must stay valid until the request is done.
++    images: []const image_mod.Image = &.{},
+     max_tokens: u32,
+     temperature: f32,
+     top_p: f32,
+@@ -237,6 +240,7 @@ pub const Scheduler = struct {
+                 const first_tok = self.eng.forwardPrefillFrom(
+                     req.slot,
+                     req.prompt_ids,
++                    req.images,
+                     req.identity,
+                     req.prefix_matched,
+                     req.prefix_kind,
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index a134b01702..ba0e48becf 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -4,11 +4,14 @@ const engine_mod = @import("cuda_engine.zig");
+ const sched_mod = @import("scheduler.zig");
+ const chat_mod = @import("chat.zig");
+ const tool_calls = @import("tool_calls.zig");
++const Pictures = @import("pictures.zig").Pictures;
+ const tekken = @import("tekken");
+ const Allocator = std.mem.Allocator;
+ 
+ const MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview";
+ const CYBER_ID = MODEL_ID ++ "-cyber";
++/// Images arrive inside the JSON as base64.
++const MAX_REQUEST_BYTES = 256 << 20;
+ 
+ fn modelId(identity: engine_mod.Identity) []const u8 {
+     return switch (identity) {
+@@ -140,7 +143,7 @@ fn readHttpRequest(a: Allocator, fd: c_int) ![]u8 {
+         if (header_end) |he| {
+             if (buf.items.len >= he + content_len) break;
+         }
+-        if (buf.items.len > 16 * 1024 * 1024) return error.RequestTooLarge;
++        if (buf.items.len > MAX_REQUEST_BYTES) return error.RequestTooLarge;
+     }
+     return buf.toOwnedSlice(a);
+ }
+@@ -167,6 +170,16 @@ fn sendJson(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void
+     try writeAll(fd, body);
+ }
+ 
++/// 400 with `why` as the error.
++fn sendError(a: Allocator, fd: c_int, why: []const u8) !void {
++    var body: std.ArrayList(u8) = .empty;
++    defer body.deinit(a);
++    try body.appendSlice(a, "{\"error\":");
++    try appendJsonEscaped(a, &body, why);
++    try body.append(a, '}');
++    return sendJson(a, fd, "400 Bad Request", body.items);
++}
++
+ fn sendText(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void {
+     const hdr = try std.fmt.allocPrint(
+         a,
+@@ -427,6 +440,7 @@ fn handleCompletions(
+     defer request_arena.deinit();
+     const arena = request_arena.allocator();
+     var tools = tool_calls.Parser{ .arena = arena, .options = .{}, .request = req_id };
++    var pictures = Pictures{ .arena = arena, .io = io };
+     var in_ids: []u32 = undefined;
+     if (is_chat) {
+         const msgs = o.get("messages") orelse return sendJson(a, fd, "400 Bad Request", "{\"error\":\"missing messages\"}");
+@@ -437,8 +451,14 @@ fn handleCompletions(
+             error.InvalidReasoningEffort => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"reasoning_effort must be low, high or max\"}"),
+             else => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid function tools\"}"),
+         };
++        if (eng.vision != null) tools.options.pictures = &pictures;
+         in_ids = chat_mod.formatMessages(a, tk, msgs.array.items, tools.options) catch |err| switch (err) {
+             error.OutOfMemory => return err,
++            error.BadImage => return sendError(a, fd, pictures.problem),
++            error.UnsupportedMedia => return sendError(a, fd, if (eng.vision != null)
++                "supported content parts are text and image_url"
++            else
++                "this server takes text only"),
+             else => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid chat messages or unmatched tool results\"}"),
+         };
+     } else {
+@@ -460,6 +480,7 @@ fn handleCompletions(
+         .a = a,
+         .io = io,
+         .prompt_ids = in_ids,
++        .images = pictures.images.items,
+         .max_tokens = max_tokens,
+         .temperature = temperature,
+         .top_p = top_p,
+diff --git a/zig/src/families/mistral5/tool_calls_test.zig b/zig/src/families/mistral5/tool_calls_test.zig
+index 6cf3465ce2..a38bbd7295 100644
+--- a/zig/src/families/mistral5/tool_calls_test.zig
++++ b/zig/src/families/mistral5/tool_calls_test.zig
+@@ -61,6 +61,44 @@ test "v15 tool placement, parallel result order, JSON spacing and literal marker
+     try testing.expectError(error.InvalidToolId, chat.formatMessages(testing.allocator, &tk, msgs, opts));
+ }
+ 
++test "images take their place in user and tool messages, a single closing one goes first" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tk = try tokenizer();
++    defer tk.deinit();
++    const png = try @import("picture").test_png.solid(a, 28, 28); // one image token and its [IMG_END]
++    const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
++    const img = try std.fmt.allocPrint(a, "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{s}\"}}}}", .{std.base64.standard.Encoder.encode(b64, png)});
++    const txt = "{\"type\":\"text\",\"text\":\"t\"}";
++    const S1 = 1000 + 't';
++    const Case = struct { role: []const u8, parts: []const []const u8, want: anyerror![]const u32 };
++    const IMG = 0; // stands for the two places of the image
++    for ([_]Case{
++        .{ .role = "user", .parts = &.{ txt, txt, img }, .want = &.{ S.inst, IMG, IMG, S1, S1, S.inst_end } },
++        .{ .role = "user", .parts = &.{ img, txt, img }, .want = &.{ S.inst, IMG, IMG, S1, IMG, IMG, S.inst_end } },
++        .{ .role = "user", .parts = &.{ txt, img, txt }, .want = &.{ S.inst, S1, IMG, IMG, S1, S.inst_end } },
++        .{ .role = "system", .parts = &.{img}, .want = error.UnsupportedMedia },
++        .{ .role = "user", .parts = &.{"{\"type\":\"file\",\"file\":{}}"}, .want = error.UnsupportedMedia },
++    }) |case| {
++        const msg = try std.fmt.allocPrint(a, "{{\"role\":\"{s}\",\"content\":[{s}]}}", .{ case.role, try std.mem.join(a, ",", case.parts) });
++        const m = try std.json.parseFromSliceLeaky(Value, a, msg, .{});
++        var pics = @import("pictures.zig").Pictures{ .arena = a, .io = testing.io };
++        const got = chat.formatMessages(a, &tk, &.{m}, .{ .pictures = &pics });
++        const want = case.want catch |err| {
++            try testing.expectError(err, got);
++            continue;
++        };
++        const ids = try got;
++        for (ids) |*id| if (id.* & @import("image.zig").KEY_BIT != 0) {
++            id.* = IMG;
++        };
++        try testing.expect(std.mem.endsWith(u32, ids, want));
++        if (pics.images.items.len > 0) try testing.expectEqual(@as(u32, IMG), ids[pics.images.items[0].first]);
++        try testing.expectError(error.UnsupportedMedia, chat.formatMessages(a, &tk, &.{m}, .{}));
++    }
++}
++
+ test "reasoning_effort goes into the first turn's model settings and refuses unknown values" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+@@ -239,7 +277,7 @@ pub fn checkHttp(comptime handler: anytype) !void {
+         .a = testing.allocator,
+         .io = testing.io,
+         .tk = &tk,
+-        .eng = .{ .max_seq = 4096, .cyber = NoCyber{} },
++        .eng = .{ .max_seq = 4096, .cyber = NoCyber{}, .vision = @as(?u8, null) },
+         .sched = Replay{},
+     };
+     var rng = std.Random.DefaultPrng.init(1);
+-- 
+2.56.1
+
