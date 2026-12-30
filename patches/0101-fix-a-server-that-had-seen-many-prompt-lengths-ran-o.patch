@@ -1,0 +1,149 @@
+From b092613603c4bd83fec8d96f2f3b7227eaf871ec Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:30:42 +0100
+Subject: [PATCH] fix: a server that had seen many prompt lengths ran out of
+ cuBLAS plans and prefilled on the slow kernels
+
+---
+ zig/src/families/mistral5/cuda_cublas.zig | 87 +++++++++++++++++++----
+ 1 file changed, 74 insertions(+), 13 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_cublas.zig b/zig/src/families/mistral5/cuda_cublas.zig
+index 331c2aa742..e4a3632983 100644
+--- a/zig/src/families/mistral5/cuda_cublas.zig
++++ b/zig/src/families/mistral5/cuda_cublas.zig
+@@ -36,6 +36,8 @@ const SCALE_OUTER_VEC_32F: c_int = 3;
+ const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+ 
+ const WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
++/// BF16 plans are made per exact row count, so a server that sees many prompt lengths needs more than this over time;
++/// the oldest plan then makes room (see store).
+ const MAX_PLANS: usize = 512;
+ 
+ const PlanKey = struct {
+@@ -67,6 +69,8 @@ pub const CublasLt = struct {
+     d_one: CUdeviceptr = 0,
+     plans: [MAX_PLANS]CachedPlan = undefined,
+     num_plans: usize = 0,
++    /// Where the next plan goes: past the last one, and once the table is full, the oldest.
++    next_plan: usize = 0,
+     loaded: bool = false,
+ 
+     cublasLtCreate: *const fn (*Handle) callconv(.c) Status,
+@@ -174,12 +178,7 @@ pub const CublasLt = struct {
+ 
+     pub fn deinit(self: *CublasLt, cuda: *const cuda_api.Cuda) void {
+         if (!self.loaded and self.handle == null) return;
+-        for (self.plans[0..self.num_plans]) |p| {
+-            if (p.c_lay != null) _ = self.cublasLtMatrixLayoutDestroy(p.c_lay);
+-            if (p.b_lay != null) _ = self.cublasLtMatrixLayoutDestroy(p.b_lay);
+-            if (p.a_lay != null) _ = self.cublasLtMatrixLayoutDestroy(p.a_lay);
+-            if (p.desc != null) _ = self.cublasLtMatmulDescDestroy(p.desc);
+-        }
++        for (self.plans[0..self.num_plans]) |p| self.destroyPlan(p);
+         if (self.pref != null) _ = self.cublasLtMatmulPreferenceDestroy(self.pref);
+         if (self.handle != null) _ = self.cublasLtDestroy(self.handle);
+         cuda.free(self.d_one);
+@@ -198,7 +197,6 @@ pub const CublasLt = struct {
+                 return if (p.ok) p else null;
+             }
+         }
+-        if (self.num_plans >= MAX_PLANS) return null;
+         var plan = CachedPlan{ .key = key, .ok = false };
+         const in_dt: c_int = if (key.kind <= 1) R_8F_E4M3 else R_16BF;
+         const out_dt: c_int = if (key.kind == 1 or key.kind == 2) R_16BF else R_32F;
+@@ -249,18 +247,29 @@ pub const CublasLt = struct {
+         plan.algo = h[0].algo;
+         plan.ws_need = h[0].workspace_size;
+         plan.ok = true;
+-        self.plans[self.num_plans] = plan;
+-        self.num_plans += 1;
+-        return &self.plans[self.num_plans - 1];
++        return self.store(plan);
+     }
+ 
+-    fn storeFailed(self: *CublasLt, plan: CachedPlan) ?*CachedPlan {
++    /// Keeps the plan, in place of the oldest one when the table is full. cuBLAS picks the same algorithm when an
++    /// evicted shape comes back, so results don't depend on what the server ran before.
++    fn store(self: *CublasLt, plan: CachedPlan) *CachedPlan {
++        const slot = &self.plans[self.next_plan];
++        if (self.num_plans == MAX_PLANS) self.destroyPlan(slot.*) else self.num_plans += 1;
++        slot.* = plan;
++        self.next_plan = (self.next_plan + 1) % MAX_PLANS;
++        return slot;
++    }
++
++    fn destroyPlan(self: *CublasLt, plan: CachedPlan) void {
+         if (plan.c_lay != null) _ = self.cublasLtMatrixLayoutDestroy(plan.c_lay);
+         if (plan.b_lay != null) _ = self.cublasLtMatrixLayoutDestroy(plan.b_lay);
+         if (plan.a_lay != null) _ = self.cublasLtMatrixLayoutDestroy(plan.a_lay);
+         if (plan.desc != null) _ = self.cublasLtMatmulDescDestroy(plan.desc);
+-        self.plans[self.num_plans] = .{ .key = plan.key, .ok = false };
+-        self.num_plans += 1;
++    }
++
++    fn storeFailed(self: *CublasLt, plan: CachedPlan) ?*CachedPlan {
++        self.destroyPlan(plan);
++        _ = self.store(.{ .key = plan.key, .ok = false });
+         return null;
+     }
+ 
+@@ -346,3 +355,55 @@ pub const CublasLt = struct {
+         ) == 0;
+     }
+ };
++
++test "new shapes keep getting plans after the table is full, and the oldest ones are freed" {
++    const Fake = struct {
++        var alive: usize = 0;
++
++        fn make(out: anytype) Status {
++            alive += 1;
++            out.* = @ptrFromInt(8);
++            return 0;
++        }
++        fn createDesc(out: *MatmulDesc, _: c_int, _: c_int) callconv(.c) Status {
++            return make(out);
++        }
++        fn destroyDesc(_: MatmulDesc) callconv(.c) Status {
++            alive -= 1;
++            return 0;
++        }
++        fn setAttribute(_: MatmulDesc, _: c_int, _: ?*const anyopaque, _: usize) callconv(.c) Status {
++            return 0;
++        }
++        fn createLayout(out: *Layout, _: c_int, _: u64, _: u64, _: i64) callconv(.c) Status {
++            return make(out);
++        }
++        fn destroyLayout(_: Layout) callconv(.c) Status {
++            alive -= 1;
++            return 0;
++        }
++        fn heuristic(_: Handle, _: MatmulDesc, _: Layout, _: Layout, _: Layout, _: Layout, _: Preference, _: c_int, out: [*]Heuristic, count: *c_int) callconv(.c) Status {
++            out[0] = std.mem.zeroes(Heuristic);
++            count.* = 1;
++            return 0;
++        }
++    };
++    var lt: CublasLt = undefined;
++    lt.num_plans = 0;
++    lt.next_plan = 0;
++    lt.cublasLtMatmulDescCreate = Fake.createDesc;
++    lt.cublasLtMatmulDescDestroy = Fake.destroyDesc;
++    lt.cublasLtMatmulDescSetAttribute = Fake.setAttribute;
++    lt.cublasLtMatrixLayoutCreate = Fake.createLayout;
++    lt.cublasLtMatrixLayoutDestroy = Fake.destroyLayout;
++    lt.cublasLtMatmulAlgoGetHeuristic = Fake.heuristic;
++    for (0..3 * MAX_PLANS + 5) |rows| {
++        const key: PlanKey = .{ .m_pad = @intCast(rows + 16), .n = 128, .k = 2048, .kind = 2 };
++        const plan = lt.getOrCreatePlan(key) orelse return error.NoPlan;
++        try std.testing.expectEqual(key, plan.key);
++        try std.testing.expectEqual(plan, lt.getOrCreatePlan(key).?);
++    }
++    try std.testing.expectEqual(MAX_PLANS, lt.num_plans);
++    try std.testing.expectEqual(4 * MAX_PLANS, Fake.alive);
++    try std.testing.expect(lt.getOrCreatePlan(.{ .m_pad = 16, .n = 128, .k = 2048, .kind = 2 }) != null);
++}
+-- 
+2.56.1
+
