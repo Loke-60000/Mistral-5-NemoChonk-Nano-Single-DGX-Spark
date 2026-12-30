@@ -1,0 +1,58 @@
+From 4237e53a5724fe494ff4304ec214b9e2cb5e6393 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:32:25 +0100
+Subject: [PATCH 94/98] fix: a failed step drops the slot's cached prefix, its
+ recurrent state had moved on
+
+---
+ zig/src/families/mistral5/scheduler.zig | 30 +++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/zig/src/families/mistral5/scheduler.zig b/zig/src/families/mistral5/scheduler.zig
+index 76bba499e8..3c247faca7 100644
+--- a/zig/src/families/mistral5/scheduler.zig
++++ b/zig/src/families/mistral5/scheduler.zig
+@@ -523,6 +523,8 @@ pub const Scheduler = struct {
+         {
+             self.mu.lockUncancelable(self.io);
+             defer self.mu.unlock(self.io);
++            // A step that failed partway has moved the recurrent state past the tokens the prefix cache lists.
++            if (failed) self.eng.prefix.invalidateSlot(r.slot);
+             self.releaseLocked(r.slot);
+         }
+         r.markDone(reason, failed);
+@@ -559,3 +561,31 @@ pub const Scheduler = struct {
+         if (r.generated > 1) f.tpot_seconds += (@as(f64, @floatFromInt(decode_ns)) / 1e9) / @as(f64, @floatFromInt(r.generated - 1));
+     }
+ };
++
++test "a failed request leaves no cached prefix behind, a finished one keeps it" {
++    const a = std.testing.allocator;
++    const eng = try a.create(engine_mod.Engine);
++    defer a.destroy(eng);
++    var owned = [_]u32{0};
++    eng.kv_pages = .{ .per_slot = 1, .owned = &owned };
++    var slots = [_]prefix_mod.SlotPrefix{.{}};
++    defer slots[0].live_tokens.deinit(a);
++    eng.prefix = .{ .slots = &slots };
++    var active = [_]?*ReqState{null};
++    var copies = [_]?@import("copy_index").CopyIndex{null};
++    var sched: Scheduler = undefined;
++    sched.io = std.testing.io;
++    sched.mu = .init;
++    sched.eng = eng;
++    sched.active = &active;
++    sched.copy.slots = &copies;
++    sched.fin = .{};
++
++    for ([_]bool{ false, true }) |failed| {
++        try eng.prefix.setLivePrompt(a, 0, &.{ 1, 2, 3 }, .base);
++        var req: ReqState = .{ .a = a, .io = std.testing.io, .prompt_ids = &.{ 1, 2, 3 }, .max_tokens = 1, .temperature = 0, .top_p = 1, .rng = .init(0) };
++        active[0] = &req;
++        sched.finish(&req, "error", failed);
++        try std.testing.expectEqual(@as(usize, if (failed) 0 else 3), slots[0].live_tokens.items.len);
++    }
++}
+-- 
+2.56.1
+
