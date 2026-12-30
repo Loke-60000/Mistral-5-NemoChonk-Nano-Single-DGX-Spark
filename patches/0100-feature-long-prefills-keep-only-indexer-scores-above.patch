@@ -1,0 +1,732 @@
+From becac9424a4aafada49690ea4455d3863b817d50 Mon Sep 17 00:00:00 2001
+From: Loke-60000 <104599813+Loke-60000@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:10:00 +0100
+Subject: [PATCH] feature: long prefills keep only indexer scores above a
+ sampled threshold instead of storing every score
+
+---
+ zig/kernels/cuda/mistral5_indexer.cuh      | 424 +++++++++++++++------
+ zig/src/families/mistral5/cuda_indexer.zig |  87 ++++-
+ zig/src/families/mistral5/cuda_types.zig   |  10 +
+ 3 files changed, 389 insertions(+), 132 deletions(-)
+
+diff --git a/zig/kernels/cuda/mistral5_indexer.cuh b/zig/kernels/cuda/mistral5_indexer.cuh
+index 32659a40fd..7383dc8974 100644
+--- a/zig/kernels/cuda/mistral5_indexer.cuh
++++ b/zig/kernels/cuda/mistral5_indexer.cuh
+@@ -11,6 +11,9 @@ constexpr float FP8_MAX = 448.0f;
+ constexpr float AMAX_FLOOR = 1e-10f;
+ // Rows of tf_ml5_idx_scores_tc: one prefill slice, all rows of one slot.
+ constexpr int SLICE_ROWS = 32;
++// Prefill rows that share one read of the keys in tf_ml5_idx_sample and tf_ml5_idx_collect; at 128 the products cost
++// more than the reads they save.
++constexpr int COLLECT_ROWS = 64;
+ constexpr int TOPK_THREADS = 1024;
+ // tf_ml5_idx_topk: scores sampled for the threshold, (key, position) pairs held, largest topk it sorts.
+ constexpr int TOPK_SAMPLE = 8192;
+@@ -161,112 +164,237 @@ __global__ void __launch_bounds__(128) tf_ml5_idx_q_prep(const __nv_bfloat16* __
+   if (lane == 0) weff[b * ml5_idx::HEADS + h] = __bfloat162float(w[b * ml5_idx::HEADS + h]) * scale * weights_scale;
+ }
+ 
++}  // extern "C"
++
++namespace ml5_idx {
++// The cached keys of one slot and the queries scored against them.
++struct Inputs {
++  const uint8_t* __restrict__ q8;
++  const float* __restrict__ weff;
++  const uint8_t* __restrict__ ik_pool;
++  const float* __restrict__ iks_pool;
++  const int32_t* __restrict__ slot_ids;
++  const int32_t* __restrict__ positions;
++  const int32_t* __restrict__ kv_pages;
++  int B;
++  int group_rows;
++  int max_seq;
++};
++
+ // Indexer scores on the FP8 tensor cores (mma m16n8k32 e4m3). Block row g scores rows [g * group_rows, +group_rows)
+-// (at most 32, all of one slot: a prefill slice or one stream's MTP verify rows) against 64-key tiles staged in
+-// shared memory, so each key is read once per group. The rows go in 4-row groups of 16 query-head rows, G of them
+-// (a power of two); 8 / G warps share a row group and split the tile's 8-key column tiles. The 4 heads of a row sit
+-// in lanes 4 apart and are summed with shuffles. grid (blocks, groups), 256 threads.
+-__global__ void __launch_bounds__(256) tf_ml5_idx_scores_tc(const uint8_t* __restrict__ q8, const float* __restrict__ weff,
+-                                                            const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
+-                                                            float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
+-                                                            const int32_t* __restrict__ positions, int B, int group_rows,
+-                                                            int max_seq, int topk, const int32_t* __restrict__ kv_pages) {
+-  ML5_PDL_ENTRY();
+-  constexpr int R = ml5_idx::SLICE_ROWS;
+-  constexpr int HD = ml5_idx::HD;
++// (at most R, all of one slot: prefill rows or one stream's MTP verify rows) against 64-key tiles staged in shared
++// memory, so each key is read once per group. The rows go in 4-row groups of 16 query-head rows, G of them (a power
++// of two). Up to 32 rows, 8 / G warps share a row group and split the tile's 8-key column tiles; with R above 32 each
++// warp takes R / 32 row groups. A fragment holds rows m and m + 8, so heads 0 and 1 (or 2 and 3) of a query row sit
++// there and one shuffle adds the two pairs: a score is ((h0 + h1) + (h2 + h3)) whatever the group size. `out` says how
++// many keys each row wants (limit), where key i sits (key_at) and takes a row's scores (row(r).put). 256 threads.
++template <int R, class Out>
++__device__ __forceinline__ void score_rows(const Inputs& in, const Out& out) {
+   constexpr int KT = 64;        // keys per tile
+   constexpr int RS = HD + 16;   // padded row bytes: the 8 rows of a fragment fall on distinct banks
+-  __shared__ __align__(16) uint8_t smQ[R * ml5_idx::HEADS][RS];
++  constexpr int PASSES = R / 32;
++  __shared__ __align__(16) uint8_t smQ[R * HEADS][RS];
+   __shared__ __align__(16) uint8_t smK[KT][RS];
+   __shared__ float smKs[KT];
+   __shared__ int s_n[R];
+   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tg = lane & 3;
+-  const int r0 = blockIdx.y * group_rows;
+-  if (r0 >= B) return;
+-  const int rows = min(min(group_rows, R), B - r0);
++  const int r0 = blockIdx.y * in.group_rows;
++  if (r0 >= in.B) return;
++  const int rows = min(min(in.group_rows, R), in.B - r0);
+   int G = 1;
+   while (G * 4 < rows) G <<= 1;
+-  if (tid < R) {
+-    const int n = (tid < rows) ? positions[r0 + tid] + 1 : 0;
+-    s_n[tid] = (n > topk) ? n : 0;
+-  }
+-  for (int i = tid; i < G * 4 * ml5_idx::HEADS * (HD / 16); i += 256) {
+-    const int m = i / (HD / 16), c = (i % (HD / 16)) * 16;
+-    *reinterpret_cast<uint4*>(&smQ[m][c]) = (m < rows * ml5_idx::HEADS)
+-        ? __ldg(reinterpret_cast<const uint4*>(q8 + ((int64_t)r0 * ml5_idx::HEADS + m) * HD + c))
+-        : make_uint4(0u, 0u, 0u, 0u);
+-  }
++  if (tid < R) s_n[tid] = (tid < rows) ? out.limit(r0 + tid) : 0;
+   __syncthreads();
+   int n_max = 0;
+ #pragma unroll 1
+   for (int r = 0; r < rows; ++r) n_max = max(n_max, s_n[r]);
+   if (n_max == 0) return;
++  for (int i = tid; i < G * 4 * HEADS * (HD / 16); i += 256) {
++    // Row m of a 16-row fragment set: bits 1-2 the query row of the group, bit 0 the head pair, bit 3 the head in it.
++    const int m = i / (HD / 16), c = (i % (HD / 16)) * 16;
++    const int r = (m >> 4) * 4 + ((m >> 1) & 3), head = (m & 1) * 2 + ((m >> 3) & 1);
++    *reinterpret_cast<uint4*>(&smQ[m][c]) = (r < rows)
++        ? __ldg(reinterpret_cast<const uint4*>(in.q8 + (((int64_t)r0 + r) * HEADS + head) * HD + c))
++        : make_uint4(0u, 0u, 0u, 0u);
++  }
++  __syncthreads();
+ 
+-  // This warp's row group, its A fragments for all 4 k-steps, and the weights of its 4 rows.
+-  const int rg = warp % G;
+-  const int nt0 = warp / G, nt_step = 8 / G;
+-  uint32_t a[4][4];
++  // This warp's row groups, their A fragments for all 4 k-steps, and the weights of their 4 rows.
++  const int warps = min(G, 8);
++  const int nt0 = warp / warps, nt_step = 8 / warps;
++  const int pair = gid & 1;
++  uint32_t a[PASSES][4][4];
++  float w0[PASSES], w1[PASSES];
++  int n_row[PASSES];
++  typename Out::Row row_out[PASSES];
+ #pragma unroll
+-  for (int ks = 0; ks < 4; ++ks) {
+-    const int k0 = ks * 32 + tg * 4;
+-    a[ks][0] = *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid][k0]);
+-    a[ks][1] = *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid + 8][k0]);
+-    a[ks][2] = *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid][k0 + 16]);
+-    a[ks][3] = *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid + 8][k0 + 16]);
++  for (int p = 0; p < PASSES; ++p) {
++    const int rg = warp % warps + 8 * p, r = rg * 4 + (gid >> 1);
++    const bool busy = rg * 4 < rows;
++#pragma unroll
++    for (int ks = 0; ks < 4; ++ks) {
++      const int k0 = ks * 32 + tg * 4;
++      a[p][ks][0] = busy ? *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid][k0]) : 0u;
++      a[p][ks][1] = busy ? *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid + 8][k0]) : 0u;
++      a[p][ks][2] = busy ? *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid][k0 + 16]) : 0u;
++      a[p][ks][3] = busy ? *reinterpret_cast<const uint32_t*>(&smQ[rg * 16 + gid + 8][k0 + 16]) : 0u;
++    }
++    w0[p] = (r < rows) ? in.weff[(r0 + r) * HEADS + pair * 2] : 0.0f;
++    w1[p] = (r < rows) ? in.weff[(r0 + r) * HEADS + pair * 2 + 1] : 0.0f;
++    n_row[p] = (r < rows) ? s_n[r] : 0;
++    if (r < rows) row_out[p] = out.row(r0 + r);
+   }
+-  const int h = gid & 3;
+-  const int r_lo = rg * 4 + (gid >> 2), r_hi = r_lo + 2;
+-  const float w_lo = (r_lo < rows) ? weff[(r0 + r_lo) * ml5_idx::HEADS + h] : 0.0f;
+-  const float w_hi = (r_hi < rows) ? weff[(r0 + r_hi) * ml5_idx::HEADS + h] : 0.0f;
+-  const int n_lo = (r_lo < rows) ? s_n[r_lo] : 0;
+-  const int n_hi = (r_hi < rows) ? s_n[r_hi] : 0;
+-  const bool busy = rg * 4 < rows;
+-  float* out_lo = scores + (int64_t)(r0 + r_lo) * max_seq;
+-  float* out_hi = scores + (int64_t)(r0 + r_hi) * max_seq;
+-  const int slot = slot_ids[r0];
++  const int slot = in.slot_ids[r0];
++  const int n_first = in.positions[r0] + 1;
+ 
+   for (int t0 = blockIdx.x * KT; t0 < n_max; t0 += gridDim.x * KT) {
+     __syncthreads();
+     for (int i = tid; i < KT * (HD / 16); i += 256) {
+       const int r = i / (HD / 16), c = (i % (HD / 16)) * 16;
+-      const int64_t row = ml5_kv_row(kv_pages, max_seq, slot, min(t0 + r, n_max - 1));
+-      *reinterpret_cast<uint4*>(&smK[r][c]) = __ldg(reinterpret_cast<const uint4*>(ik_pool + row * HD + c));
++      const int64_t row = ml5_kv_row(in.kv_pages, in.max_seq, slot, out.key_at(min(t0 + r, n_max - 1), n_first));
++      *reinterpret_cast<uint4*>(&smK[r][c]) = __ldg(reinterpret_cast<const uint4*>(in.ik_pool + row * HD + c));
+     }
+-    if (tid < KT) smKs[tid] = __ldg(iks_pool + ml5_kv_row(kv_pages, max_seq, slot, min(t0 + tid, n_max - 1)));
++    if (tid < KT)
++      smKs[tid] = __ldg(in.iks_pool + ml5_kv_row(in.kv_pages, in.max_seq, slot, out.key_at(min(t0 + tid, n_max - 1), n_first)));
+     __syncthreads();
+-    if (!busy) continue;
+ #pragma unroll 1
+     for (int nt = nt0; nt < KT / 8; nt += nt_step) {
+-      float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++      uint32_t b[4][2];
+ #pragma unroll
+       for (int ks = 0; ks < 4; ++ks) {
+         const int k0 = ks * 32 + tg * 4;
+-        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0]);
+-        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0 + 16]);
+-        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+-                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+-                     : "r"(a[ks][0]), "r"(a[ks][1]), "r"(a[ks][2]), "r"(a[ks][3]), "r"(b0), "r"(b1));
++        b[ks][0] = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0]);
++        b[ks][1] = *reinterpret_cast<const uint32_t*>(&smK[nt * 8 + gid][k0 + 16]);
+       }
+       const int col = nt * 8 + tg * 2;
+       const float ks0 = smKs[col], ks1 = smKs[col + 1];
+-      float v[4] = {fmaxf(c[0] * ks0, 0.0f) * w_lo, fmaxf(c[1] * ks1, 0.0f) * w_lo,
+-                    fmaxf(c[2] * ks0, 0.0f) * w_hi, fmaxf(c[3] * ks1, 0.0f) * w_hi};
+ #pragma unroll
+-      for (int j = 0; j < 4; ++j) {
+-        v[j] += __shfl_xor_sync(0xffffffffu, v[j], 4);
+-        v[j] += __shfl_xor_sync(0xffffffffu, v[j], 8);
+-      }
+-      if (h == 0) {
+-        const int t = t0 + col;
+-        if (t < n_lo) out_lo[t] = v[0];
+-        if (t + 1 < n_lo) out_lo[t + 1] = v[1];
+-        if (t < n_hi) out_hi[t] = v[2];
+-        if (t + 1 < n_hi) out_hi[t + 1] = v[3];
++      for (int p = 0; p < PASSES; ++p) {
++        const int rg = warp % warps + 8 * p;
++        if (rg * 4 >= rows) break;
++        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ks = 0; ks < 4; ++ks)
++          asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                       : "r"(a[p][ks][0]), "r"(a[p][ks][1]), "r"(a[p][ks][2]), "r"(a[p][ks][3]), "r"(b[ks][0]), "r"(b[ks][1]));
++        // __fadd_rn: each product is rounded before the sum; a fused multiply-add would give another score.
++        float v0 = __fadd_rn(fmaxf(c[0] * ks0, 0.0f) * w0[p], fmaxf(c[2] * ks0, 0.0f) * w1[p]);
++        float v1 = __fadd_rn(fmaxf(c[1] * ks1, 0.0f) * w0[p], fmaxf(c[3] * ks1, 0.0f) * w1[p]);
++        v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
++        v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
++        if (pair == 0) {
++          const int t = t0 + col;
++          if (t < n_row[p]) row_out[p].put(t, v0);
++          if (t + 1 < n_row[p]) row_out[p].put(t + 1, v1);
++        }
+       }
+     }
+   }
+ }
+ 
++// A row whose candidate count is outside [topk, TOPK_CAP] needs all its scores.
++__device__ __forceinline__ bool needs_all(int count, int topk) { return count < topk || count > TOPK_CAP; }
++
++// Every score of every row with more than topk positions: scores[row][position]. With `counts`, only the rows
++// tf_ml5_idx_select could not settle.
++struct AllScores {
++  float* scores;
++  const int32_t* positions;
++  const int32_t* counts;
++  int max_seq;
++  int topk;
++
++  __device__ __forceinline__ int limit(int row) const {
++    if (counts && !needs_all(counts[row], topk)) return 0;
++    const int n = positions[row] + 1;
++    return n > topk ? n : 0;
++  }
++  __device__ __forceinline__ int key_at(int i, int) const { return i; }
++  struct Row {
++    float* at;
++    __device__ __forceinline__ void put(int t, float v) const { at[t] = v; }
++  };
++  __device__ __forceinline__ Row row(int r) const { return {scores + (int64_t)r * max_seq}; }
++};
++
++// TOPK_SAMPLE scores spread evenly over the positions of the group's first row: sample[row][i].
++struct SampledScores {
++  float* sample;
++
++  __device__ __forceinline__ int limit(int) const { return TOPK_SAMPLE; }
++  __device__ __forceinline__ int key_at(int i, int n) const { return (int)((int64_t)i * n / TOPK_SAMPLE); }
++  using Row = AllScores::Row;
++  __device__ __forceinline__ Row row(int r) const { return {sample + (int64_t)r * TOPK_SAMPLE}; }
++};
++
++// (key, position) pairs of the scores at or above each row's threshold; counts[row] keeps counting past TOPK_CAP.
++struct Candidates {
++  unsigned long long* pairs;
++  int32_t* counts;
++  const uint32_t* thresholds;
++  const int32_t* positions;
++  int topk;
++
++  __device__ __forceinline__ int limit(int row) const {
++    const int n = positions[row] + 1;
++    return n > topk ? n : 0;
++  }
++  __device__ __forceinline__ int key_at(int i, int) const { return i; }
++  struct Row {
++    unsigned long long* pairs;
++    int32_t* count;
++    uint32_t threshold;
++    __device__ __forceinline__ void put(int t, float v) const {
++      const uint32_t u = order_key(v);
++      if (u < threshold) return;
++      const int i = atomicAdd(count, 1);
++      if (i < TOPK_CAP) pairs[i] = ((unsigned long long)u << 32) | (0xFFFFFFFFu - (uint32_t)t);
++    }
++  };
++  __device__ __forceinline__ Row row(int r) const {
++    return {pairs + (int64_t)r * TOPK_CAP, counts + r, thresholds[r]};
++  }
++};
++}  // namespace ml5_idx
++
++extern "C" {
++
++// All scores of each long row. counts: null, or the candidate counts of rows already collected. grid (blocks, groups).
++__global__ void __launch_bounds__(256) tf_ml5_idx_scores_tc(const uint8_t* __restrict__ q8, const float* __restrict__ weff,
++                                                            const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
++                                                            float* __restrict__ scores, const int32_t* __restrict__ slot_ids,
++                                                            const int32_t* __restrict__ positions, int B, int group_rows,
++                                                            int max_seq, int topk, const int32_t* __restrict__ kv_pages,
++                                                            const int32_t* __restrict__ counts) {
++  ML5_PDL_ENTRY();
++  ml5_idx::score_rows<ml5_idx::SLICE_ROWS>({q8, weff, ik_pool, iks_pool, slot_ids, positions, kv_pages, B, group_rows, max_seq},
++                                           ml5_idx::AllScores{scores, positions, counts, max_seq, topk});
++}
++
++// Prefill rows never store all their scores: a sample gives each row a threshold (tf_ml5_idx_threshold), the scores at
++// or above it are kept as pairs (tf_ml5_idx_collect), and the top topk of those is taken (tf_ml5_idx_select).
++__global__ void __launch_bounds__(256) tf_ml5_idx_sample(const uint8_t* __restrict__ q8, const float* __restrict__ weff,
++                                                         const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
++                                                         float* __restrict__ sample, const int32_t* __restrict__ slot_ids,
++                                                         const int32_t* __restrict__ positions, int B, int group_rows,
++                                                         int max_seq, const int32_t* __restrict__ kv_pages) {
++  ML5_PDL_ENTRY();
++  ml5_idx::score_rows<ml5_idx::COLLECT_ROWS>({q8, weff, ik_pool, iks_pool, slot_ids, positions, kv_pages, B, group_rows, max_seq},
++                                             ml5_idx::SampledScores{sample});
++}
++
++__global__ void __launch_bounds__(256) tf_ml5_idx_collect(const uint8_t* __restrict__ q8, const float* __restrict__ weff,
++                                                          const uint8_t* __restrict__ ik_pool, const float* __restrict__ iks_pool,
++                                                          unsigned long long* __restrict__ pairs, int32_t* __restrict__ counts,
++                                                          const uint32_t* __restrict__ thresholds, const int32_t* __restrict__ slot_ids,
++                                                          const int32_t* __restrict__ positions, int B, int group_rows,
++                                                          int max_seq, int topk, const int32_t* __restrict__ kv_pages) {
++  ML5_PDL_ENTRY();
++  ml5_idx::score_rows<ml5_idx::COLLECT_ROWS>({q8, weff, ik_pool, iks_pool, slot_ids, positions, kv_pages, B, group_rows, max_seq},
++                                             ml5_idx::Candidates{pairs, counts, thresholds, positions, topk});
++}
++
+ }  // extern "C"
+ 
+ namespace ml5_idx {
+@@ -402,6 +530,70 @@ struct RadixSelect {
+     }
+   }
+ };
++
++// The rank of the sample's key that serves as the threshold: a few standard deviations past the expected rank of the cut.
++__device__ __forceinline__ int sample_rank(int n, int m, int topk) {
++  const float e = (float)topk * m / n;
++  return min(m, (int)(e + 4.0f * sqrtf(e)) + 8);
++}
++
++// The positions of the top topk of the cnt pairs in sm_cand (TOPK_CAP pairs of shared memory, reused), in increasing
++// order. Pairs are unique, ordered by key, then lower position. All TOPK_THREADS threads call it.
++__device__ __forceinline__ void take_top(unsigned long long* sm_cand, int cnt, int n, int topk, int32_t* __restrict__ out) {
++  __shared__ int hist[256];
++  __shared__ int s_ties, s_sel;
++  __shared__ uint32_t s_pos[TOPK_MAX];
++  const int tid = threadIdx.x;
++  // The cut pair: its key from the high 32 bits, and the position bits only when more keys tie at the cut than
++  // the top set takes.
++  RadixSelect<unsigned long long> rs(topk);
++  rs.run(sm_cand, cnt, 32, hist);
++  if (tid == 0) { s_ties = 0; s_sel = 0; }
++  __syncthreads();
++  int ties = 0;
++  for (int i = tid; i < cnt; i += blockDim.x) ties += (sm_cand[i] >> 32) == (rs.prefix >> 32);
++  atomicAdd(&s_ties, ties);
++  __syncthreads();
++  if (s_ties != rs.need) rs.run(sm_cand, cnt, 0, hist);
++  const unsigned long long cut = rs.prefix;
++  for (int i = tid; i < cnt; i += blockDim.x) {
++    const unsigned long long c = sm_cand[i];
++    if (c >= cut) s_pos[atomicAdd(&s_sel, 1)] = 0xFFFFFFFFu - (uint32_t)c;
++  }
++  __syncthreads();
++  if (n <= BITMAP_MAX) {
++    // In position order: mark the positions in a bitmap over the candidate buffer, then each thread writes the set
++    // bits of its run of words after the bits of the runs before it.
++    uint32_t* bits = reinterpret_cast<uint32_t*>(sm_cand);
++    const int words = (n + 31) >> 5;
++    for (int i = tid; i < words; i += blockDim.x) bits[i] = 0;
++    __syncthreads();
++    for (int i = tid; i < topk; i += blockDim.x) atomicOr(&bits[s_pos[i] >> 5], 1u << (s_pos[i] & 31));
++    __syncthreads();
++    const int run = (words + blockDim.x - 1) / blockDim.x;
++    const int w0 = min(tid * run, words), w1 = min(w0 + run, words);
++    int count = 0;
++    for (int w = w0; w < w1; ++w) count += __popc(bits[w]);
++    int at = block_exclusive_scan<TOPK_THREADS>(count, hist);
++    for (int w = w0; w < w1; ++w)
++      for (uint32_t x = bits[w]; x; x &= x - 1) out[at++] = (w << 5) + __ffs(x) - 1;
++    return;
++  }
++  // ponytail: bitonic sort past BITMAP_MAX positions (18 us of 40 at 30k); a two-level bitmap if 1M rows matter.
++  for (int k = 2; k <= topk; k <<= 1) {
++    for (int j = k >> 1; j > 0; j >>= 1) {
++      for (int i = tid; i < topk; i += blockDim.x) {
++        const int x = i ^ j;
++        if (x > i) {
++          const uint32_t pi = s_pos[i], px = s_pos[x];
++          if ((pi > px) == ((i & k) == 0)) { s_pos[i] = px; s_pos[x] = pi; }
++        }
++      }
++      __syncthreads();
++    }
++  }
++  for (int i = tid; i < topk; i += blockDim.x) out[i] = (int32_t)s_pos[i];
++}
+ }  // namespace ml5_idx
+ 
+ extern "C" {
+@@ -413,16 +605,16 @@ extern "C" {
+ // sorted. A threshold that leaves fewer than topk or more than TOPK_CAP pairs (heavy ties) falls back to five radix
+ // passes over the row. Same positions either way. grid B, 1024 threads, dynamic smem TOPK_CAP * 8 bytes.
+ __global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_topk(const float* __restrict__ scores, int32_t* __restrict__ topk_idx,
+-                                                                         const int32_t* __restrict__ positions, int B, int max_seq, int topk) {
++                                                                         const int32_t* __restrict__ positions, int B, int max_seq, int topk,
++                                                                         const int32_t* __restrict__ counts) {
+   ML5_PDL_ENTRY();
+   extern __shared__ __align__(16) unsigned long long sm_cand[];
+   __shared__ int hist[256];
+-  __shared__ int s_cnt, s_sel;
+-  __shared__ uint32_t s_pos[ml5_idx::TOPK_MAX];
++  __shared__ int s_cnt;
+   const int b = blockIdx.x;
+   if (b >= B) return;
+   const int n = positions[b] + 1;
+-  if (n <= topk) return;
++  if (n <= topk || (counts && !ml5_idx::needs_all(counts[b], topk))) return;
+   const float* srow = scores + (int64_t)b * max_seq;
+   int32_t* out = topk_idx + (int64_t)b * topk;
+   const int tid = threadIdx.x;
+@@ -435,10 +627,9 @@ __global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_topk(const f
+   uint32_t* sample = reinterpret_cast<uint32_t*>(sm_cand);
+   const int m = min(n, ml5_idx::TOPK_SAMPLE);
+   for (int i = tid; i < m; i += blockDim.x) sample[i] = ml5_idx::order_key(srow[(int)((int64_t)i * n / m)]);
+-  if (tid == 0) { s_cnt = 0; s_sel = 0; }
++  if (tid == 0) s_cnt = 0;
+   __syncthreads();
+-  const float e = (float)topk * m / n;
+-  const int r = (m == n) ? topk : min(m, (int)(e + 4.0f * sqrtf(e)) + 8);
++  const int r = (m == n) ? topk : ml5_idx::sample_rank(n, m, topk);
+   ml5_idx::RadixSelect<uint32_t> rs_thr(r);
+   rs_thr.run(sample, m, 0, hist);
+   const uint32_t thr = rs_thr.prefix;
+@@ -456,55 +647,46 @@ __global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_topk(const f
+     ml5_idx::topk_radix(srow, out, n, topk);
+     return;
+   }
+-  // The cut pair: its key from the high 32 bits, and the position bits only when more keys tie at the cut than
+-  // the top set takes.
+-  ml5_idx::RadixSelect<unsigned long long> rs(topk);
+-  rs.run(sm_cand, cnt, 32, hist);
+-  if (tid == 0) s_cnt = 0;
+-  __syncthreads();
+-  int ties = 0;
+-  for (int i = tid; i < cnt; i += blockDim.x) ties += (sm_cand[i] >> 32) == (rs.prefix >> 32);
+-  atomicAdd(&s_cnt, ties);
++  ml5_idx::take_top(sm_cand, cnt, n, topk, out);
++}
++
++// Each row's threshold from its sampled scores, and its candidate count back to 0. grid B, 1024 threads, dynamic smem
++// TOPK_SAMPLE * 4 bytes.
++__global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_threshold(const float* __restrict__ sample, uint32_t* __restrict__ thresholds,
++                                                                              int32_t* __restrict__ counts, const int32_t* __restrict__ positions,
++                                                                              int B, int topk) {
++  ML5_PDL_ENTRY();
++  extern __shared__ __align__(16) uint32_t sm_sample[];
++  __shared__ int hist[256];
++  constexpr int M = ml5_idx::TOPK_SAMPLE;
++  const int b = blockIdx.x;
++  if (b >= B) return;
++  const float* row = sample + (int64_t)b * M;
++  for (int i = threadIdx.x; i < M; i += blockDim.x) sm_sample[i] = ml5_idx::order_key(row[i]);
+   __syncthreads();
+-  if (s_cnt != rs.need) rs.run(sm_cand, cnt, 0, hist);
+-  const unsigned long long cut = rs.prefix;
+-  for (int i = tid; i < cnt; i += blockDim.x) {
+-    const unsigned long long c = sm_cand[i];
+-    if (c >= cut) s_pos[atomicAdd(&s_sel, 1)] = 0xFFFFFFFFu - (uint32_t)c;
++  ml5_idx::RadixSelect<uint32_t> rs(ml5_idx::sample_rank(positions[b] + 1, M, topk));
++  rs.run(sm_sample, M, 0, hist);
++  if (threadIdx.x == 0) {
++    thresholds[b] = rs.prefix;
++    counts[b] = 0;
+   }
++}
++
++// The same positions as tf_ml5_idx_topk, from each row's candidates. Rows with too few or too many are left to the
++// kernels that take `counts`. grid B, 1024 threads, dynamic smem TOPK_CAP * 8 bytes.
++__global__ void __launch_bounds__(ml5_idx::TOPK_THREADS) tf_ml5_idx_select(const unsigned long long* __restrict__ pairs,
++                                                                           const int32_t* __restrict__ counts, int32_t* __restrict__ topk_idx,
++                                                                           const int32_t* __restrict__ positions, int B, int topk) {
++  ML5_PDL_ENTRY();
++  extern __shared__ __align__(16) unsigned long long sm_cand[];
++  const int b = blockIdx.x;
++  if (b >= B) return;
++  const int n = positions[b] + 1, cnt = counts[b];
++  if (n <= topk || ml5_idx::needs_all(cnt, topk)) return;
++  const unsigned long long* row = pairs + (int64_t)b * ml5_idx::TOPK_CAP;
++  for (int i = threadIdx.x; i < cnt; i += blockDim.x) sm_cand[i] = row[i];
+   __syncthreads();
+-  if (n <= ml5_idx::BITMAP_MAX) {
+-    // In position order: mark the positions in a bitmap over the candidate buffer, then each thread writes the set
+-    // bits of its run of words after the bits of the runs before it.
+-    uint32_t* bits = reinterpret_cast<uint32_t*>(sm_cand);
+-    const int words = (n + 31) >> 5;
+-    for (int i = tid; i < words; i += blockDim.x) bits[i] = 0;
+-    __syncthreads();
+-    for (int i = tid; i < topk; i += blockDim.x) atomicOr(&bits[s_pos[i] >> 5], 1u << (s_pos[i] & 31));
+-    __syncthreads();
+-    const int run = (words + blockDim.x - 1) / blockDim.x;
+-    const int w0 = min(tid * run, words), w1 = min(w0 + run, words);
+-    int count = 0;
+-    for (int w = w0; w < w1; ++w) count += __popc(bits[w]);
+-    int at = ml5_idx::block_exclusive_scan<ml5_idx::TOPK_THREADS>(count, hist);
+-    for (int w = w0; w < w1; ++w)
+-      for (uint32_t x = bits[w]; x; x &= x - 1) out[at++] = (w << 5) + __ffs(x) - 1;
+-    return;
+-  }
+-  // ponytail: bitonic sort past BITMAP_MAX positions (18 us of 40 at 30k); a two-level bitmap if 1M rows matter.
+-  for (int k = 2; k <= topk; k <<= 1) {
+-    for (int j = k >> 1; j > 0; j >>= 1) {
+-      for (int i = tid; i < topk; i += blockDim.x) {
+-        const int x = i ^ j;
+-        if (x > i) {
+-          const uint32_t pi = s_pos[i], px = s_pos[x];
+-          if ((pi > px) == ((i & k) == 0)) { s_pos[i] = px; s_pos[x] = pi; }
+-        }
+-      }
+-      __syncthreads();
+-    }
+-  }
+-  for (int i = tid; i < topk; i += blockDim.x) out[i] = (int32_t)s_pos[i];
++  ml5_idx::take_top(sm_cand, cnt, n, topk, topk_idx + (int64_t)b * topk);
+ }
+ 
+ }  // extern "C"
+diff --git a/zig/src/families/mistral5/cuda_indexer.zig b/zig/src/families/mistral5/cuda_indexer.zig
+index e259019bd5..5f4413c3f6 100644
+--- a/zig/src/families/mistral5/cuda_indexer.zig
++++ b/zig/src/families/mistral5/cuda_indexer.zig
+@@ -12,14 +12,25 @@ pub const HEADS = 4; // ml5_idx::HEADS
+ pub const SLICE_ROWS = 32; // ml5_idx::SLICE_ROWS
+ const TOPK_THREADS = 1024; // ml5_idx::TOPK_THREADS
+ /// Candidate (key, position) pairs the top-k holds in shared memory: ml5_idx::TOPK_CAP of 8 bytes.
+-pub const TOPK_SMEM = 10240 * 8;
++pub const TOPK_SMEM = TOPK_CAP * 8;
+ /// Blocks per group of the decode score kernel, which loops over the keys: its grid is fixed when the graphs are
+ /// captured, and two blocks per SM of the 48 keep the key reads streaming.
+ const DECODE_SCORE_BLOCKS = 96;
+ /// Most blocks a prefill slice's score kernel uses.
+ const SLICE_SCORE_BLOCKS = 192;
++/// Prefill rows with at least this many positions collect candidates instead of storing every score: 0.87x the speed at
++/// 32K positions on GB10, 1.5x at 64K, 3.2x at 128K, 4.4x at 1M.
++const COLLECT_MIN_KEYS = 49152;
++/// Blocks per group of the collecting kernel.
++const COLLECT_BLOCKS = 96;
++pub const COLLECT_ROWS = 64; // ml5_idx::COLLECT_ROWS
++const TOPK_SAMPLE = 8192; // ml5_idx::TOPK_SAMPLE
++const TOPK_CAP = 10240; // ml5_idx::TOPK_CAP
++pub const THRESHOLD_SMEM = TOPK_SAMPLE * 4;
+ /// Keys per tile of the score kernel (its KT).
+ const SCORE_TILE_KEYS = 64;
++/// Blocks per group of the sampling kernel: two of the sample's 128 tiles each.
++const SAMPLE_BLOCKS = 64;
+ /// Prefill rows selected before one attention launch: enough blocks to fill the GPU, 4 MiB of positions.
+ const SELECT_GROUP = 512;
+ /// Rows of scores held at once (SCORE_ROWS x max_seq floats), so one top-k launch has enough blocks.
+@@ -55,6 +66,14 @@ pub const Indexer = struct {
+     weff: CUdeviceptr = 0,
+     /// [SCORE_ROWS][max_seq] f32
+     scores: CUdeviceptr = 0,
++    /// [SCORE_ROWS][TOPK_SAMPLE] f32: scores sampled for the thresholds
++    sample: CUdeviceptr = 0,
++    /// [SCORE_ROWS] u32: the lowest key each row collects
++    thresholds: CUdeviceptr = 0,
++    /// [SCORE_ROWS] i32: scores at or above the threshold
++    counts: CUdeviceptr = 0,
++    /// [SCORE_ROWS][TOPK_CAP] u64: those scores as (key, position) pairs
++    pairs: CUdeviceptr = 0,
+     /// [SELECT_GROUP][topk] i32: the attended positions, increasing
+     selected: CUdeviceptr = 0,
+ 
+@@ -78,6 +97,10 @@ pub const Indexer = struct {
+         self.q8 = try eng.trackAlloc(mb * HEADS * HEAD_DIM);
+         self.weff = try eng.trackAlloc(mb * HEADS * 4);
+         self.scores = try eng.trackAlloc(SCORE_ROWS * @as(usize, eng.max_seq) * 4);
++        self.sample = try eng.trackAlloc(SCORE_ROWS * TOPK_SAMPLE * 4);
++        self.thresholds = try eng.trackAlloc(SCORE_ROWS * 4);
++        self.counts = try eng.trackAlloc(SCORE_ROWS * 4);
++        self.pairs = try eng.trackAlloc(SCORE_ROWS * TOPK_CAP * 8);
+         self.selected = try eng.trackAlloc(SELECT_GROUP * @as(usize, eng.cfg.dsa.topk) * 4);
+     }
+ 
+@@ -106,8 +129,8 @@ pub const Indexer = struct {
+         try self.prepQueries(eng, w, B);
+         const q_bytes: u64 = @as(u64, eng.cfg.n_heads) * eng.cfg.head_dim * 2;
+         if (B < types.MQA_TC_MIN_ROWS) {
+-            try self.score(eng, pool, at, 0, B, steps_per_seq, keys, self.scores);
+-            try self.topk(eng, at, 0, B, self.selected);
++            try self.score(eng, pool, at, 0, B, steps_per_seq, keys, self.scores, 0);
++            try self.topk(eng, at, 0, B, self.selected, 0);
+             return types.sparseMqaRows(eng, pool, .{ .q = eng.mqa_q, .out = eng.mqa_out, .slots = at.slots, .positions = at.positions, .B = B, .selected = self.selected });
+         }
+         // Prefill: the tensor-core window kernel takes the rows with at most topk positions (whole 8-row blocks, so
+@@ -124,13 +147,18 @@ pub const Indexer = struct {
+             var r: i32 = 0;
+             while (r < g_rows) : (r += SCORE_ROWS) {
+                 const s_rows = @min(SCORE_ROWS, g_rows - r);
++                const selected = self.selected + @as(u64, @intCast(r)) * topk_bytes;
++                // Collected rows whose candidate count is out of range fall through to the kernels below; the others
++                // are settled, and those kernels skip them.
++                const counts: CUdeviceptr = if (keys >= COLLECT_MIN_KEYS) self.counts else 0;
++                if (counts != 0) try self.collect(eng, pool, at, g + r, s_rows, selected);
+                 var sr: i32 = 0;
+                 while (sr < s_rows) : (sr += SLICE_ROWS) {
+-                    const scores = self.scores + @as(u64, @intCast(sr)) * eng.max_seq * 4;
++                    const su: u64 = @intCast(sr);
+                     const rows = @min(SLICE_ROWS, s_rows - sr);
+-                    try self.score(eng, pool, at, g + r + sr, rows, rows, keys, scores);
++                    try self.score(eng, pool, at, g + r + sr, rows, rows, keys, self.scores + su * eng.max_seq * 4, if (counts == 0) 0 else counts + su * 4);
+                 }
+-                try self.topk(eng, at, g + r, s_rows, self.selected + @as(u64, @intCast(r)) * topk_bytes);
++                try self.topk(eng, at, g + r, s_rows, selected, counts);
+             }
+             const gu: u64 = @intCast(g);
+             const at_g = at.from(g);
+@@ -170,9 +198,43 @@ pub const Indexer = struct {
+         try eng.cuda.launchOn(eng.stream, eng.k.idx_q_prep, .{ @intCast(B), 1, 1 }, .{ HEADS * 32, 1, 1 }, 0, &args);
+     }
+ 
++    /// Top-k positions of prefill rows [r0, r0 + rows) of one slot into `selected` without storing their scores: a
++    /// sample sets each row's threshold, and only the scores at or above it are kept. self.counts tells which rows had
++    /// too few or too many of those and still need `score` and `topk`.
++    fn collect(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, at: Rows, r0: i32, rows: i32, selected: CUdeviceptr) !void {
++        const ru: u64 = @intCast(r0);
++        const at_r = at.from(r0);
++        var pq = self.q8 + ru * HEADS * HEAD_DIM;
++        var pwe = self.weff + ru * HEADS * 4;
++        var pik = pool.ik_pool;
++        var piks = pool.iks_pool;
++        var psm = self.sample;
++        var pth = self.thresholds;
++        var pct = self.counts;
++        var ppr = self.pairs;
++        var psel = selected;
++        var psl = at_r.slots;
++        var ppos = at_r.positions;
++        var pB = rows;
++        var pg: i32 = COLLECT_ROWS;
++        var pms: i32 = @intCast(eng.max_seq);
++        var ptk: i32 = @intCast(eng.cfg.dsa.topk);
++        var ppg = eng.kv_pages.table;
++        const row_blocks: u32 = @intCast(rows);
++        const groups: u32 = @intCast(@divTrunc(rows + COLLECT_ROWS - 1, COLLECT_ROWS));
++        var sample_args = [_]?*anyopaque{ &pq, &pwe, &pik, &piks, &psm, &psl, &ppos, &pB, &pg, &pms, &ppg };
++        try eng.cuda.launchOn(eng.stream, eng.k.idx_sample, .{ SAMPLE_BLOCKS, groups, 1 }, .{ 256, 1, 1 }, 0, &sample_args);
++        var threshold_args = [_]?*anyopaque{ &psm, &pth, &pct, &ppos, &pB, &ptk };
++        try eng.cuda.launchOn(eng.stream, eng.k.idx_threshold, .{ row_blocks, 1, 1 }, .{ TOPK_THREADS, 1, 1 }, THRESHOLD_SMEM, &threshold_args);
++        var collect_args = [_]?*anyopaque{ &pq, &pwe, &pik, &piks, &ppr, &pct, &pth, &psl, &ppos, &pB, &pg, &pms, &ptk, &ppg };
++        try eng.cuda.launchOn(eng.stream, eng.k.idx_collect, .{ COLLECT_BLOCKS, groups, 1 }, .{ 256, 1, 1 }, 0, &collect_args);
++        var select_args = [_]?*anyopaque{ &ppr, &pct, &psel, &ppos, &pB, &ptk };
++        try eng.cuda.launchOn(eng.stream, eng.k.idx_select, .{ row_blocks, 1, 1 }, .{ TOPK_THREADS, 1, 1 }, TOPK_SMEM, &select_args);
++    }
++
+     /// Indexer scores of rows [r0, r0 + rows) into `scores` (indexed from r0), in groups of group_rows rows of one
+-    /// slot (at most SLICE_ROWS) that read each key once.
+-    fn score(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, at: Rows, r0: i32, rows: i32, group_rows: i32, keys: usize, scores: CUdeviceptr) !void {
++    /// slot (at most SLICE_ROWS) that read each key once. counts: 0, or the counts `collect` left for these rows.
++    fn score(self: *const Indexer, eng: anytype, pool: *const types.MqaPool, at: Rows, r0: i32, rows: i32, group_rows: i32, keys: usize, scores: CUdeviceptr, counts: CUdeviceptr) !void {
+         std.debug.assert(group_rows <= SLICE_ROWS);
+         const ru: u64 = @intCast(r0);
+         var pq = self.q8 + ru * HEADS * HEAD_DIM;
+@@ -188,21 +250,24 @@ pub const Indexer = struct {
+         var pms: i32 = @intCast(eng.max_seq);
+         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+         var ppg = eng.kv_pages.table;
+-        var args = [_]?*anyopaque{ &pq, &pwe, &pik, &piks, &psc, &psl, &ppos, &pB, &pg, &pms, &ptk, &ppg };
++        var pct = counts;
++        var args = [_]?*anyopaque{ &pq, &pwe, &pik, &piks, &psc, &psl, &ppos, &pB, &pg, &pms, &ptk, &ppg, &pct };
+         const blocks: u32 = if (keys == 0) DECODE_SCORE_BLOCKS else @intCast(std.math.clamp((keys + SCORE_TILE_KEYS - 1) / SCORE_TILE_KEYS, 1, SLICE_SCORE_BLOCKS));
+         const groups: u32 = @intCast(@divTrunc(rows + group_rows - 1, group_rows));
+         try eng.cuda.launchOn(eng.stream, eng.k.idx_scores_tc, .{ blocks, groups, 1 }, .{ 256, 1, 1 }, 0, &args);
+     }
+ 
+     /// Top-k positions of rows [r0, r0 + rows), whose scores start at self.scores, into `selected`.
+-    fn topk(self: *const Indexer, eng: anytype, at: Rows, r0: i32, rows: i32, selected: CUdeviceptr) !void {
++    /// counts as in `score`.
++    fn topk(self: *const Indexer, eng: anytype, at: Rows, r0: i32, rows: i32, selected: CUdeviceptr, counts: CUdeviceptr) !void {
+         var psc = self.scores;
+         var psel = selected;
+         var ppos = at.from(r0).positions;
+         var pB = rows;
+         var pms: i32 = @intCast(eng.max_seq);
+         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
+-        var targs = [_]?*anyopaque{ &psc, &psel, &ppos, &pB, &pms, &ptk };
++        var pct = counts;
++        var targs = [_]?*anyopaque{ &psc, &psel, &ppos, &pB, &pms, &ptk, &pct };
+         try eng.cuda.launchOn(eng.stream, eng.k.idx_topk, .{ @intCast(rows), 1, 1 }, .{ TOPK_THREADS, 1, 1 }, TOPK_SMEM, &targs);
+     }
+ };
+diff --git a/zig/src/families/mistral5/cuda_types.zig b/zig/src/families/mistral5/cuda_types.zig
+index 9d3c7a9228..46d1f09243 100644
+--- a/zig/src/families/mistral5/cuda_types.zig
++++ b/zig/src/families/mistral5/cuda_types.zig
+@@ -122,6 +122,10 @@ pub const Kernels = struct {
+     idx_q_prep: CUfunction,
+     idx_scores_tc: CUfunction,
+     idx_topk: CUfunction,
++    idx_sample: CUfunction,
++    idx_threshold: CUfunction,
++    idx_collect: CUfunction,
++    idx_select: CUfunction,
+     cyber_project: CUfunction,
+     power_pace: CUfunction,
+     vis_rope: CUfunction,
+@@ -197,6 +201,10 @@ pub const Kernels = struct {
+             .idx_q_prep = try c.getFn(mod, "tf_ml5_idx_q_prep"),
+             .idx_scores_tc = try c.getFn(mod, "tf_ml5_idx_scores_tc"),
+             .idx_topk = try c.getFn(mod, "tf_ml5_idx_topk"),
++            .idx_sample = try c.getFn(mod, "tf_ml5_idx_sample"),
++            .idx_threshold = try c.getFn(mod, "tf_ml5_idx_threshold"),
++            .idx_collect = try c.getFn(mod, "tf_ml5_idx_collect"),
++            .idx_select = try c.getFn(mod, "tf_ml5_idx_select"),
+             .cyber_project = try c.getFn(mod, "tf_ml5_cyber_project"),
+             .power_pace = try c.getFn(mod, "tf_ml5_power_pace"),
+             .vis_rope = try c.getFn(mod, "tf_ml5_vis_rope"),
+@@ -216,6 +224,8 @@ pub const Kernels = struct {
+         };
+         try c.setMaxDynamicSmem(k.sparse_mqa_fp8_tc, MQA_TC_SMEM);
+         try c.setMaxDynamicSmem(k.idx_topk, indexer_mod.TOPK_SMEM);
++        try c.setMaxDynamicSmem(k.idx_select, indexer_mod.TOPK_SMEM);
++        try c.setMaxDynamicSmem(k.idx_threshold, indexer_mod.THRESHOLD_SMEM);
+         try c.setMaxDynamicSmem(k.vis_attention, vision_mod.ATTENTION_SMEM);
+         return k;
+     }
+-- 
+2.56.1
+
